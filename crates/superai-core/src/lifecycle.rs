@@ -3624,7 +3624,7 @@ pub fn preview_reconfigure_with_home(
                             conflicts.push(Conflict {
                                 code: "provider_unsupported".to_owned(),
                                 message: format!(
-                                    "harness cannot express the provider change: {}",
+                                    "harness refuses the provider change: {}",
                                     preview.unsupported_reason.unwrap_or_default()
                                 ),
                                 paths: vec![],
@@ -3647,7 +3647,7 @@ pub fn preview_reconfigure_with_home(
                                 "provider mutation on {} (foreign keys preserved)",
                                 preview.surface_id
                             ),
-                            redacted_fields: vec!["api_key".to_owned()],
+                            redacted_fields: preview.redacted_fields,
                         });
                         actions.push(PlannedAction {
                             order,
@@ -7144,6 +7144,151 @@ mod tests {
             "foreign model key preserved: {after}"
         );
         assert!(!after.contains("sk-"), "no secret embedded: {after}");
+
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// legacy-kimi-cli owns the selectors a provider entry needs and declares
+    /// `configure_provider` unsupported; the commit leaves the instance root empty.
+    #[test]
+    fn reconfigure_refuses_a_provider_action_the_harness_declares_unsupported() {
+        let tmp = unique_temp("reconfigure_declared_unsupported");
+        let home = tmp.join("home");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".kimi-work");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        let inst = Instance {
+            id: InstanceId::new("id-reconf-blocked").unwrap(),
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("legacy-kimi-cli").unwrap(),
+            config_root: AbsolutePath::from_path(&root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: None,
+            created_at: now_iso8601(),
+            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+        };
+        registry.insert(inst).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::legacy_kimi::LegacyKimiAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: ProviderId::new("glm").unwrap(),
+        }]);
+
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &request, Some(&home))
+                .unwrap();
+        assert!(
+            preview.actions.is_empty() && preview.diffs.is_empty(),
+            "actions: {:?}, diffs: {:?}",
+            preview.actions,
+            preview.diffs
+        );
+        let conflict = preview
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.code == "provider_unsupported")
+            .expect("the preview reports the declared support");
+        assert!(
+            conflict.message.contains("configure_provider"),
+            "{}",
+            conflict.message
+        );
+
+        match reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)) {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "preview");
+                assert!(reason.contains("provider_unsupported"), "{reason}");
+            }
+            Err(other) => panic!("expected the preview conflict to stop the commit, got {other:?}"),
+            Ok(result) => panic!("the change went through: {:?}", result.diagnostics_redacted),
+        }
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing reaches the instance root"
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn reconfigure_provider_diff_hides_a_key_inside_an_entry() {
+        // INS-06: a literal key already inside an entry the change merges
+        // into reaches neither the diff nor the result; the diff names the leaf.
+        let tmp = unique_temp("reconfigure_nested_key");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".opencode-work");
+        std::fs::create_dir_all(&root).unwrap();
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        std::fs::write(
+            root.join("opencode.json"),
+            format!(
+                r#"{{"provider": {{"glm": {{"npm": "@ai-sdk/openai-compatible", "options": {{"apiKey": "{sentinel}"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        let inst = Instance {
+            id: InstanceId::new("id-reconf-nested").unwrap(),
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("opencode").unwrap(),
+            config_root: AbsolutePath::from_path(&root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: None,
+            created_at: now_iso8601(),
+            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+        };
+        registry.insert(inst).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: ProviderId::new("glm").unwrap(),
+        }]);
+
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview = preview_reconfigure(&loaded, "work", &adapter, &request).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        assert!(
+            !format!("{preview:?}").contains(sentinel),
+            "preview leaked the key: {preview:?}"
+        );
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|d| d.surface == "opencode.json")
+            .expect("the provider diff");
+        assert!(
+            diff.redacted_fields
+                .contains(&"provider.glm.options.apiKey".to_owned()),
+            "{diff:?}"
+        );
+
+        let result = reconfigure(&registry_path, "work", &adapter, &request).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        assert!(
+            !format!("{result:?}").contains(sentinel),
+            "result leaked the key: {result:?}"
+        );
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("opencode.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            after["provider"]["glm"]["options"]["apiKey"],
+            "{env:ZHIPUAI_API_KEY}"
+        );
 
         drop(std::fs::remove_dir_all(&tmp));
     }

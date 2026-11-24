@@ -435,6 +435,10 @@ impl Adapter for MimoAdapter {
         super::skill_modes_link_first()
     }
 
+    fn provider_shape(&self) -> Option<crate::adapter::ProviderShape> {
+        Some(crate::adapter::ProviderShape::OpenCodeProviderMap)
+    }
+
     /// `mcp` record (Local/Remote/disabled) inside mimocode.jsonc.
     fn mcp_decl(&self) -> Option<crate::adapter::McpAdapterDecl> {
         Some(crate::adapter::McpAdapterDecl::new(

@@ -639,10 +639,7 @@ impl ProviderDefinition {
 
     fn validate_auth_inputs(&self) -> Result<()> {
         for name in &self.auth.env_var_names {
-            if name.is_empty()
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                || name.chars().next().is_some_and(|c| c.is_ascii_digit())
-            {
+            if !is_env_var_identifier(name) {
                 return Err(CoreError::Validation {
                     field: "auth.env_var_names".to_owned(),
                     reason: format!(
@@ -1007,6 +1004,16 @@ pub(crate) fn contains_secret_shaped_value(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `name` is a plain identifier, so it cannot break out of a
+/// reference a harness substitutes, such as `{env:NAME}`.
+pub(crate) fn is_env_var_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn is_valid_base_url(url: &str) -> (bool, String) {

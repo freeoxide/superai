@@ -1015,6 +1015,16 @@ impl fmt::Display for McpDestShape {
     }
 }
 
+/// Shape of the provider entry a harness reads (PRV-03). The owned selectors
+/// cannot decide it: harnesses that own `provider` read different shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderShape {
+    /// `OpenCode` and its forks: a `provider.<id>` map whose entry holds
+    /// `npm`, `name`, `options.baseURL` and, given an env var name,
+    /// `options.apiKey`.
+    OpenCodeProviderMap,
+}
+
 /// Where an adapter expects MCP servers to be persisted (EXT-08/09).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpAdapterDecl {
@@ -1424,6 +1434,12 @@ pub trait Adapter: Send + Sync + fmt::Debug {
     /// undeclared, and resolution treats the pair as Unknown, never guessing.
     fn capability_declarations(&self) -> Vec<AdapterCapabilityDecl> {
         Vec::new()
+    }
+
+    /// Provider-entry shape the harness reads (PRV-03); `None` refuses
+    /// provider rendering instead of guessing from owned selectors.
+    fn provider_shape(&self) -> Option<ProviderShape> {
+        None
     }
 
     /// MCP adapter declaration, if the harness supports MCP servers (EXT-08).

@@ -200,6 +200,13 @@ impl fmt::Display for AdapterSupport {
     }
 }
 
+impl AdapterSupport {
+    /// Whether an operation at this level may write a harness config file.
+    pub fn permits_mutation(self) -> bool {
+        matches!(self, Self::Full | Self::Constrained | Self::SingleInstance)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

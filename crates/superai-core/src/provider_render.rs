@@ -12,7 +12,7 @@ use superai_config::document::{
 };
 use superai_config::transaction::{FileAction, Transaction};
 
-use crate::adapter::{Adapter, ConfigSurface, DocumentKind};
+use crate::adapter::{Adapter, ConfigSurface, DocumentKind, ProviderShape};
 use crate::error::{CoreError, Result};
 use crate::ids::ProviderId;
 use crate::instance::Instance;
@@ -38,14 +38,15 @@ pub struct ProviderRender {
     pub warnings: Vec<String>,
 }
 
-/// A harness that cannot express this provider/protocol (typed, no mutation).
+/// Why a harness refuses a provider: it cannot express the provider, or its
+/// declared support permits no write (typed, no mutation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RenderUnsupported {
     /// Harness identifier.
     pub harness: String,
-    /// Protocol that failed to render.
+    /// Protocol of the provider the harness refused.
     pub protocol: Protocol,
-    /// Why the harness cannot express it.
+    /// Why the harness refuses it.
     pub reason: String,
 }
 
@@ -54,11 +55,12 @@ pub struct RenderUnsupported {
 pub enum RenderOutcome {
     /// The harness can express the provider; apply `operations`.
     Supported(ProviderRender),
-    /// The harness cannot express the provider; nothing is mutated.
+    /// The harness refuses the provider; nothing is mutated.
     Unsupported(RenderUnsupported),
 }
 
-/// The rendering strategy a surface's owned selectors express.
+/// The rendering strategy a surface takes: what its owned selectors
+/// express, plus the provider shape its adapter declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenderStrategy {
     /// `env.*` keys in a JSON/JSONC settings object (claude-code).
@@ -69,7 +71,8 @@ enum RenderStrategy {
     ProvidersTable,
     /// `provider` + `options` + `models` keys (zcode).
     ProviderOptions,
-    /// A `provider` object map keyed by provider id (opencode).
+    /// A declared `provider.<id>` map of `npm`/`name`/`options` entries
+    /// ([`ProviderShape::OpenCodeProviderMap`]).
     ProviderMap,
 }
 
@@ -89,9 +92,9 @@ fn is_writable(surface: &ConfigSurface) -> bool {
         )
 }
 
-/// Pick the rendering strategy a surface's owned selectors express; the
-/// same provider data renders differently per harness's selectors.
-fn strategy_for(surface: &ConfigSurface) -> Option<RenderStrategy> {
+/// Pick the rendering strategy for a surface: what its owned selectors
+/// express, or the declared `shape` where it owns a plain `provider` map.
+fn strategy_for(surface: &ConfigSurface, shape: Option<ProviderShape>) -> Option<RenderStrategy> {
     if !is_writable(surface) || surface.owned_selectors.is_empty() {
         return None;
     }
@@ -116,7 +119,7 @@ fn strategy_for(surface: &ConfigSurface) -> Option<RenderStrategy> {
     if owned("options") && owned("models") && owned("provider") {
         return Some(RenderStrategy::ProviderOptions);
     }
-    if owned("provider") {
+    if shape == Some(ProviderShape::OpenCodeProviderMap) && owned("provider") && owned("model") {
         return Some(RenderStrategy::ProviderMap);
     }
     if contains("base_url")
@@ -132,6 +135,18 @@ fn strategy_for(surface: &ConfigSurface) -> Option<RenderStrategy> {
 
 fn set_op(selector: &str, value: Value, owned_keys: Vec<String>) -> EngineOperation {
     EngineOperation::new(EditOperation::Set {
+        selector: Selector::Key(selector.to_owned()),
+        value,
+    })
+    .with_owned_keys(owned_keys)
+    .with_create_parent(true)
+}
+
+/// Merge scalar leaves into the entry at `selector`; a merge never removes,
+/// so a key an earlier render wrote and this one does not stays in place.
+/// A nested value is replaced whole: nest through a second merge.
+fn merge_op(selector: &str, value: Value, owned_keys: Vec<String>) -> EngineOperation {
+    EngineOperation::new(EditOperation::Merge {
         selector: Selector::Key(selector.to_owned()),
         value,
     })
@@ -178,6 +193,79 @@ fn auth_env_var(provider: &ProviderDefinition, warnings: &mut Vec<String>) -> St
     derived
 }
 
+/// Name a harness entry shows for a provider: its display name, else its id.
+fn entry_name(provider: &ProviderDefinition) -> String {
+    if provider.display_name.is_empty() {
+        provider.id.to_string()
+    } else {
+        provider.display_name.clone()
+    }
+}
+
+/// The `npm` package and endpoint an `OpenCode`-style entry loads for the
+/// provider's protocol; `None` when no documented package speaks it.
+fn opencode_package(provider: &ProviderDefinition) -> Option<(&'static str, &str)> {
+    let npm = match provider.protocol {
+        Protocol::OpenAiChat => "@ai-sdk/openai-compatible",
+        Protocol::OpenAiResponses => "@ai-sdk/openai",
+        Protocol::Anthropic => "@ai-sdk/anthropic",
+        Protocol::Gemini | Protocol::Other => return None,
+    };
+    let base_url = if provider.protocol == Protocol::Anthropic {
+        provider.endpoint_for_protocol(Protocol::Anthropic)
+    } else {
+        Some(provider.base_url.as_str())
+    };
+    base_url.map(|base_url| (npm, base_url))
+}
+
+/// Why no surface takes the provider: the harness owns no writable
+/// selectors, or none that a declared shape renders.
+fn no_strategy_reason(surfaces: &[ConfigSurface]) -> String {
+    if surfaces
+        .iter()
+        .any(|s| is_writable(s) && !s.owned_selectors.is_empty())
+    {
+        "harness owns writable selectors but declares no provider shape that renders them"
+            .to_owned()
+    } else {
+        "harness declares no writable provider-owned selectors (managed backend)".to_owned()
+    }
+}
+
+/// The first surface in declaration order that takes a provider, with its
+/// strategy.
+fn first_renderable_surface<'a>(
+    surfaces: &'a [ConfigSurface],
+    adapter: &dyn Adapter,
+) -> Option<(&'a ConfigSurface, RenderStrategy)> {
+    let shape = adapter.provider_shape();
+    surfaces
+        .iter()
+        .find_map(|surface| strategy_for(surface, shape).map(|strategy| (surface, strategy)))
+}
+
+/// The `supported_operations` row a provider change needs.
+const CONFIGURE_PROVIDER: &str = "configure_provider";
+
+/// Why the adapter's declared support refuses a provider change: the
+/// `configure_provider` row permits no write, or is not declared.
+fn declared_support_reason(adapter: &dyn Adapter) -> Option<String> {
+    match adapter
+        .supported_operations()
+        .into_iter()
+        .find(|(name, _)| name == CONFIGURE_PROVIDER)
+    {
+        Some((_, support)) if support.permits_mutation() => None,
+        Some((_, support)) => Some(format!(
+            "harness declares `{CONFIGURE_PROVIDER}` as `{support}`, which permits no provider change"
+        )),
+        None => Some(format!(
+            "harness declares no `{CONFIGURE_PROVIDER}` operation"
+        )),
+    }
+}
+
 /// Render a provider into typed adapter mutations (PRV-03): pure, nothing
 /// is written; auth appears as a sink/variable name only, never a secret.
 pub fn render_provider_into_adapter(
@@ -203,6 +291,13 @@ fn render_provider_with_surfaces(
     instance: &Instance,
     surfaces: &[ConfigSurface],
 ) -> RenderOutcome {
+    if let Some(reason) = declared_support_reason(adapter) {
+        return RenderOutcome::Unsupported(RenderUnsupported {
+            harness: adapter.id().to_string(),
+            protocol: provider.protocol,
+            reason,
+        });
+    }
     let mut warnings: Vec<String> = Vec::new();
     if !instance.harness.eq_case_fold(&adapter.id()) {
         warnings.push(format!(
@@ -220,15 +315,11 @@ fn render_provider_with_surfaces(
     }
     // Render to the FIRST writable surface in declaration order; per-profile
     // override layers are user-created and must not be hijacked.
-    let Some((surface, strategy)) = surfaces
-        .iter()
-        .find_map(|surface| strategy_for(surface).map(|strategy| (surface, strategy)))
-    else {
+    let Some((surface, strategy)) = first_renderable_surface(surfaces, adapter) else {
         return RenderOutcome::Unsupported(RenderUnsupported {
             harness: adapter.id().to_string(),
             protocol: provider.protocol,
-            reason: "harness declares no writable provider-owned selectors (managed backend)"
-                .to_owned(),
+            reason: no_strategy_reason(surfaces),
         });
     };
     let owned_keys = surface.owned_selectors.clone();
@@ -301,17 +392,13 @@ fn render_provider_with_surfaces(
                 }
             };
             let entry = serde_json::json!({
-                "name": if provider.display_name.is_empty() {
-                    provider.id.to_string()
-                } else {
-                    provider.display_name.clone()
-                },
+                "name": entry_name(provider),
                 "base_url": provider.base_url,
                 "env_key": auth_env_var(provider, &mut warnings),
                 "wire_api": wire_api,
             });
             let table = format!("model_providers.{}", provider.id.as_str());
-            operations.push(set_op(&table, entry, owned_keys.clone()));
+            operations.push(merge_op(&table, entry, owned_keys.clone()));
             if owned("model_provider") {
                 operations.push(set_op(
                     "model_provider",
@@ -344,7 +431,7 @@ fn render_provider_with_surfaces(
                 "api_key_env": auth_env_var(provider, &mut warnings),
             });
             let table = format!("providers.{}", provider.id.as_str());
-            operations.push(set_op(&table, entry, owned_keys.clone()));
+            operations.push(merge_op(&table, entry, owned_keys.clone()));
             if owned("default_model")
                 && let Some(model) = model_default
             {
@@ -375,34 +462,47 @@ fn render_provider_with_surfaces(
                 "baseUrl": provider.base_url,
                 "apiKeyEnv": auth_env_var(provider, &mut warnings),
             });
-            operations.push(set_op("options", options, owned_keys));
+            operations.push(merge_op("options", options, owned_keys));
         }
         RenderStrategy::ProviderMap => {
-            if !matches!(
-                provider.protocol,
-                Protocol::OpenAiChat | Protocol::OpenAiResponses | Protocol::Anthropic
-            ) {
+            let Some((npm, base_url)) = opencode_package(provider) else {
                 return RenderOutcome::Unsupported(RenderUnsupported {
                     harness: adapter.id().to_string(),
                     protocol: provider.protocol,
                     reason: format!(
-                        "provider map covers openai/anthropic chat transports; provider `{}` protocol has no mapping",
+                        "provider map covers the openai-compatible, openai responses and anthropic packages; provider `{}` protocol or endpoints have no mapping",
                         provider.id
                     ),
                 });
+            };
+            let mut options = serde_json::Map::new();
+            options.insert("baseURL".to_owned(), Value::String(base_url.to_owned()));
+            // The harness substitutes `{env:NAME}`, so only a plain identifier
+            // may sit inside the braces.
+            match provider.auth.env_var_names.first() {
+                Some(name) if crate::provider::is_env_var_identifier(name) => {
+                    options.insert(
+                        "apiKey".to_owned(),
+                        Value::String(format!("{{env:{name}}}")),
+                    );
+                }
+                _ => warnings.push(format!(
+                    "provider `{}` declares no usable auth env var name; this render writes no `options.apiKey`, so the harness must already hold the key",
+                    provider.id
+                )),
             }
-            let entry = serde_json::json!({
-                "options": { "baseUrl": provider.base_url },
-                "apiKey": provider
-                    .auth
-                    .env_var_names
-                    .first().map_or_else(|| "[REDACTED]".to_owned(), |name| format!("{{env:{name}}}")),
-            });
             let table = format!("provider.{}", provider.id.as_str());
-            operations.push(set_op(&table, entry, owned_keys.clone()));
-            if owned("model")
-                && let Some(model) = model_default
-            {
+            operations.push(merge_op(
+                &table,
+                serde_json::json!({ "npm": npm, "name": entry_name(provider) }),
+                owned_keys.clone(),
+            ));
+            operations.push(merge_op(
+                &format!("{table}.options"),
+                Value::Object(options),
+                owned_keys.clone(),
+            ));
+            if let Some(model) = model_default {
                 operations.push(set_op(
                     "model",
                     Value::String(format!("{}/{}", provider.id, model)),
@@ -467,9 +567,11 @@ pub struct ModelRole {
 /// Adapter/template compatibility verdict for the detected pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum CompatVerdict {
-    /// The harness can express the detected provider.
+    /// Declared support permits the write, and nothing found counts against
+    /// the pair.
     Compatible,
-    /// It cannot, with the reason.
+    /// The harness cannot express the detected provider, or its declared
+    /// support permits no write; `reason` says which.
     Incompatible {
         /// Why the pair is incompatible.
         reason: String,
@@ -701,7 +803,11 @@ pub fn inspect_effective_provider(
                 for (entry_key, entry) in entries {
                     let endpoint_field = entry
                         .as_object()
-                        .and_then(|o| o.get("base_url").or_else(|| o.get("baseUrl")))
+                        .and_then(|o| {
+                            o.get("base_url")
+                                .or_else(|| o.get("baseUrl"))
+                                .or_else(|| o.get("options").and_then(|opts| opts.get("baseURL")))
+                        })
                         .and_then(Value::as_str);
                     if let Some(endpoint) = endpoint_field {
                         surface_has_provider_value = true;
@@ -775,7 +881,10 @@ pub fn inspect_effective_provider(
                         },
                     }
                 }
-                None => CompatVerdict::Compatible,
+                None => match declared_support_reason(adapter) {
+                    Some(reason) => CompatVerdict::Incompatible { reason },
+                    None => CompatVerdict::Compatible,
+                },
             }
         }
         (None, _) => CompatVerdict::NothingDetected,
@@ -830,12 +939,15 @@ pub struct ProviderChangePreview {
     pub surface_id: String,
     /// File that would change.
     pub path: PathBuf,
-    /// Redacted edit descriptions (`selector: old -> new`); secrets never
-    /// appear; auth fields are presence-only.
+    /// Redacted edit descriptions (`selector: old -> new`, then what a
+    /// merge keeps); secrets never appear; auth fields are presence-only.
     pub edits: Vec<String>,
+    /// Leaves whose values `edits` hides.
+    pub redacted_fields: Vec<String>,
     /// Warnings (dangling references, unsupported notes).
     pub warnings: Vec<String>,
-    /// Whether the harness can express the change at all.
+    /// Whether the harness can express the change and its declared support
+    /// permits the write.
     pub supported: bool,
     /// Reason when unsupported.
     pub unsupported_reason: Option<String>,
@@ -852,19 +964,25 @@ pub struct ProviderChangeOutcome {
     pub warnings: Vec<String>,
 }
 
-/// The surface a change targets, resolved from the render strategy.
+/// The surface a change targets, resolved from the render strategy. Declared
+/// support that permits no write is refused before any surface is considered.
 fn target_surface(
     surfaces: &[ConfigSurface],
-    harness: &str,
+    adapter: &dyn Adapter,
 ) -> Result<(ConfigSurface, RenderStrategy)> {
-    surfaces
-        .iter()
-        .find_map(|surface| strategy_for(surface).map(|strategy| (surface.clone(), strategy)))
+    if let Some(reason) = declared_support_reason(adapter) {
+        return Err(CoreError::UnsupportedOperation {
+            harness: adapter.id().to_string(),
+            operation: CONFIGURE_PROVIDER.to_owned(),
+            reason,
+        });
+    }
+    first_renderable_surface(surfaces, adapter)
+        .map(|(surface, strategy)| (surface.clone(), strategy))
         .ok_or_else(|| CoreError::UnsupportedOperation {
-            harness: harness.to_owned(),
+            harness: adapter.id().to_string(),
             operation: "provider_lifecycle".to_owned(),
-            reason: "harness declares no writable provider-owned selectors (managed backend)"
-                .to_owned(),
+            reason: no_strategy_reason(surfaces),
         })
 }
 
@@ -879,6 +997,15 @@ fn is_secret_selector(selector: &str) -> bool {
     .any(|pat| lower.contains(pat))
 }
 
+/// Whether showing `value` under `selector` gives a secret away: the name
+/// says so, the `sk-` shape does, or a container may nest one.
+fn is_redacted(selector: &str, value: &Value) -> bool {
+    is_secret_selector(selector)
+        || value.is_object()
+        || value.is_array()
+        || value.as_str().is_some_and(|s| s.contains("sk-"))
+}
+
 /// Secret-bearing fields display set-ness and length only, never the value.
 fn secret_display(value: &Value) -> String {
     match value {
@@ -887,23 +1014,109 @@ fn secret_display(value: &Value) -> String {
     }
 }
 
-fn describe_field(selector: &str, value: Option<&Value>) -> String {
+/// A field as a diff line shows it, and whether any of it stayed hidden.
+fn describe_field(selector: &str, value: Option<&Value>) -> (String, bool) {
+    let is_url = selector.to_ascii_lowercase().contains("url");
     match value {
-        Some(v) => {
-            if is_secret_selector(selector) {
-                secret_display(v)
-            } else if let Value::String(s) = v {
-                if s.contains("sk-") {
-                    crate::error::RedactedString::placeholder().to_owned()
-                } else {
-                    s.clone()
-                }
-            } else {
-                format!("{v}")
-            }
+        Some(v) if is_redacted(selector, v) => (secret_display(v), true),
+        Some(Value::String(s)) if is_url => {
+            let shown = crate::health::redact_url(s);
+            let hidden = shown != *s;
+            (shown, hidden)
         }
-        None => "(absent)".to_owned(),
+        Some(Value::String(s)) => (s.clone(), false),
+        Some(v) => (v.to_string(), false),
+        None => ("(absent)".to_owned(), false),
     }
+}
+
+fn value_at<'a>(root: &'a Value, selector: &str) -> Option<&'a Value> {
+    let mut current = root;
+    for segment in selector.split('.') {
+        current = current.as_object()?.get(segment)?;
+    }
+    Some(current)
+}
+
+fn addressed_paths(op: &EngineOperation) -> Vec<String> {
+    let Selector::Key(target) = op.selector() else {
+        return Vec::new();
+    };
+    let mut paths = vec![target.clone()];
+    if let EditOperation::Merge { value, .. } = &op.kind
+        && let Some(leaves) = value.as_object()
+    {
+        paths.extend(leaves.keys().map(|key| format!("{target}.{key}")));
+    }
+    paths
+}
+
+#[derive(Debug, Default)]
+struct EditLines {
+    lines: Vec<String>,
+    redacted: Vec<String>,
+}
+
+impl EditLines {
+    fn changed(&mut self, selector: &str, old: Option<&Value>, new: &Value) {
+        let (old, old_hidden) = describe_field(selector, old);
+        let (new, new_hidden) = describe_field(selector, Some(new));
+        if old_hidden || new_hidden {
+            self.redacted.push(selector.to_owned());
+        }
+        self.lines.push(format!("{selector}: {old} -> {new}"));
+    }
+
+    fn removed(&mut self, selector: &str, old: Option<&Value>) {
+        let (old, hidden) = describe_field(selector, old);
+        if hidden {
+            self.redacted.push(selector.to_owned());
+        }
+        self.lines.push(format!("{selector}: {old} -> (removed)"));
+    }
+
+    /// A merge into the entry at `selector`: one line per leaf, then the
+    /// entry's keys that nothing in `addressed` touches.
+    fn merged(
+        &mut self,
+        selector: &str,
+        leaves: &serde_json::Map<String, Value>,
+        current: &Value,
+        addressed: &[String],
+    ) {
+        for (key, value) in leaves {
+            let leaf = format!("{selector}.{key}");
+            self.changed(&leaf, value_at(current, &leaf), value);
+        }
+        let keeps: Vec<&str> = value_at(current, selector)
+            .and_then(Value::as_object)
+            .map(|entry| {
+                entry
+                    .keys()
+                    .filter(|key| {
+                        !addressed
+                            .iter()
+                            .any(|path| path == &format!("{selector}.{key}"))
+                    })
+                    .map(String::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let shown = if keeps.is_empty() {
+            "(none)".to_owned()
+        } else {
+            keeps.join(", ")
+        };
+        self.lines.push(format!("{selector}: keeps {shown}"));
+    }
+}
+
+struct ChangePlan {
+    ops: Vec<EngineOperation>,
+    diff: EditLines,
+    warnings: Vec<String>,
+    kind: DocumentKind,
+    surface: ConfigSurface,
 }
 
 /// Build the operations (and redacted edit descriptions) for a change.
@@ -917,14 +1130,8 @@ fn plan_change(
     adapter: &dyn Adapter,
     change: &ProviderChange<'_>,
     surfaces: &[ConfigSurface],
-) -> Result<(
-    Vec<EngineOperation>,
-    Vec<String>,
-    Vec<String>,
-    DocumentKind,
-    ConfigSurface,
-)> {
-    let (surface, strategy) = target_surface(surfaces, &adapter.id())?;
+) -> Result<ChangePlan> {
+    let (surface, strategy) = target_surface(surfaces, adapter)?;
     let owned_keys = surface.owned_selectors.clone();
     let owned = |needle: &str| {
         surface
@@ -935,28 +1142,16 @@ fn plan_change(
     let path = instance.config_root.as_path().join(&surface.id);
     let current =
         load_surface_value(&path, surface.kind)?.unwrap_or(Value::Object(serde_json::Map::new()));
-    let read_selector = |selector: &str| -> Option<Value> {
-        let mut current_ref: Option<&Value> = Some(&current);
-        for segment in selector.split('.') {
-            current_ref = current_ref.and_then(|v| v.as_object().and_then(|o| o.get(segment)));
-        }
-        current_ref.cloned()
-    };
     let mut ops: Vec<EngineOperation> = Vec::new();
-    let mut edits: Vec<String> = Vec::new();
+    let mut diff = EditLines::default();
     let mut warnings: Vec<String> = Vec::new();
 
     let record = |ops: &mut Vec<EngineOperation>,
-                  edits: &mut Vec<String>,
+                  diff: &mut EditLines,
                   selector: &str,
                   value: Value,
                   owned_keys: &[String]| {
-        let before = read_selector(selector);
-        edits.push(format!(
-            "{selector}: {} -> {}",
-            describe_field(selector, before.as_ref()),
-            describe_field(selector, Some(&value))
-        ));
+        diff.changed(selector, value_at(&current, selector), &value);
         ops.push(set_op(selector, value, owned_keys.to_vec()));
     };
 
@@ -975,12 +1170,27 @@ fn plan_change(
                             ),
                         });
                     }
+                    let addressed: Vec<String> =
+                        render.operations.iter().flat_map(addressed_paths).collect();
                     for op in &render.operations {
-                        if let EditOperation::Set { selector, value } = &op.kind
-                            && let Selector::Key(key) = selector
-                        {
-                            record(&mut ops, &mut edits, key, value.clone(), &owned_keys);
+                        match &op.kind {
+                            EditOperation::Set {
+                                selector: Selector::Key(key),
+                                value,
+                            } => diff.changed(key, value_at(&current, key), value),
+                            EditOperation::Merge {
+                                selector: Selector::Key(key),
+                                value,
+                            } => {
+                                let Some(leaves) = value.as_object() else {
+                                    continue;
+                                };
+                                diff.merged(key, leaves, &current, &addressed);
+                            }
+                            // Only what the lines describe reaches the file.
+                            _ => continue,
                         }
+                        ops.push(op.clone());
                     }
                     warnings.extend(render.warnings);
                 }
@@ -1030,7 +1240,7 @@ fn plan_change(
                 }
                 _ => Value::String(model_entry.id.clone()),
             };
-            record(&mut ops, &mut edits, model_selector, value, &owned_keys);
+            record(&mut ops, &mut diff, model_selector, value, &owned_keys);
         }
         ProviderChange::RemoveProvider {
             provider_id,
@@ -1045,9 +1255,7 @@ fn plan_change(
                 RenderStrategy::ProviderOptions => {
                     // Single-provider shape: removal clears provider/options,
                     // valid only when they point at the removed provider.
-                    let current_provider = read_selector("provider");
-                    let matches_removed = current_provider
-                        .as_ref()
+                    let matches_removed = value_at(&current, "provider")
                         .and_then(Value::as_str)
                         .is_some_and(|v| v == provider_id.as_str());
                     if !matches_removed {
@@ -1072,29 +1280,20 @@ fn plan_change(
                 for sel in &surface.owned_selectors {
                     let lower = sel.to_ascii_lowercase();
                     if lower.contains("base_url") {
-                        edits.push(format!(
-                            "{sel}: {} -> (removed)",
-                            describe_field(sel, read_selector(sel).as_ref())
-                        ));
+                        diff.removed(sel, value_at(&current, sel));
                         ops.push(remove_op(sel, owned_keys.clone()));
                     }
                 }
             } else if strategy == RenderStrategy::ProviderOptions {
-                edits.push(format!(
-                    "provider: {} -> (removed)",
-                    describe_field("provider", read_selector("provider").as_ref())
-                ));
+                diff.removed("provider", value_at(&current, "provider"));
                 ops.push(remove_op("provider", owned_keys.clone()));
                 if owned("options") {
-                    edits.push(format!(
-                        "options: {} -> (removed)",
-                        describe_field("options", read_selector("options").as_ref())
-                    ));
+                    diff.removed("options", value_at(&current, "options"));
                     ops.push(remove_op("options", owned_keys));
                 }
             } else {
-                if read_selector(&entry_selector).is_some() {
-                    edits.push(format!("{entry_selector}: (removed)"));
+                if value_at(&current, &entry_selector).is_some() {
+                    diff.lines.push(format!("{entry_selector}: (removed)"));
                     ops.push(remove_op(&entry_selector, owned_keys.clone()));
                 }
                 // Dangling-default detection on the remaining references.
@@ -1108,12 +1307,11 @@ fn plan_change(
                     if !owned(selector) {
                         continue;
                     }
-                    let value = read_selector(selector);
-                    let references_removed =
-                        value.as_ref().and_then(Value::as_str).is_some_and(|v| {
-                            v == provider_id.as_str()
-                                || v.starts_with(&format!("{}/", provider_id.as_str()))
-                        });
+                    let value = value_at(&current, selector);
+                    let references_removed = value.and_then(Value::as_str).is_some_and(|v| {
+                        v == provider_id.as_str()
+                            || v.starts_with(&format!("{}/", provider_id.as_str()))
+                    });
                     if references_removed {
                         match reassign_to {
                             Some(next) => {
@@ -1126,17 +1324,13 @@ fn plan_change(
                                 } else {
                                     Value::String(next.id.to_string())
                                 };
-                                edits.push(format!(
-                                    "{selector}: {} -> {}",
-                                    describe_field(selector, value.as_ref()),
-                                    describe_field(selector, Some(&new_value))
-                                ));
+                                diff.changed(selector, value, &new_value);
                                 ops.push(set_op(selector, new_value, owned_keys.clone()));
                             }
                             None => {
                                 dangling.push(format!(
                                     "{selector}={}",
-                                    describe_field(selector, value.as_ref())
+                                    describe_field(selector, value).0
                                 ));
                             }
                         }
@@ -1154,7 +1348,13 @@ fn plan_change(
             }
         }
     }
-    Ok((ops, edits, warnings, surface.kind, surface))
+    Ok(ChangePlan {
+        ops,
+        diff,
+        warnings,
+        kind: surface.kind,
+        surface,
+    })
 }
 
 /// Preview a lifecycle change (read-only, redacted; PRV-08).
@@ -1164,16 +1364,17 @@ pub fn preview_provider_change(
     change: &ProviderChange<'_>,
 ) -> ProviderChangePreview {
     let surfaces = adapter.config_surfaces();
-    let surface_id = target_surface(&surfaces, &adapter.id()).map(|(s, _)| s.id);
+    let surface_id = target_surface(&surfaces, adapter).map(|(s, _)| s.id);
     match surface_id {
         Ok(surface_id) => {
             let path = instance.config_root.as_path().join(&surface_id);
             match plan_change(instance, adapter, change, &surfaces) {
-                Ok((_, edits, warnings, _, _)) => ProviderChangePreview {
+                Ok(plan) => ProviderChangePreview {
                     surface_id,
                     path,
-                    edits,
-                    warnings,
+                    edits: plan.diff.lines,
+                    redacted_fields: plan.diff.redacted,
+                    warnings: plan.warnings,
                     supported: true,
                     unsupported_reason: None,
                 },
@@ -1181,6 +1382,7 @@ pub fn preview_provider_change(
                     surface_id,
                     path,
                     edits: Vec::new(),
+                    redacted_fields: Vec::new(),
                     warnings: Vec::new(),
                     supported: false,
                     unsupported_reason: Some(reason),
@@ -1189,6 +1391,7 @@ pub fn preview_provider_change(
                     surface_id,
                     path,
                     edits: Vec::new(),
+                    redacted_fields: Vec::new(),
                     warnings: vec![other.to_string()],
                     supported: true,
                     unsupported_reason: None,
@@ -1199,6 +1402,7 @@ pub fn preview_provider_change(
             surface_id: "(none)".to_owned(),
             path: PathBuf::new(),
             edits: Vec::new(),
+            redacted_fields: Vec::new(),
             warnings: Vec::new(),
             supported: false,
             unsupported_reason: Some(reason),
@@ -1207,6 +1411,7 @@ pub fn preview_provider_change(
             surface_id: "(none)".to_owned(),
             path: PathBuf::new(),
             edits: Vec::new(),
+            redacted_fields: Vec::new(),
             warnings: vec![other.to_string()],
             supported: false,
             unsupported_reason: None,
@@ -1245,38 +1450,56 @@ fn ensure_table<'t>(
     ensure_table(child, rest)
 }
 
-/// Apply engine Set/Remove operations to a TOML document in place,
+/// Apply engine Set/Merge/Remove operations to a TOML document in place,
 /// preserving decor of untouched keys.
 fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) -> Result<()> {
+    let set_leaf = |doc: &mut toml_edit::DocumentMut, key: &str, value: &Value| -> Result<()> {
+        let segments: Vec<&str> = key.split('.').collect();
+        let Some((last, parents)) = segments.split_last() else {
+            return Ok(());
+        };
+        let Some(table) = ensure_table(doc.as_table_mut(), parents) else {
+            return Err(CoreError::UnsupportedOperation {
+                harness: "toml".to_owned(),
+                operation: "provider_render".to_owned(),
+                reason: format!("dotted key `{key}` crosses a non-table value; refusing the write"),
+            });
+        };
+        if table.get(last).is_some() {
+            // Index assignment keeps the existing key's decor
+            // (comments, spacing); `insert` would drop it.
+            table[last] = crate::toml_convert::json_value_to_toml_lenient(value);
+        } else {
+            table.insert(last, crate::toml_convert::json_value_to_toml_lenient(value));
+        }
+        Ok(())
+    };
+    let non_key = || CoreError::UnsupportedOperation {
+        harness: "toml".to_owned(),
+        operation: "provider_render".to_owned(),
+        reason: "only key selectors render into toml".to_owned(),
+    };
     for op in ops {
         match &op.kind {
             EditOperation::Set { selector, value } => {
                 let Selector::Key(key) = selector else {
+                    return Err(non_key());
+                };
+                set_leaf(doc, key, value)?;
+            }
+            EditOperation::Merge { selector, value } => {
+                let Selector::Key(key) = selector else {
+                    return Err(non_key());
+                };
+                let Some(entry) = value.as_object() else {
                     return Err(CoreError::UnsupportedOperation {
                         harness: "toml".to_owned(),
                         operation: "provider_render".to_owned(),
-                        reason: "only key selectors render into toml".to_owned(),
+                        reason: "a toml merge needs an object of leaves".to_owned(),
                     });
                 };
-                let segments: Vec<&str> = key.split('.').collect();
-                let Some((last, parents)) = segments.split_last() else {
-                    continue;
-                };
-                let Some(table) = ensure_table(doc.as_table_mut(), parents) else {
-                    return Err(CoreError::UnsupportedOperation {
-                        harness: "toml".to_owned(),
-                        operation: "provider_render".to_owned(),
-                        reason: format!(
-                            "dotted key `{key}` crosses a non-table value; refusing the write"
-                        ),
-                    });
-                };
-                if table.get(last).is_some() {
-                    // Index assignment keeps the existing key's decor
-                    // (comments, spacing); `insert` would drop it.
-                    table[last] = crate::toml_convert::json_value_to_toml_lenient(value);
-                } else {
-                    table.insert(last, crate::toml_convert::json_value_to_toml_lenient(value));
+                for (leaf, leaf_value) in entry {
+                    set_leaf(doc, &format!("{key}.{leaf}"), leaf_value)?;
                 }
             }
             EditOperation::Remove { selector } => {
@@ -1302,7 +1525,7 @@ fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) 
                 return Err(CoreError::UnsupportedOperation {
                     harness: "toml".to_owned(),
                     operation: "provider_render".to_owned(),
-                    reason: "provider rendering uses set/remove only".to_owned(),
+                    reason: "provider rendering uses set, merge and remove only".to_owned(),
                 });
             }
         }
@@ -1320,8 +1543,13 @@ pub fn commit_provider_change(
     change: &ProviderChange<'_>,
     options: &ProviderChangeOptions,
 ) -> Result<ProviderChangeOutcome> {
-    let (ops, edits, warnings, kind, surface) =
-        plan_change(instance, adapter, change, &adapter.config_surfaces())?;
+    let ChangePlan {
+        ops,
+        diff,
+        warnings,
+        kind,
+        surface,
+    } = plan_change(instance, adapter, change, &adapter.config_surfaces())?;
     if ops.is_empty() {
         return Err(CoreError::Validation {
             field: "provider_change".to_owned(),
@@ -1469,7 +1697,7 @@ pub fn commit_provider_change(
         });
     }
     Ok(ProviderChangeOutcome {
-        applied: edits,
+        applied: diff.lines,
         path,
         warnings,
     })
@@ -1503,6 +1731,16 @@ mod tests {
             created_at: "2026-08-26T12:00:00Z".to_owned(),
             adapter_revision: "0.1.0".to_owned(),
         }
+    }
+
+    /// Entry names under an instance root, sorted.
+    fn entries_under(instance: &Instance) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(instance.config_root.as_path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     /// A provider that can render for all five fixture harnesses:
@@ -1556,11 +1794,8 @@ mod tests {
             let selector_summary: Vec<String> = render
                 .operations
                 .iter()
-                .filter_map(|op| match &op.kind {
-                    EditOperation::Set {
-                        selector: Selector::Key(k),
-                        ..
-                    } => Some(k.clone()),
+                .filter_map(|op| match op.selector() {
+                    Selector::Key(k) => Some(k.clone()),
                     _ => None,
                 })
                 .collect();
@@ -1638,7 +1873,7 @@ mod tests {
         let dir = tmp_dir("unsupported");
         let provider = universal_provider("unsupported-prov");
         let instance = instance_in(&dir, "generic", "gen");
-        // A managed-backend style adapter with no provider-owned selectors.
+        // A catalog-row placeholder that declares no provider operation.
         let generic = crate::adapter::GenericAdapter::new(
             HarnessId::new("generic-harness").unwrap(),
             "Generic",
@@ -1657,7 +1892,9 @@ mod tests {
         assert!(
             reason
                 .reason
-                .contains("no writable provider-owned selectors")
+                .contains("declares no `configure_provider` operation"),
+            "got: {}",
+            reason.reason
         );
 
         let preview = preview_provider_change(
@@ -1668,7 +1905,53 @@ mod tests {
             },
         );
         assert!(!preview.supported);
-        assert!(preview.unsupported_reason.is_some());
+        assert!(
+            preview.unsupported_reason.as_deref().is_some_and(|reason| reason
+                .contains("declares no `configure_provider` operation")),
+            "got: {:?}",
+            preview.unsupported_reason
+        );
+        match commit_provider_change(
+            &instance,
+            &generic,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+            &ProviderChangeOptions::default(),
+        ) {
+            Err(CoreError::UnsupportedOperation { operation, .. }) => {
+                assert_eq!(operation, "configure_provider");
+            }
+            Err(other) => panic!("expected UnsupportedOperation, got {other:?}"),
+            Ok(outcome) => panic!("the placeholder took a provider: {:?}", outcome.applied),
+        }
+        assert_eq!(entries_under(&instance), Vec::<String>::new());
+
+        // A harness that owns no provider selector keeps the surface reason.
+        let hax = crate::adapters::hax::HaxAdapter::new().unwrap();
+        let instance = instance_in(&dir, "hax", "hax");
+        let outcome = render_provider_into_adapter(&provider, None, &hax, &instance);
+        let RenderOutcome::Unsupported(reason) = outcome else {
+            panic!("expected unsupported for hax");
+        };
+        assert!(
+            reason
+                .reason
+                .contains("no writable provider-owned selectors"),
+            "got: {}",
+            reason.reason
+        );
+        let preview = preview_provider_change(
+            &instance,
+            &hax,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        assert_eq!(
+            preview.unsupported_reason.as_deref(),
+            Some(reason.reason.as_str())
+        );
 
         let codex = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
         let mut anthropic_only = ProviderDefinition::new(
@@ -1952,19 +2235,47 @@ mod tests {
         assert!(!is_secret_selector("base_url"));
 
         let ghp = Value::String("ghp_16charssecretvalue".to_owned());
-        let shown = describe_field("env.GITHUB_TOKEN", Some(&ghp));
+        let (shown, hidden) = describe_field("env.GITHUB_TOKEN", Some(&ghp));
+        assert!(hidden);
         assert!(shown.contains("[REDACTED len="), "shown: {shown}");
         assert!(!shown.contains("ghp_"), "token leaked: {shown}");
         let xoxb = Value::String("xoxb-secret-slack-token".to_owned());
-        assert!(!describe_field("api_key", Some(&xoxb)).contains("xoxb-"));
+        assert!(!describe_field("api_key", Some(&xoxb)).0.contains("xoxb-"));
         assert_eq!(
             describe_field("model", Some(&Value::String("glm-4".to_owned()))),
-            "glm-4"
+            ("glm-4".to_owned(), false)
         );
-        assert_eq!(describe_field("api_key", None), "(absent)");
+        assert_eq!(
+            describe_field("api_key", None),
+            ("(absent)".to_owned(), false)
+        );
         // The sk- shape stays redacted even under an innocent selector.
         let sk = Value::String("sk-live-abc123".to_owned());
-        assert!(!describe_field("model", Some(&sk)).contains("sk-live-abc123"));
+        assert!(
+            !describe_field("model", Some(&sk))
+                .0
+                .contains("sk-live-abc123")
+        );
+        // A container may nest a secret its selector does not name.
+        let nested = serde_json::json!({"apiKey": "hidden-under-an-innocent-name"});
+        assert_eq!(
+            describe_field("provider.glm", Some(&nested)),
+            ("[REDACTED]".to_owned(), true)
+        );
+        // A URL can carry its key in the query string.
+        let url = Value::String("https://gw.example/v1?api_key=qwertyuiop123&v=4".to_owned());
+        assert_eq!(
+            describe_field("model_providers.glm.base_url", Some(&url)),
+            (
+                "https://gw.example/v1?api_key=[REDACTED]&v=4".to_owned(),
+                true
+            )
+        );
+        let plain = Value::String("https://api.example.com/v1".to_owned());
+        assert_eq!(
+            describe_field("model_providers.glm.base_url", Some(&plain)),
+            ("https://api.example.com/v1".to_owned(), false)
+        );
     }
 
     #[test]
@@ -2019,8 +2330,8 @@ mod tests {
     #[test]
     fn commit_refuses_unparseable_yaml_instead_of_resetting() {
         let dir = tmp_dir("yaml-unparseable");
-        let adapter = crate::adapters::continue_dev::ContinueDevAdapter::new().unwrap();
-        let instance = instance_in(&dir, "continue", "yaml-bad");
+        let adapter = crate::adapters::hermes::HermesAdapter::new().unwrap();
+        let instance = instance_in(&dir, "hermes-agent", "yaml-bad");
         let config = instance.config_root.as_path().join("config.yaml");
         let original = b"{ [ this is not yaml";
         std::fs::write(&config, original).unwrap();
@@ -2042,8 +2353,8 @@ mod tests {
     #[test]
     fn commit_refuses_yaml_sequence_root_instead_of_resetting() {
         let dir = tmp_dir("yaml-sequence");
-        let adapter = crate::adapters::continue_dev::ContinueDevAdapter::new().unwrap();
-        let instance = instance_in(&dir, "continue", "yaml-seq");
+        let adapter = crate::adapters::hermes::HermesAdapter::new().unwrap();
+        let instance = instance_in(&dir, "hermes-agent", "yaml-seq");
         let config = instance.config_root.as_path().join("config.yaml");
         let original = b"- a\n- b\n";
         std::fs::write(&config, original).unwrap();
@@ -2116,11 +2427,11 @@ mod tests {
             "{\n  \"env\": {\n    \"ANTHROPIC_BASE_URL\": \"https://api.example.com/anthropic\"\n  },\n  \"model\": \"model-a\"\n}\n"
         );
 
-        let cd = crate::adapters::continue_dev::ContinueDevAdapter::new().unwrap();
-        let inst = instance_in(&dir, "continue", "pin-yaml");
+        let hermes = crate::adapters::hermes::HermesAdapter::new().unwrap();
+        let inst = instance_in(&dir, "hermes-agent", "pin-yaml");
         commit_provider_change(
             &inst,
-            &cd,
+            &hermes,
             &ProviderChange::AddOrUpdate {
                 provider: &universal_provider("pin-prov"),
             },
@@ -2129,7 +2440,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(inst.config_root.as_path().join("config.yaml")).unwrap(),
-            "provider:\n  pin-prov:\n    options:\n      baseUrl: https://api.example.com/v1\n    apiKey: '{env:UNIVERSAL_API_KEY}'\nmodel: pin-prov/model-a\n"
+            "providers:\n  pin-prov:\n    base_url: https://api.example.com/v1\n    api_key_env: UNIVERSAL_API_KEY\n"
         );
 
         let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
@@ -2175,13 +2486,13 @@ mod tests {
             "foreign keys keep their original order ahead of appended provider keys"
         );
 
-        let cd = crate::adapters::continue_dev::ContinueDevAdapter::new().unwrap();
-        let inst = instance_in(&dir, "continue", "rw-yaml");
+        let hermes = crate::adapters::hermes::HermesAdapter::new().unwrap();
+        let inst = instance_in(&dir, "hermes-agent", "rw-yaml");
         let config = inst.config_root.as_path().join("config.yaml");
         std::fs::write(&config, "zebra: 1\nforeign: true\nalpha:\n  - 1\n  - 2\n").unwrap();
         commit_provider_change(
             &inst,
-            &cd,
+            &hermes,
             &ProviderChange::AddOrUpdate {
                 provider: &universal_provider("rw-prov"),
             },
@@ -2190,7 +2501,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
-            "zebra: 1\nforeign: true\nalpha:\n- 1\n- 2\nprovider:\n  rw-prov:\n    options:\n      baseUrl: https://api.example.com/v1\n    apiKey: '{env:UNIVERSAL_API_KEY}'\nmodel: rw-prov/model-a\n"
+            "zebra: 1\nforeign: true\nalpha:\n- 1\n- 2\nproviders:\n  rw-prov:\n    base_url: https://api.example.com/v1\n    api_key_env: UNIVERSAL_API_KEY\n"
         );
 
         let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
@@ -2244,8 +2555,8 @@ mod tests {
             "quote/backslash/newline stay escaped, non-ASCII stays raw"
         );
 
-        let cd = crate::adapters::continue_dev::ContinueDevAdapter::new().unwrap();
-        let inst = instance_in(&dir, "continue", "esc-yaml");
+        let hermes = crate::adapters::hermes::HermesAdapter::new().unwrap();
+        let inst = instance_in(&dir, "hermes-agent", "esc-yaml");
         let config = inst.config_root.as_path().join("config.yaml");
         std::fs::write(
             &config,
@@ -2254,7 +2565,7 @@ mod tests {
         .unwrap();
         commit_provider_change(
             &inst,
-            &cd,
+            &hermes,
             &ProviderChange::AddOrUpdate {
                 provider: &universal_provider("esc-prov"),
             },
@@ -2263,7 +2574,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
-            "msg: \"she said \\\"hi\\\" \\ttab \u{e9}nd\"\ndone: true\nprovider:\n  esc-prov:\n    options:\n      baseUrl: https://api.example.com/v1\n    apiKey: '{env:UNIVERSAL_API_KEY}'\nmodel: esc-prov/model-a\n"
+            "msg: \"she said \\\"hi\\\" \\ttab \u{e9}nd\"\ndone: true\nproviders:\n  esc-prov:\n    base_url: https://api.example.com/v1\n    api_key_env: UNIVERSAL_API_KEY\n"
         );
 
         let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
@@ -2305,6 +2616,910 @@ mod tests {
             std::fs::read_to_string(&settings).unwrap(),
             "{\n  \"done\": true,\n  \"env\": {\n    \"ANTHROPIC_BASE_URL\": \"https://api.example.com/anthropic\"\n  },\n  \"model\": \"model-a\"\n}\n",
             "comment-free jsonc commits through the same writer as json"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The custom-provider entry `OpenCode` reads (opencode.md §1, §3): `npm`,
+    /// `name`, and an `options` object holding `baseURL` and `apiKey`.
+    #[test]
+    fn commit_opencode_entry_bytes_are_pinned() {
+        let dir = tmp_dir("opencode-pins");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+
+        let inst = instance_in(&dir, "opencode", "pin-fresh");
+        commit_provider_change(
+            &inst,
+            &oc,
+            &ProviderChange::AddOrUpdate {
+                provider: &universal_provider("pin-prov"),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(inst.config_root.as_path().join("opencode.json")).unwrap(),
+            "{\n  \"provider\": {\n    \"pin-prov\": {\n      \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"Universal\",\n      \"options\": {\n        \"baseURL\": \"https://api.example.com/v1\",\n        \"apiKey\": \"{env:UNIVERSAL_API_KEY}\"\n      }\n    }\n  },\n  \"model\": \"pin-prov/model-a\"\n}\n"
+        );
+
+        let inst = instance_in(&dir, "opencode", "pin-rewrite");
+        let config = inst.config_root.as_path().join("opencode.json");
+        std::fs::write(
+            &config,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "zebra": 1,
+  "provider": {
+    "openrouter": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "OpenRouter",
+      "options": {"baseURL": "https://openrouter.ai/api/v1"},
+      "models": {"anthropic/claude-sonnet-4": {"name": "Claude Sonnet 4"}}
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        commit_provider_change(
+            &inst,
+            &oc,
+            &ProviderChange::AddOrUpdate {
+                provider: &universal_provider("rw-prov"),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"zebra\": 1,\n  \"provider\": {\n    \"openrouter\": {\n      \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"OpenRouter\",\n      \"options\": {\n        \"baseURL\": \"https://openrouter.ai/api/v1\"\n      },\n      \"models\": {\n        \"anthropic/claude-sonnet-4\": {\n          \"name\": \"Claude Sonnet 4\"\n        }\n      }\n    },\n    \"rw-prov\": {\n      \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"Universal\",\n      \"options\": {\n        \"baseURL\": \"https://api.example.com/v1\",\n        \"apiKey\": \"{env:UNIVERSAL_API_KEY}\"\n      }\n    }\n  },\n  \"model\": \"rw-prov/model-a\"\n}\n",
+            "foreign keys and a foreign provider entry survive; the new entry is appended"
+        );
+
+        let inst = instance_in(&dir, "opencode", "pin-escape");
+        let config = inst.config_root.as_path().join("opencode.json");
+        let mut provider = universal_provider("esc-prov");
+        provider.display_name = "she said \"hi\" \\tab \u{e9}nd".to_owned();
+        commit_provider_change(
+            &inst,
+            &oc,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "{\n  \"provider\": {\n    \"esc-prov\": {\n      \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"she said \\\"hi\\\" \\\\tab \u{e9}nd\",\n      \"options\": {\n        \"baseURL\": \"https://api.example.com/v1\",\n        \"apiKey\": \"{env:UNIVERSAL_API_KEY}\"\n      }\n    }\n  },\n  \"model\": \"esc-prov/model-a\"\n}\n",
+            "the free-text name keeps JSON escaping; non-ASCII stays raw"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The entry a render leaves for `provider` once the engine applies it.
+    fn entry_of(render: &ProviderRender, provider: &ProviderDefinition) -> Value {
+        let mut value = Value::Object(serde_json::Map::new());
+        let path = std::path::Path::new("(render)");
+        for op in &render.operations {
+            superai_config::executor::apply_to_value(path, &mut value, op).expect("render applies");
+        }
+        value["provider"][provider.id.as_str()].clone()
+    }
+
+    /// `npm` follows the provider's protocol, and an anthropic-protocol
+    /// provider is pointed at the endpoint that serves anthropic.
+    #[test]
+    fn opencode_npm_and_endpoint_follow_the_protocol() {
+        let dir = tmp_dir("opencode-npm");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "pkg");
+        for (protocol, npm, base_url) in [
+            (
+                Protocol::OpenAiChat,
+                "@ai-sdk/openai-compatible",
+                "https://api.example.com/v1",
+            ),
+            (
+                Protocol::OpenAiResponses,
+                "@ai-sdk/openai",
+                "https://api.example.com/v1",
+            ),
+            (
+                Protocol::Anthropic,
+                "@ai-sdk/anthropic",
+                "https://api.example.com/anthropic",
+            ),
+        ] {
+            let mut provider = universal_provider("pkg-prov");
+            provider.protocol = protocol;
+            let RenderOutcome::Supported(render) =
+                render_provider_into_adapter(&provider, None, &oc, &instance)
+            else {
+                panic!("{protocol} did not render")
+            };
+            let entry = entry_of(&render, &provider);
+            assert_eq!(entry["npm"], npm, "{protocol}");
+            assert_eq!(entry["options"]["baseURL"], base_url, "{protocol}");
+            assert_eq!(entry["name"], "Universal", "{protocol}");
+            assert_eq!(
+                entry["options"]["apiKey"], "{env:UNIVERSAL_API_KEY}",
+                "{protocol}"
+            );
+            assert!(
+                entry.get("apiKey").is_none(),
+                "{protocol}: apiKey belongs inside options, got {entry}"
+            );
+        }
+        for protocol in [Protocol::Gemini, Protocol::Other] {
+            let mut provider = universal_provider("pkg-prov");
+            provider.protocol = protocol;
+            let RenderOutcome::Unsupported(reason) =
+                render_provider_into_adapter(&provider, None, &oc, &instance)
+            else {
+                panic!("{protocol} has no documented package to load")
+            };
+            assert_eq!(reason.protocol, protocol);
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn opencode_entry_without_a_usable_env_var_name_carries_no_api_key() {
+        let dir = tmp_dir("opencode-no-key");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "no-key");
+        let mut nameless = universal_provider("nameless-prov");
+        nameless.auth.env_var_names.clear();
+        // A name that closes the `{env:...}` brace would let the harness
+        // substitute a second expression, here a file read.
+        let mut break_out = universal_provider("breakout-prov");
+        break_out.auth.env_var_names = vec!["KEY}{file:/etc/hostname".to_owned()];
+        for provider in [&nameless, &break_out] {
+            let outcome = commit_provider_change(
+                &instance,
+                &oc,
+                &ProviderChange::AddOrUpdate { provider },
+                &ProviderChangeOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                outcome
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("no usable auth env var name")),
+                "{}: {:?}",
+                provider.id,
+                outcome.warnings
+            );
+            let config: Value = serde_json::from_str(
+                &std::fs::read_to_string(instance.config_root.as_path().join("opencode.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            let entry = &config["provider"][provider.id.as_str()];
+            assert_eq!(entry["options"]["baseURL"], "https://api.example.com/v1");
+            assert!(
+                entry["options"].get("apiKey").is_none() && entry.get("apiKey").is_none(),
+                "{}: {entry}",
+                provider.id
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The `OpenCode` forks share the entry shape and write it to their
+    /// global file: Kilo CLI resolves `{env:VAR}` only in trusted config.
+    #[test]
+    fn opencode_forks_render_the_same_entry_in_a_user_scope_file() {
+        let dir = tmp_dir("opencode-forks");
+        let adapters: Vec<Box<dyn Adapter>> = vec![
+            Box::new(crate::adapters::opencode::OpenCodeAdapter::new().unwrap()),
+            Box::new(crate::adapters::kilocode_cli::KilocodeCliAdapter::new().unwrap()),
+            Box::new(crate::adapters::mimo::MimoAdapter::new().unwrap()),
+        ];
+        let provider = universal_provider("fork-prov");
+        let mut entries = Vec::new();
+        for adapter in &adapters {
+            let instance = instance_in(&dir, adapter.id().as_str(), "fork");
+            let RenderOutcome::Supported(render) =
+                render_provider_into_adapter(&provider, None, adapter.as_ref(), &instance)
+            else {
+                panic!("{} did not render", adapter.id())
+            };
+            let surface = adapter
+                .config_surfaces()
+                .into_iter()
+                .find(|s| s.id == render.surface_id)
+                .expect("rendered surface is declared");
+            assert_eq!(
+                surface.scope,
+                crate::adapter::ConfigScope::User,
+                "{} must not take the entry in a project file",
+                adapter.id()
+            );
+            entries.push(entry_of(&render, &provider));
+        }
+        assert!(
+            entries.windows(2).all(|pair| pair[0] == pair[1]),
+            "forks diverged: {entries:?}"
+        );
+        assert_eq!(entries[0]["npm"], "@ai-sdk/openai-compatible");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// continue-dev, copilot-cli and junie-cli own a `provider` selector that
+    /// is not a provider map, and kilo-code names its file by a label. None
+    /// declares a shape, so each refuses the entry.
+    #[test]
+    fn harnesses_without_a_declared_shape_refuse_provider_changes() {
+        let dir = tmp_dir("no-shape");
+        let adapters: Vec<Box<dyn Adapter>> = vec![
+            Box::new(crate::adapters::continue_dev::ContinueDevAdapter::new().unwrap()),
+            Box::new(crate::adapters::copilot_cli::CopilotCliAdapter::new().unwrap()),
+            Box::new(crate::adapters::junie::JunieAdapter::new().unwrap()),
+            Box::new(crate::adapters::kilo::KiloAdapter::new().unwrap()),
+        ];
+        let provider = universal_provider("shapeless-prov");
+        for adapter in &adapters {
+            let instance = instance_in(&dir, adapter.id().as_str(), "refuse");
+            let RenderOutcome::Unsupported(reason) =
+                render_provider_into_adapter(&provider, None, adapter.as_ref(), &instance)
+            else {
+                panic!("{} rendered without a declared shape", adapter.id())
+            };
+            assert!(
+                reason.reason.contains("declares no provider shape"),
+                "{}: {}",
+                adapter.id(),
+                reason.reason
+            );
+            let preview = preview_provider_change(
+                &instance,
+                adapter.as_ref(),
+                &ProviderChange::AddOrUpdate {
+                    provider: &provider,
+                },
+            );
+            assert!(!preview.supported, "{}", adapter.id());
+            assert_eq!(preview.surface_id, "(none)", "{}", adapter.id());
+            assert!(preview.edits.is_empty(), "{}", adapter.id());
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn inspect_detects_an_opencode_entry_through_its_options_base_url() {
+        let dir = tmp_dir("inspect-opencode");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "inspect");
+        std::fs::write(
+            instance.config_root.as_path().join("opencode.jsonc"),
+            "{\n  // user comment\n  \"provider\": {\n    \"anthropic\": {\n      \"options\": { \"baseURL\": \"https://api.anthropic.com\" }\n    }\n  }\n}\n",
+        )
+        .unwrap();
+        let providers = crate::provider::bundled_providers().unwrap();
+        let report = inspect_effective_provider(&instance, &oc, providers).unwrap();
+        assert_eq!(
+            report.detected_provider.expect("detected").id.as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(report.winning_layer.as_deref(), Some("opencode.jsonc"));
+        assert_eq!(report.compatibility, CompatVerdict::Compatible);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An entry already on disk can hold a literal key. The leaf's name
+    /// hides it from the preview and the applied edits whatever its shape,
+    /// and the preview names the leaf it hid.
+    #[test]
+    fn preview_and_commit_hide_a_key_nested_in_an_existing_entry() {
+        let dir = tmp_dir("nested-key");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "nested");
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        std::fs::write(
+            instance.config_root.as_path().join("opencode.json"),
+            format!(r#"{{"provider": {{"pin-prov": {{"options": {{"apiKey": "{sentinel}"}}}}}}}}"#),
+        )
+        .unwrap();
+        let provider = universal_provider("pin-prov");
+        let preview = preview_provider_change(
+            &instance,
+            &oc,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported);
+        assert!(
+            preview
+                .edits
+                .iter()
+                .any(|e| e.starts_with("provider.pin-prov.options.apiKey: [REDACTED")),
+            "{:?}",
+            preview.edits
+        );
+        assert_eq!(
+            preview.redacted_fields,
+            ["provider.pin-prov.options.apiKey"]
+        );
+        assert!(
+            !format!("{preview:?}").contains(sentinel),
+            "preview leaked the key: {preview:?}"
+        );
+        let outcome = commit_provider_change(
+            &instance,
+            &oc,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            !format!("{outcome:?}").contains(sentinel),
+            "outcome leaked the key: {outcome:?}"
+        );
+
+        // zcode keeps its key in a single `options` object that removal clears.
+        let zc = crate::adapters::zcode::ZcodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "zcode", "nested");
+        std::fs::write(
+            instance.config_root.as_path().join("config.json"),
+            format!(r#"{{"provider": "z-prov", "options": {{"apiKey": "{sentinel}"}}}}"#),
+        )
+        .unwrap();
+        let preview = preview_provider_change(
+            &instance,
+            &zc,
+            &ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("z-prov").unwrap(),
+                reassign_to: None,
+            },
+        );
+        assert!(preview.supported);
+        assert!(
+            preview
+                .edits
+                .iter()
+                .any(|e| e == "options: [REDACTED] -> (removed)"),
+            "{:?}",
+            preview.edits
+        );
+        assert_eq!(preview.redacted_fields, ["options"]);
+        assert!(
+            !format!("{preview:?}").contains(sentinel),
+            "removal preview leaked the key: {preview:?}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A key can ride inside the endpoint already on disk; the preview hides
+    /// it and names the leaf.
+    #[test]
+    fn preview_hides_a_key_carried_in_an_existing_base_url_query() {
+        let dir = tmp_dir("url-query-key");
+        let adapter = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "url-query");
+        std::fs::write(
+            instance.config_root.as_path().join("config.toml"),
+            "[model_providers.glm]\nbase_url = \"https://gw.example.com/v1?api_key=querysentinel98765&v=4\"\n",
+        )
+        .unwrap();
+        let provider = universal_provider("glm");
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported);
+        assert!(
+            !format!("{preview:?}").contains("querysentinel98765"),
+            "preview leaked the key: {preview:?}"
+        );
+        assert!(
+            preview.edits.iter().any(|line| line
+                == "model_providers.glm.base_url: https://gw.example.com/v1?api_key=[REDACTED]&v=4 -> https://api.example.com/v1"),
+            "{:?}",
+            preview.edits
+        );
+        assert_eq!(preview.redacted_fields, ["model_providers.glm.base_url"]);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    fn commit_add(
+        instance: &Instance,
+        adapter: &dyn Adapter,
+        provider: &ProviderDefinition,
+    ) -> ProviderChangeOutcome {
+        commit_provider_change(
+            instance,
+            adapter,
+            &ProviderChange::AddOrUpdate { provider },
+            &ProviderChangeOptions::default(),
+        )
+        .expect("provider change commits")
+    }
+
+    /// A re-render merges into an entry superai owns: the keys the user put
+    /// inside it and their comments stay, and a second commit writes the
+    /// same bytes.
+    #[test]
+    fn rerender_merges_into_an_owned_codex_entry_and_is_stable() {
+        let dir = tmp_dir("rerender-codex");
+        let adapter = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "rerender");
+        let config = instance.config_root.as_path().join("config.toml");
+        std::fs::write(
+            &config,
+            r#"# top comment
+model = "gpt-4o"
+
+[model_providers.glm]
+# retry budget, tuned by hand
+request_max_retries = 7
+# endpoint an earlier render wrote
+base_url = "https://old.example.com/api"
+name = "Old name"
+http_headers = { "X-Trace" = "on" }
+"#,
+        )
+        .unwrap();
+        let provider = universal_provider("glm");
+
+        let outcome = commit_add(&instance, &adapter, &provider);
+        assert!(
+            outcome
+                .applied
+                .iter()
+                .any(|line| line == "model_providers.glm: keeps request_max_retries, http_headers"),
+            "{:?}",
+            outcome.applied
+        );
+        let first = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(
+            first,
+            r#"# top comment
+model = "model-a"
+model_provider = "glm"
+
+[model_providers.glm]
+# retry budget, tuned by hand
+request_max_retries = 7
+# endpoint an earlier render wrote
+base_url = "https://api.example.com/v1"
+name = "Universal"
+http_headers = { "X-Trace" = "on" }
+env_key = "UNIVERSAL_API_KEY"
+wire_api = "chat"
+"#,
+            "modelled keys change in place, the rest of the entry stays where it was"
+        );
+        assert!(
+            superai_config::backup::list_backups(&config).is_ok_and(|backups| !backups.is_empty()),
+            "a re-render backs up the file it rewrites"
+        );
+
+        commit_add(&instance, &adapter, &provider);
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            first,
+            "a second commit rewrites nothing"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The other table strategies merge the same way: a foreign key inside
+    /// a `providers` entry, or inside zcode's `options`, outlives a re-render.
+    #[test]
+    fn rerender_keeps_a_foreign_key_in_every_table_strategy() {
+        struct Case {
+            adapter: Box<dyn Adapter>,
+            kind: DocumentKind,
+            seed: &'static str,
+            entry: &'static str,
+            endpoint: &'static str,
+            foreign: &'static str,
+        }
+        let yaml_seed =
+            "providers:\n  pin-prov:\n    base_url: https://old.example.com/v1\n    retries: 3\n";
+        let cases = [
+            Case {
+                adapter: Box::new(crate::adapters::hermes::HermesAdapter::new().unwrap()),
+                kind: DocumentKind::Yaml,
+                seed: yaml_seed,
+                entry: "providers.pin-prov",
+                endpoint: "base_url",
+                foreign: "retries",
+            },
+            Case {
+                adapter: Box::new(crate::adapters::kimi_code::KimiCodeAdapter::new().unwrap()),
+                kind: DocumentKind::Toml,
+                seed: "[providers.pin-prov]\nbase_url = \"https://old.example.com/v1\"\n# user note\nretries = 3\n",
+                entry: "providers.pin-prov",
+                endpoint: "base_url",
+                foreign: "retries",
+            },
+            Case {
+                adapter: Box::new(crate::adapters::zcode::ZcodeAdapter::new().unwrap()),
+                kind: DocumentKind::Json,
+                seed: r#"{"provider": "old", "options": {"baseUrl": "https://old.example.com/v1", "temperature": 0.2}}"#,
+                entry: "options",
+                endpoint: "baseUrl",
+                foreign: "temperature",
+            },
+        ];
+        let dir = tmp_dir("rerender-tables");
+        let provider = universal_provider("pin-prov");
+        for Case {
+            adapter,
+            kind,
+            seed,
+            entry,
+            endpoint,
+            foreign,
+        } in cases
+        {
+            let instance = instance_in(&dir, adapter.id().as_str(), "rerender");
+            let config = preview_provider_change(
+                &instance,
+                adapter.as_ref(),
+                &ProviderChange::AddOrUpdate {
+                    provider: &provider,
+                },
+            )
+            .path;
+            std::fs::write(&config, seed).unwrap();
+
+            let outcome = commit_add(&instance, adapter.as_ref(), &provider);
+            assert!(
+                outcome
+                    .applied
+                    .iter()
+                    .any(|line| *line == format!("{entry}: keeps {foreign}")),
+                "{}: {:?}",
+                adapter.id(),
+                outcome.applied
+            );
+            let after = load_surface_value(&config, kind)
+                .unwrap()
+                .expect("the file still parses");
+            assert_eq!(
+                value_at(&after, &format!("{entry}.{endpoint}")),
+                Some(&Value::String("https://api.example.com/v1".to_owned())),
+                "{}: the modelled key must update",
+                adapter.id()
+            );
+            assert!(
+                value_at(&after, &format!("{entry}.{foreign}")).is_some(),
+                "{}: the foreign key must stay",
+                adapter.id()
+            );
+
+            let first = std::fs::read_to_string(&config).unwrap();
+            commit_add(&instance, adapter.as_ref(), &provider);
+            assert_eq!(
+                std::fs::read_to_string(&config).unwrap(),
+                first,
+                "{}: a second commit rewrites nothing",
+                adapter.id()
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The same merge through an `OpenCode` entry: a sibling of `options`
+    /// and a key inside it both outlive a re-render.
+    #[test]
+    fn rerender_merges_into_an_owned_opencode_entry_and_is_stable() {
+        let dir = tmp_dir("rerender-opencode");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "rerender");
+        let config = instance.config_root.as_path().join("opencode.json");
+        std::fs::write(
+            &config,
+            r#"{
+  "provider": {
+    "pin-prov": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Old name",
+      "blacklist": ["model-a"],
+      "options": {
+        "baseURL": "https://old.example.com/v1",
+        "headers": {"X-Trace": "on"}
+      }
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let provider = universal_provider("pin-prov");
+
+        let outcome = commit_add(&instance, &adapter, &provider);
+        assert!(
+            outcome
+                .applied
+                .iter()
+                .any(|line| line == "provider.pin-prov: keeps blacklist"),
+            "{:?}",
+            outcome.applied
+        );
+        assert!(
+            outcome
+                .applied
+                .iter()
+                .any(|line| line == "provider.pin-prov.options: keeps headers"),
+            "{:?}",
+            outcome.applied
+        );
+        let first = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(
+            first,
+            r#"{
+  "provider": {
+    "pin-prov": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Universal",
+      "blacklist": [
+        "model-a"
+      ],
+      "options": {
+        "baseURL": "https://api.example.com/v1",
+        "headers": {
+          "X-Trace": "on"
+        },
+        "apiKey": "{env:UNIVERSAL_API_KEY}"
+      }
+    }
+  },
+  "model": "pin-prov/model-a"
+}
+"#
+        );
+
+        commit_add(&instance, &adapter, &provider);
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            first,
+            "a second commit rewrites nothing"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A merge never removes: a key an earlier render wrote and a later one
+    /// does not stays in the entry, and the preview lists it under keeps.
+    #[test]
+    fn a_key_an_earlier_render_wrote_stays_when_a_later_one_omits_it() {
+        let dir = tmp_dir("stale-key");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "stale");
+        let config = instance.config_root.as_path().join("opencode.json");
+        commit_add(&instance, &adapter, &universal_provider("stale-prov"));
+
+        let mut nameless = universal_provider("stale-prov");
+        nameless.auth.env_var_names.clear();
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::AddOrUpdate {
+                provider: &nameless,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert!(
+            preview
+                .edits
+                .iter()
+                .any(|line| line == "provider.stale-prov.options: keeps apiKey"),
+            "{:?}",
+            preview.edits
+        );
+        commit_add(&instance, &adapter, &nameless);
+
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let options = &config["provider"]["stale-prov"]["options"];
+        assert_eq!(options["apiKey"], "{env:UNIVERSAL_API_KEY}");
+        assert_eq!(options["baseURL"], "https://api.example.com/v1");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An entry that cannot take a merge, because it is not an object or is
+    /// a TOML inline table, makes the commit refuse rather than replace it;
+    /// nothing is written.
+    #[test]
+    fn commit_refuses_to_merge_into_an_entry_that_is_not_an_object() {
+        let dir = tmp_dir("merge-non-object");
+        let provider = universal_provider("pin-prov");
+
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "not-object");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let original = br#"{"provider": {"pin-prov": "not an entry"}}"#;
+        std::fs::write(&config, original).unwrap();
+        let err = commit_provider_change(
+            &instance,
+            &oc,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("merge target is not an object"),
+            "got: {err}"
+        );
+        assert_eq!(std::fs::read(&config).unwrap(), original.to_vec());
+
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "not-object");
+        let config = instance.config_root.as_path().join("config.toml");
+        let original = b"[model_providers]\nglm = { name = \"GLM\", request_max_retries = 7 }\n";
+        std::fs::write(&config, original).unwrap();
+        let err = commit_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::AddOrUpdate {
+                provider: &universal_provider("glm"),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("crosses a non-table value"),
+            "got: {err}"
+        );
+        assert_eq!(std::fs::read(&config).unwrap(), original.to_vec());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The level the adapter declares for `configure_provider`.
+    fn declared_provider_support(adapter: &dyn Adapter) -> Option<crate::state::AdapterSupport> {
+        adapter
+            .supported_operations()
+            .into_iter()
+            .find_map(|(name, support)| (name == "configure_provider").then_some(support))
+    }
+
+    /// One change of each kind.
+    fn provider_changes(provider: &ProviderDefinition) -> [ProviderChange<'_>; 3] {
+        [
+            ProviderChange::AddOrUpdate { provider },
+            ProviderChange::SwitchDefaultModel {
+                provider,
+                model: "model-a",
+            },
+            ProviderChange::RemoveProvider {
+                provider_id: &provider.id,
+                reassign_to: None,
+            },
+        ]
+    }
+
+    /// `change` previews as unsupported, naming `declared`; the commit
+    /// refuses with the typed error and leaves the instance root empty.
+    fn assert_refused(
+        instance: &Instance,
+        adapter: &dyn Adapter,
+        change: &ProviderChange<'_>,
+        declared: crate::state::AdapterSupport,
+    ) {
+        let preview = preview_provider_change(instance, adapter, change);
+        assert!(!preview.supported, "{preview:?}");
+        assert!(preview.edits.is_empty(), "{preview:?}");
+        let level = declared.to_string();
+        let reason = preview.unsupported_reason.unwrap_or_default();
+        assert!(
+            reason.contains("configure_provider") && reason.contains(&level),
+            "{reason}"
+        );
+        match commit_provider_change(instance, adapter, change, &ProviderChangeOptions::default()) {
+            Err(CoreError::UnsupportedOperation {
+                operation, reason, ..
+            }) => {
+                assert_eq!(operation, "configure_provider");
+                assert!(reason.contains(&level), "{reason}");
+            }
+            Err(other) => panic!("expected UnsupportedOperation, got {other:?}"),
+            Ok(outcome) => panic!("the change committed: {:?}", outcome.applied),
+        }
+        assert_eq!(entries_under(instance), Vec::<String>::new());
+    }
+
+    /// crush, deepseek-harness and legacy-kimi-cli own a `providers` table that would take
+    /// the entry, and declare `configure_provider` at a level that permits no write.
+    #[test]
+    fn a_blocked_provider_row_refuses_render_preview_and_commit() {
+        let dir = tmp_dir("blocked-provider-row");
+        let provider = universal_provider("blocked-prov");
+        let adapters: Vec<Box<dyn Adapter>> = vec![
+            Box::new(crate::adapters::crush::CrushAdapter::new().unwrap()),
+            Box::new(crate::adapters::deepseek::DeepSeekAdapter::new().unwrap()),
+            Box::new(crate::adapters::legacy_kimi::LegacyKimiAdapter::new().unwrap()),
+        ];
+        for adapter in &adapters {
+            let declared = declared_provider_support(adapter.as_ref())
+                .expect("the adapter declares the provider row");
+            assert!(
+                !declared.permits_mutation(),
+                "{}: this case needs a declaration that blocks the write",
+                adapter.id()
+            );
+            let surfaces = adapter.config_surfaces();
+            let (surface, _) = first_renderable_surface(&surfaces, adapter.as_ref())
+                .expect("the owned selectors alone pick a surface for the entry");
+            let instance = instance_in(&dir, adapter.id().as_str(), adapter.id().as_str());
+            let outcome =
+                render_provider_into_adapter(&provider, None, adapter.as_ref(), &instance);
+            let RenderOutcome::Unsupported(reason) = outcome else {
+                panic!("{} rendered an entry", adapter.id())
+            };
+            assert!(
+                reason.reason.contains("configure_provider")
+                    && reason.reason.contains(&declared.to_string()),
+                "{}",
+                reason.reason
+            );
+
+            for change in provider_changes(&provider) {
+                assert_refused(&instance, adapter.as_ref(), &change, declared);
+            }
+
+            // Inspect gives the same verdict whether or not superai can name the provider.
+            let seed = match surface.kind {
+                DocumentKind::Toml => format!(
+                    "[providers.blocked-prov]\nbase_url = \"{}\"\n",
+                    provider.base_url
+                ),
+                _ => serde_json::json!({
+                    "providers": {"blocked-prov": {"base_url": provider.base_url}}
+                })
+                .to_string(),
+            };
+            std::fs::write(instance.config_root.as_path().join(&surface.id), seed).unwrap();
+            let expected = CompatVerdict::Incompatible {
+                reason: format!(
+                    "harness declares `configure_provider` as `{declared}`, which permits no provider change"
+                ),
+            };
+            for providers in [vec![provider.clone()], Vec::new()] {
+                let report =
+                    inspect_effective_provider(&instance, adapter.as_ref(), &providers).unwrap();
+                assert_eq!(report.compatibility, expected, "{}", adapter.id());
+            }
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Whatever selectors a catalog adapter owns, a `configure_provider` row at a level
+    /// that permits no write makes every change preview as unsupported.
+    #[test]
+    fn every_catalog_adapter_with_a_blocked_provider_row_refuses_each_change() {
+        let dir = tmp_dir("catalog-blocked-rows");
+        let provider = universal_provider("catalog-prov");
+        let mut blocked = 0;
+        for adapter in crate::harness_catalog::all_adapters() {
+            let Some(declared) = declared_provider_support(adapter.as_ref()) else {
+                continue;
+            };
+            if declared.permits_mutation() {
+                continue;
+            }
+            blocked += 1;
+            let instance = instance_in(&dir, adapter.id().as_str(), "row");
+            for change in provider_changes(&provider) {
+                let preview = preview_provider_change(&instance, adapter.as_ref(), &change);
+                assert!(!preview.supported, "{}: {preview:?}", adapter.id());
+            }
+        }
+        assert!(
+            blocked >= 3,
+            "only {blocked} catalog adapters block the row"
         );
         drop(std::fs::remove_dir_all(&dir));
     }
