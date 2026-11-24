@@ -1442,6 +1442,14 @@ pub trait Adapter: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Model roles the harness pins through a variable of its own, each
+    /// with the owned selector that carries it: `(role, selector)`. An
+    /// env-key surface writes the roles a provider definition assigns;
+    /// one it leaves out is not written.
+    fn model_role_selectors(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
     /// MCP adapter declaration, if the harness supports MCP servers (EXT-08).
     fn mcp_decl(&self) -> Option<McpAdapterDecl> {
         None

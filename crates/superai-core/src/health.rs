@@ -1146,6 +1146,7 @@ mod tests {
             }],
             defaults: ProviderDefaults {
                 default_model: Some("m1".to_owned()),
+                model_roles: Vec::new(),
             },
             ..ProviderDefinition::new(ProviderId::new("test-prov").unwrap(), base_url)
         }

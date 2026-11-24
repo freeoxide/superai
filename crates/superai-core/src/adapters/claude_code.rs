@@ -47,10 +47,25 @@ pub const OWNED_SELECTORS: &[&str] = &[
     "env.ANTHROPIC_API_KEY",
     "env.ANTHROPIC_MODEL",
     "env.ANTHROPIC_DEFAULT_MODEL",
+    "env.ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "env.ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "env.ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "env.CLAUDE_CODE_SUBAGENT_MODEL",
     "apiKeyHelper",
     "env.CLAUDE_CODE_USE_BEDROCK",
     "env.CLAUDE_CODE_USE_VERTEX",
     "env.CLAUDE_CODE_USE_FOUNDRY",
+];
+
+/// Model roles Claude Code pins through a variable of its own, and the
+/// selector that carries each (claude-code.md §2.1).
+const MODEL_ROLE_SELECTORS: &[(&str, &str)] = &[
+    ("opus", "env.ANTHROPIC_DEFAULT_OPUS_MODEL"),
+    ("sonnet", "env.ANTHROPIC_DEFAULT_SONNET_MODEL"),
+    ("haiku", "env.ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+    ("fable", "env.ANTHROPIC_DEFAULT_FABLE_MODEL"),
+    ("subagent", "env.CLAUDE_CODE_SUBAGENT_MODEL"),
 ];
 
 /// `relocated-root` isolation: the wrapper points `CLAUDE_CONFIG_DIR` at the instance root.
@@ -323,6 +338,10 @@ impl Adapter for ClaudeCodeAdapter {
 
     fn supported_operations(&self) -> Vec<(String, AdapterSupport)> {
         super::all_operations_full()
+    }
+
+    fn model_role_selectors(&self) -> &'static [(&'static str, &'static str)] {
+        MODEL_ROLE_SELECTORS
     }
 
     fn plan_mirror_exclusions(&self) -> Vec<String> {

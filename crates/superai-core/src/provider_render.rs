@@ -370,6 +370,23 @@ fn render_provider_with_surfaces(
                     reason: "env-key surface declares no base-url selector".to_owned(),
                 });
             }
+            // A role the provider leaves out is not written: the value on
+            // disk stays whatever the user or an earlier render put there.
+            for (role, selector) in adapter.model_role_selectors() {
+                let Some(model) = provider
+                    .defaults
+                    .model_roles
+                    .iter()
+                    .find(|assign| assign.role.eq_ignore_ascii_case(role))
+                else {
+                    continue;
+                };
+                operations.push(set_op(
+                    selector,
+                    Value::String(model.model.clone()),
+                    owned_keys.clone(),
+                ));
+            }
             if owned("model")
                 && let Some(model) = model_default
             {
@@ -3325,6 +3342,189 @@ wire_api = "chat"
         let options = &config["provider"]["stale-prov"]["options"];
         assert_eq!(options["apiKey"], "{env:UNIVERSAL_API_KEY}");
         assert_eq!(options["baseURL"], "https://api.example.com/v1");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// `universal_provider` with a second model, and `roles` assigned under
+    /// `defaults.model_roles`; the fixture is a valid definition.
+    fn provider_with_roles(id: &str, roles: &[(&str, &str)]) -> ProviderDefinition {
+        let mut provider = universal_provider(id);
+        let mut second = provider.model_list[0].clone();
+        second.id = "model-b".to_owned();
+        provider.model_list.push(second);
+        provider.defaults.model_roles = roles
+            .iter()
+            .map(|(role, model)| crate::provider::ModelRoleAssign {
+                role: (*role).to_owned(),
+                model: (*model).to_owned(),
+            })
+            .collect();
+        provider
+            .validate()
+            .expect("the fixture is a valid definition");
+        provider
+    }
+
+    /// The `env` block of a Claude Code `settings.json`, empty when the file
+    /// or the block is missing.
+    fn env_block(settings: &std::path::Path) -> serde_json::Map<String, Value> {
+        load_surface_value(settings, DocumentKind::Jsonc)
+            .unwrap()
+            .unwrap_or(Value::Object(serde_json::Map::new()))
+            .get("env")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Every role the adapter declares is written to its own variable, as
+    /// the model the provider assigns to it. A role it does not declare and
+    /// the deprecated `ANTHROPIC_SMALL_FAST_MODEL` are not written.
+    #[test]
+    fn claude_code_roles_land_in_env() {
+        let dir = tmp_dir("claude-roles");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "roles");
+        let provider = provider_with_roles(
+            "tier-prov",
+            &[
+                ("opus", "model-a"),
+                ("sonnet", "model-b"),
+                ("haiku", "model-b"),
+                ("fable", "model-a"),
+                ("subagent", "model-b"),
+                ("reviewer", "model-a"),
+            ],
+        );
+        commit_add(&instance, &adapter, &provider);
+        let env = env_block(&instance.config_root.as_path().join("settings.json"));
+        assert_eq!(
+            Value::Object(env),
+            serde_json::json!({
+                "ANTHROPIC_BASE_URL": "https://api.example.com/anthropic",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "model-a",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "model-b",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "model-b",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": "model-a",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "model-b",
+            }),
+            "one variable per declared role, and nothing else"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A role the provider leaves out is not written: what the user or an
+    /// earlier render put at its variable stays, until a provider names the
+    /// role again.
+    #[test]
+    fn a_role_left_out_leaves_the_value_on_disk_alone() {
+        let dir = tmp_dir("claude-roles-left-out");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "left-out");
+        let settings = instance.config_root.as_path().join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "user-pick"}}"#,
+        )
+        .unwrap();
+        let env_string = |variable: &str| {
+            env_block(&settings)
+                .get(variable)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        };
+
+        commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("tier-prov", &[("opus", "model-a"), ("haiku", "model-b")]),
+        );
+        assert_eq!(
+            env_string("ANTHROPIC_DEFAULT_OPUS_MODEL").as_deref(),
+            Some("model-a")
+        );
+        assert_eq!(
+            env_string("ANTHROPIC_DEFAULT_HAIKU_MODEL").as_deref(),
+            Some("model-b")
+        );
+        assert_eq!(
+            env_string("CLAUDE_CODE_SUBAGENT_MODEL").as_deref(),
+            Some("user-pick"),
+            "a role the provider leaves out does not touch the user's value"
+        );
+
+        commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("tier-prov", &[("opus", "model-b")]),
+        );
+        assert_eq!(
+            env_string("ANTHROPIC_DEFAULT_OPUS_MODEL").as_deref(),
+            Some("model-b")
+        );
+        assert_eq!(
+            env_string("ANTHROPIC_DEFAULT_HAIKU_MODEL").as_deref(),
+            Some("model-b"),
+            "a role removed from the provider leaves the earlier value in place"
+        );
+        assert_eq!(
+            env_string("CLAUDE_CODE_SUBAGENT_MODEL").as_deref(),
+            Some("user-pick")
+        );
+
+        commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("tier-prov", &[("subagent", "model-a")]),
+        );
+        assert_eq!(
+            env_string("CLAUDE_CODE_SUBAGENT_MODEL").as_deref(),
+            Some("model-a"),
+            "the user's value gives way once the provider sets the role"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The preview names the variable each role is written to, with the
+    /// value it replaces, and names none for a role left out.
+    #[test]
+    fn preview_names_each_role_variable() {
+        let dir = tmp_dir("claude-roles-preview");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "preview");
+        let settings = instance.config_root.as_path().join("settings.json");
+        let seed = r#"{"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "user-pick"}}"#;
+        std::fs::write(&settings, seed).unwrap();
+        let provider =
+            provider_with_roles("tier-prov", &[("opus", "model-a"), ("subagent", "model-b")]);
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        for line in [
+            "env.ANTHROPIC_DEFAULT_OPUS_MODEL: (absent) -> model-a",
+            "env.CLAUDE_CODE_SUBAGENT_MODEL: user-pick -> model-b",
+        ] {
+            assert!(
+                preview.edits.iter().any(|edit| edit == line),
+                "{line} missing: {:?}",
+                preview.edits
+            );
+        }
+        assert!(
+            !preview.edits.iter().any(|edit| edit.contains("HAIKU")),
+            "a role left out gets no line: {:?}",
+            preview.edits
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            seed,
+            "a preview writes nothing"
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 

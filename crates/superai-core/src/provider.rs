@@ -194,6 +194,20 @@ pub struct ProviderDefaults {
     /// Default model identifier.
     #[serde(default)]
     pub default_model: Option<String>,
+    /// Model for each role a harness may pin, e.g. a `haiku`-class model.
+    /// A harness rendered through env keys writes the roles it declares;
+    /// any other is left alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_roles: Vec<ModelRoleAssign>,
+}
+
+/// One role pinned to a model of the provider's catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoleAssign {
+    /// Role name a harness declares, e.g. `haiku`.
+    pub role: String,
+    /// Model id or alias, as `default_model` takes one.
+    pub model: String,
 }
 
 /// Base-endpoint variant keyed by region or plan (PRV-01); a requested
@@ -390,10 +404,6 @@ impl ProviderDefinition {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validation covers the full PRV-01/02 field set"
-    )]
     #[expect(clippy::excessive_nesting, reason = "field-set validation branches")]
     /// Validate the definition before use (PRV-01/02): URLs, ids/aliases,
     /// defaults, limits, headers/params, auth inputs, probes. No network.
@@ -489,44 +499,74 @@ impl ProviderDefinition {
             }
         }
         // Default model must exist and be active unless explicitly legacy/retired provider.
-        if let Some(default) = self.defaults.default_model.as_deref() {
-            if default.trim().is_empty() {
+        if let Some(default) = self.defaults.default_model.as_deref()
+            && let Some(refusal) = self.default_model_refusal(default)
+        {
+            return Err(CoreError::Validation {
+                field: "defaults.default_model".to_owned(),
+                reason: format!("provider `{}` default_model {refusal}", self.id),
+            });
+        }
+        self.validate_model_roles()?;
+        Ok(())
+    }
+
+    /// Why `model` cannot be one of this provider's defaults: blank, not
+    /// an id or alias in `model_list`, or retired, deprecated or preview on
+    /// a provider that is not legacy. `None` when it can be.
+    fn default_model_refusal(&self, model: &str) -> Option<String> {
+        if model.trim().is_empty() {
+            return Some("must not be empty".to_owned());
+        }
+        let Some(entry) = self
+            .model_list
+            .iter()
+            .find(|entry| entry.id == model || entry.alias.as_deref() == Some(model))
+        else {
+            return Some(format!("`{model}` not found in model_list"));
+        };
+        let is_legacy = matches!(
+            self.status,
+            ProviderStatus::Deprecated | ProviderStatus::Retired
+        );
+        (!is_legacy
+            && matches!(
+                entry.status,
+                ModelStatus::Retired | ModelStatus::Deprecated | ModelStatus::Preview
+            ))
+        .then(|| {
+            format!(
+                "`{model}` is {} but provider is not legacy (deprecated/retired)",
+                entry.status
+            )
+        })
+    }
+
+    fn validate_model_roles(&self) -> Result<()> {
+        let mut seen: HashSet<String> = HashSet::new();
+        for assign in &self.defaults.model_roles {
+            let role = assign.role.to_lowercase();
+            if role.trim().is_empty() {
                 return Err(CoreError::Validation {
-                    field: "defaults.default_model".to_owned(),
-                    reason: format!("provider `{}` default_model must not be empty", self.id),
+                    field: "defaults.model_roles".to_owned(),
+                    reason: format!("provider `{}` model role must not be empty", self.id),
                 });
             }
-            let mut found: Option<&ModelInfo> = None;
-            for model in &self.model_list {
-                if model.id == default || model.alias.as_deref() == Some(default) {
-                    found = Some(model);
-                    break;
-                }
-            }
-            let Some(model) = found else {
+            if !seen.insert(role) {
                 return Err(CoreError::Validation {
-                    field: "defaults.default_model".to_owned(),
+                    field: "defaults.model_roles".to_owned(),
                     reason: format!(
-                        "provider `{}` default_model `{default}` not found in model_list",
-                        self.id
+                        "provider `{}` duplicate model role `{}`",
+                        self.id, assign.role
                     ),
                 });
-            };
-            let is_legacy = matches!(
-                self.status,
-                ProviderStatus::Deprecated | ProviderStatus::Retired
-            );
-            if !is_legacy
-                && matches!(
-                    model.status,
-                    ModelStatus::Retired | ModelStatus::Deprecated | ModelStatus::Preview
-                )
-            {
+            }
+            if let Some(refusal) = self.default_model_refusal(&assign.model) {
                 return Err(CoreError::Validation {
-                    field: "defaults.default_model".to_owned(),
+                    field: "defaults.model_roles".to_owned(),
                     reason: format!(
-                        "provider `{}` default_model `{default}` is {} but provider is not legacy (deprecated/retired)",
-                        self.id, model.status
+                        "provider `{}` role `{}` model {refusal}",
+                        self.id, assign.role
                     ),
                 });
             }
@@ -2751,6 +2791,167 @@ status: active
         def.status = ProviderStatus::Deprecated;
         def.model_list[0].status = ModelStatus::Deprecated;
         def.validate().unwrap();
+    }
+
+    /// A definition with the caller's `defaults` over a catalog holding an
+    /// active model, an alias `small`, a retired, a deprecated and a preview
+    /// model.
+    fn definition_with_defaults(defaults: &str) -> ProviderDefinition {
+        let json = format!(
+            r#"{{
+  "id": "role-prov",
+  "base_url": "https://roles.example.com",
+  "model_list": [
+    {{"id": "big", "status": "active"}},
+    {{"id": "light", "status": "active", "alias": "small"}},
+    {{"id": "old", "status": "retired"}},
+    {{"id": "gone", "status": "deprecated"}},
+    {{"id": "soon", "status": "preview"}}
+  ],
+  "defaults": {defaults}
+}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    /// A role's model is held to the rule for `default_model`: an id or
+    /// alias of the catalog, and not retired, deprecated or preview on a
+    /// provider that is not legacy. A file carrying such a role is refused
+    /// at load.
+    #[test]
+    fn a_role_naming_a_model_the_default_may_not_name_is_refused() {
+        for (model, refusal) in [
+            ("not-there", "`not-there` not found in model_list"),
+            (
+                "old",
+                "`old` is retired but provider is not legacy (deprecated/retired)",
+            ),
+            (
+                "gone",
+                "`gone` is deprecated but provider is not legacy (deprecated/retired)",
+            ),
+            (
+                "soon",
+                "`soon` is preview but provider is not legacy (deprecated/retired)",
+            ),
+            ("   ", "must not be empty"),
+        ] {
+            let roles = format!(r#"{{"model_roles": [{{"role": "haiku", "model": "{model}"}}]}}"#);
+            let err = definition_with_defaults(&roles).validate().unwrap_err();
+            match err {
+                CoreError::Validation { field, reason } => {
+                    assert_eq!(field, "defaults.model_roles");
+                    assert!(
+                        reason.contains("role `haiku`") && reason.contains(refusal),
+                        "got: {reason}"
+                    );
+                }
+                other => panic!("expected a Validation error for `{model}`, got {other:?}"),
+            }
+
+            let defaults = format!(r#"{{"default_model": "{model}"}}"#);
+            let err = definition_with_defaults(&defaults).validate().unwrap_err();
+            match err {
+                CoreError::Validation { field, reason } => {
+                    assert_eq!(field, "defaults.default_model");
+                    assert!(reason.contains(refusal), "got: {reason}");
+                }
+                other => panic!("expected a Validation error for `{model}`, got {other:?}"),
+            }
+        }
+
+        let dir = tmp_dir("role-outside-list");
+        let path = dir.join("bad.json");
+        let outside = definition_with_defaults(
+            r#"{"model_roles": [{"role": "haiku", "model": "not-there"}]}"#,
+        );
+        std::fs::write(&path, serde_json::to_string(&outside).unwrap()).unwrap();
+        let err = load_provider_defs(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("`not-there` not found in model_list"),
+            "got: {err}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn a_role_takes_an_alias_or_a_legacy_model_and_need_not_suit_every_harness() {
+        let roles = r#"{"model_roles": [
+            {"role": "haiku", "model": "small"},
+            {"role": "reviewer", "model": "big"}
+        ]}"#;
+        definition_with_defaults(roles).validate().unwrap();
+
+        let mut legacy =
+            definition_with_defaults(r#"{"model_roles": [{"role": "opus", "model": "old"}]}"#);
+        assert!(legacy.validate().is_err());
+        legacy.status = ProviderStatus::Deprecated;
+        legacy.validate().unwrap();
+    }
+
+    #[test]
+    fn a_role_is_named_once_and_not_blank() {
+        let twice = r#"{"model_roles": [
+            {"role": "haiku", "model": "big"},
+            {"role": "Haiku", "model": "light"}
+        ]}"#;
+        let err = definition_with_defaults(twice)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate model role `Haiku`"), "got: {err}");
+
+        let blank = r#"{"model_roles": [{"role": " ", "model": "big"}]}"#;
+        let err = definition_with_defaults(blank)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("model role must not be empty"), "got: {err}");
+    }
+
+    #[test]
+    fn model_roles_round_trip_and_a_definition_without_them_still_loads() {
+        let with_roles = r#"{
+  "id": "roles-rt",
+  "base_url": "https://roles-rt.example.com",
+  "model_list": [{"id": "big", "status": "active"}, {"id": "light", "status": "active"}],
+  "defaults": {
+    "default_model": "big",
+    "model_roles": [{"role": "opus", "model": "big"}, {"role": "haiku", "model": "light"}]
+  }
+}"#;
+        let def: ProviderDefinition = serde_json::from_str(with_roles).unwrap();
+        let json = serde_json::to_string(&def).unwrap();
+        let back: ProviderDefinition = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, def);
+        let yaml = yaml_serde::to_string(&def).unwrap();
+        let from_yaml: ProviderDefinition = yaml_serde::from_str(&yaml).unwrap();
+        assert_eq!(from_yaml.defaults, def.defaults);
+
+        let dir = tmp_dir("roles-load");
+        std::fs::write(dir.join("roles.json"), with_roles).unwrap();
+        std::fs::write(
+            dir.join("plain.json"),
+            single_provider_json("plain-prov", "https://plain.example.com"),
+        )
+        .unwrap();
+        let loaded = load_provider_defs(&dir).unwrap();
+        let from_file = loaded
+            .iter()
+            .find(|p| p.id.as_str() == "roles-rt")
+            .expect("the definition with roles loads");
+        assert_eq!(from_file.defaults, def.defaults);
+        let plain = loaded
+            .iter()
+            .find(|p| p.id.as_str() == "plain-prov")
+            .expect("the definition without roles loads");
+        assert!(plain.defaults.model_roles.is_empty());
+        let text = serde_json::to_string(plain).unwrap();
+        assert!(
+            !text.contains("model_roles"),
+            "an unset list adds no key: {text}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
