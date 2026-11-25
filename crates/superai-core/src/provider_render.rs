@@ -571,7 +571,7 @@ pub struct CredentialPresence {
 /// One detected model-role slot (default model, provider switch, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelRole {
-    /// Role name, e.g. `default`, `provider`.
+    /// Role name, e.g. `model`, or the `opus` a harness pins.
     pub role: String,
     /// Selector the role was read from.
     pub selector: String,
@@ -704,6 +704,19 @@ fn normalize_endpoint_for_match(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
+fn model_slot_role<'a>(adapter: &dyn Adapter, selector: &'a str) -> Option<&'a str> {
+    adapter
+        .model_role_selectors()
+        .iter()
+        .find(|(_, pinned)| *pinned == selector)
+        .map(|(role, _)| *role)
+        .or(matches!(
+            selector,
+            "model" | "default_model" | "model_provider" | "small_model"
+        )
+        .then_some(selector))
+}
+
 /// Inspect the effective provider state (PRV-05): reads every writable
 /// surface FRESH, reports credential PRESENCE only, never writes.
 #[expect(
@@ -790,14 +803,12 @@ pub fn inspect_effective_provider(
                         selector: sel.clone(),
                     });
                 }
-            } else if matches!(
-                sel.as_str(),
-                "model" | "default_model" | "model_provider" | "small_model"
-            ) && let Value::String(role_value) = found
+            } else if let Some(role) = model_slot_role(adapter, sel)
+                && let Value::String(role_value) = found
             {
                 surface_has_provider_value = true;
                 model_roles.push(ModelRole {
-                    role: sel.as_str().to_owned(),
+                    role: role.to_owned(),
                     selector: sel.clone(),
                     value: role_value.clone(),
                     surface: surface.id.clone(),
@@ -956,8 +967,8 @@ pub struct ProviderChangePreview {
     pub surface_id: String,
     /// File that would change.
     pub path: PathBuf,
-    /// Redacted edit descriptions (`selector: old -> new`, then what a
-    /// merge keeps); secrets never appear; auth fields are presence-only.
+    /// Redacted edit descriptions (`selector: old -> new`, then what the
+    /// change keeps); secrets never appear; auth fields are presence-only.
     pub edits: Vec<String>,
     /// Leaves whose values `edits` hides.
     pub redacted_fields: Vec<String>,
@@ -1092,6 +1103,14 @@ impl EditLines {
         self.lines.push(format!("{selector}: {old} -> (removed)"));
     }
 
+    fn kept(&mut self, selector: &str, value: &Value) {
+        let (shown, hidden) = describe_field(selector, Some(value));
+        if hidden {
+            self.redacted.push(selector.to_owned());
+        }
+        self.lines.push(format!("{selector}: keeps {shown}"));
+    }
+
     /// A merge into the entry at `selector`: one line per leaf, then the
     /// entry's keys that nothing in `addressed` touches.
     fn merged(
@@ -1170,6 +1189,17 @@ fn plan_change(
                   owned_keys: &[String]| {
         diff.changed(selector, value_at(&current, selector), &value);
         ops.push(set_op(selector, value, owned_keys.to_vec()));
+    };
+    let list_kept_roles = |ops: &[EngineOperation], diff: &mut EditLines| {
+        let addressed: Vec<String> = ops.iter().flat_map(addressed_paths).collect();
+        for (_, selector) in adapter.model_role_selectors() {
+            if let Some(value) = value_at(&current, selector)
+                && value.is_string()
+                && !addressed.iter().any(|path| path == selector)
+            {
+                diff.kept(selector, value);
+            }
+        }
     };
 
     match change {
@@ -1364,6 +1394,9 @@ fn plan_change(
                 }
             }
         }
+    }
+    if strategy == RenderStrategy::EnvKeys {
+        list_kept_roles(&ops, &mut diff);
     }
     Ok(ChangePlan {
         ops,
@@ -3377,9 +3410,8 @@ wire_api = "chat"
             .unwrap_or_default()
     }
 
-    /// Every role the adapter declares is written to its own variable, as
-    /// the model the provider assigns to it. A role it does not declare and
-    /// the deprecated `ANTHROPIC_SMALL_FAST_MODEL` are not written.
+    /// Every role the adapter declares is written to its own variable as the
+    /// model assigned to it; a role it does not declare gets no variable.
     #[test]
     fn claude_code_roles_land_in_env() {
         let dir = tmp_dir("claude-roles");
@@ -3413,9 +3445,8 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// A role the provider leaves out is not written: what the user or an
-    /// earlier render put at its variable stays, until a provider names the
-    /// role again.
+    /// A role the provider leaves out is not written: the value the user or
+    /// an earlier render put there stays, until a provider names the role.
     #[test]
     fn a_role_left_out_leaves_the_value_on_disk_alone() {
         let dir = tmp_dir("claude-roles-left-out");
@@ -3524,6 +3555,160 @@ wire_api = "chat"
             std::fs::read_to_string(&settings).unwrap(),
             seed,
             "a preview writes nothing"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A role is matched to the harness's declaration without regard to case.
+    #[test]
+    fn a_role_spelled_in_any_case_is_written_to_its_variable() {
+        let dir = tmp_dir("claude-roles-case");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "case");
+        let provider = provider_with_roles(
+            "tier-prov",
+            &[("Haiku", "model-b"), ("SUBAGENT", "model-a")],
+        );
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        for line in [
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL: (absent) -> model-b",
+            "env.CLAUDE_CODE_SUBAGENT_MODEL: (absent) -> model-a",
+        ] {
+            assert!(
+                preview.edits.iter().any(|edit| edit == line),
+                "{line} missing: {:?}",
+                preview.edits
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A pin a change leaves in place is listed with its value, so the user
+    /// sees a pin left over from an earlier provider.
+    #[test]
+    fn a_role_pin_left_in_place_is_listed_with_its_value() {
+        let dir = tmp_dir("claude-roles-kept");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "kept");
+        std::fs::write(
+            instance.config_root.as_path().join("settings.json"),
+            r#"{"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "user-pick"}}"#,
+        )
+        .unwrap();
+        let has = |lines: &[String], line: &str| {
+            assert!(
+                lines.iter().any(|found| found == line),
+                "{line} missing: {lines:?}"
+            );
+        };
+
+        let outcome = commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("tier-prov", &[("opus", "model-a"), ("haiku", "model-b")]),
+        );
+        has(
+            &outcome.applied,
+            "env.CLAUDE_CODE_SUBAGENT_MODEL: keeps user-pick",
+        );
+
+        let outcome = commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("tier-prov", &[("opus", "model-b")]),
+        );
+        has(
+            &outcome.applied,
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL: keeps model-b",
+        );
+        has(
+            &outcome.applied,
+            "env.CLAUDE_CODE_SUBAGENT_MODEL: keeps user-pick",
+        );
+        assert!(
+            !outcome.applied.iter().any(|line| line.contains("SONNET")),
+            "an unset role gets no line: {:?}",
+            outcome.applied
+        );
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SwitchDefaultModel {
+                provider: &provider_with_roles("tier-prov", &[("opus", "model-b")]),
+                model: "model-b",
+            },
+        );
+        has(
+            &preview.edits,
+            "env.ANTHROPIC_DEFAULT_OPUS_MODEL: keeps model-b",
+        );
+        has(
+            &preview.edits,
+            "env.CLAUDE_CODE_SUBAGENT_MODEL: keeps user-pick",
+        );
+
+        let removed = ProviderId::new("tier-prov").unwrap();
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::RemoveProvider {
+                provider_id: &removed,
+                reassign_to: None,
+            },
+        );
+        has(
+            &preview.edits,
+            "env.ANTHROPIC_BASE_URL: https://api.example.com/anthropic -> (removed)",
+        );
+        for line in [
+            "env.ANTHROPIC_DEFAULT_OPUS_MODEL: keeps model-b",
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL: keeps model-b",
+            "env.CLAUDE_CODE_SUBAGENT_MODEL: keeps user-pick",
+        ] {
+            has(&preview.edits, line);
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A pin a render wrote is reported under the role the adapter declares,
+    /// next to the `model` slot.
+    #[test]
+    fn inspect_reports_the_role_pins_a_render_wrote() {
+        let dir = tmp_dir("claude-roles-inspect");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "roles-inspect");
+        commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("tier-prov", &[("opus", "model-a"), ("subagent", "model-b")]),
+        );
+        let report = inspect_effective_provider(&instance, &adapter, &[]).unwrap();
+        let mut slots: Vec<(&str, &str, &str)> = report
+            .model_roles
+            .iter()
+            .map(|slot| {
+                (
+                    slot.role.as_str(),
+                    slot.selector.as_str(),
+                    slot.value.as_str(),
+                )
+            })
+            .collect();
+        slots.sort_unstable();
+        assert_eq!(
+            slots,
+            [
+                ("model", "model", "model-a"),
+                ("opus", "env.ANTHROPIC_DEFAULT_OPUS_MODEL", "model-a"),
+                ("subagent", "env.CLAUDE_CODE_SUBAGENT_MODEL", "model-b"),
+            ]
         );
         drop(std::fs::remove_dir_all(&dir));
     }

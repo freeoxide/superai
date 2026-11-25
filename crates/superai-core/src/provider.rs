@@ -194,9 +194,8 @@ pub struct ProviderDefaults {
     /// Default model identifier.
     #[serde(default)]
     pub default_model: Option<String>,
-    /// Model for each role a harness may pin, e.g. a `haiku`-class model.
-    /// A harness rendered through env keys writes the roles it declares;
-    /// any other is left alone.
+    /// Model for each role a harness may pin, e.g. a `haiku`-class model; only
+    /// the roles a harness declares are written, by an env-key render.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_roles: Vec<ModelRoleAssign>,
 }
@@ -511,9 +510,8 @@ impl ProviderDefinition {
         Ok(())
     }
 
-    /// Why `model` cannot be one of this provider's defaults: blank, not
-    /// an id or alias in `model_list`, or retired, deprecated or preview on
-    /// a provider that is not legacy. `None` when it can be.
+    /// Why `model` cannot be a default of this provider: blank, missing from
+    /// `model_list`, or retired, deprecated or preview unless it is legacy.
     fn default_model_refusal(&self, model: &str) -> Option<String> {
         if model.trim().is_empty() {
             return Some("must not be empty".to_owned());
@@ -550,6 +548,24 @@ impl ProviderDefinition {
                 return Err(CoreError::Validation {
                     field: "defaults.model_roles".to_owned(),
                     reason: format!("provider `{}` model role must not be empty", self.id),
+                });
+            }
+            if assign.role.chars().any(char::is_control) {
+                return Err(CoreError::Validation {
+                    field: "defaults.model_roles".to_owned(),
+                    reason: format!(
+                        "provider `{}` model role contains control characters",
+                        self.id
+                    ),
+                });
+            }
+            if assign.role.trim() != assign.role {
+                return Err(CoreError::Validation {
+                    field: "defaults.model_roles".to_owned(),
+                    reason: format!(
+                        "provider `{}` model role {:?} has surrounding whitespace",
+                        self.id, assign.role
+                    ),
                 });
             }
             if !seen.insert(role) {
@@ -2793,9 +2809,8 @@ status: active
         def.validate().unwrap();
     }
 
-    /// A definition with the caller's `defaults` over a catalog holding an
-    /// active model, an alias `small`, a retired, a deprecated and a preview
-    /// model.
+    /// A definition with the caller's `defaults` over a catalog of an active
+    /// model, an alias `small`, and retired, deprecated and preview models.
     fn definition_with_defaults(defaults: &str) -> ProviderDefinition {
         let json = format!(
             r#"{{
@@ -2814,10 +2829,8 @@ status: active
         serde_json::from_str(&json).unwrap()
     }
 
-    /// A role's model is held to the rule for `default_model`: an id or
-    /// alias of the catalog, and not retired, deprecated or preview on a
-    /// provider that is not legacy. A file carrying such a role is refused
-    /// at load.
+    /// A role's model is held to the rule for `default_model`, both when
+    /// the definition is validated and when a file carrying the role is loaded.
     #[test]
     fn a_role_naming_a_model_the_default_may_not_name_is_refused() {
         for (model, refusal) in [
@@ -2907,6 +2920,27 @@ status: active
             .unwrap_err()
             .to_string();
         assert!(err.contains("model role must not be empty"), "got: {err}");
+    }
+
+    /// A role the render could never match to a harness's declaration is
+    /// refused at validation, not left for the render to skip.
+    #[test]
+    fn a_role_with_a_control_character_or_surrounding_whitespace_is_refused() {
+        for (role, refusal) in [
+            ("haiku\\n", "contains control characters"),
+            ("h\\taiku", "contains control characters"),
+            (" haiku", "has surrounding whitespace"),
+            ("haiku ", "has surrounding whitespace"),
+        ] {
+            let roles = format!(r#"{{"model_roles": [{{"role": "{role}", "model": "big"}}]}}"#);
+            match definition_with_defaults(&roles).validate().unwrap_err() {
+                CoreError::Validation { field, reason } => {
+                    assert_eq!(field, "defaults.model_roles");
+                    assert!(reason.contains(refusal), "got: {reason}");
+                }
+                other => panic!("expected a Validation error for `{role}`, got {other:?}"),
+            }
+        }
     }
 
     #[test]
