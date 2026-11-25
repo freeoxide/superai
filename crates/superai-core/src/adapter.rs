@@ -1016,13 +1016,16 @@ impl fmt::Display for McpDestShape {
 }
 
 /// Shape of the provider entry a harness reads (PRV-03). The owned selectors
-/// cannot decide it: harnesses that own `provider` read different shapes.
+/// cannot always tell: harnesses that own `provider` read different shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderShape {
     /// `OpenCode` and its forks: a `provider.<id>` map whose entry holds
     /// `npm`, `name`, `options.baseURL` and, given an env var name,
     /// `options.apiKey`.
     OpenCodeProviderMap,
+    /// Codex CLI: a `model_providers.<id>` table whose entry holds `name`,
+    /// `base_url`, `env_key`, `wire_api` and the provider's static headers.
+    CodexModelProviders,
 }
 
 /// Where an adapter expects MCP servers to be persisted (EXT-08/09).

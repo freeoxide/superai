@@ -348,10 +348,10 @@ pub struct ProviderDefinition {
     /// Base-endpoint variants by region/plan (PRV-01).
     #[serde(default)]
     pub endpoints: Vec<EndpointVariant>,
-    /// Required request headers (name -> template value).
+    /// Required request headers (name -> literal value; never a credential).
     #[serde(default)]
     pub required_headers: BTreeMap<String, String>,
-    /// Optional request headers (name -> template value).
+    /// Optional request headers (name -> literal value; never a credential).
     #[serde(default)]
     pub optional_headers: BTreeMap<String, String>,
     /// Request parameters applied to every request (never secrets).
@@ -640,9 +640,11 @@ impl ProviderDefinition {
         for (name, value) in &self.optional_headers {
             optional.insert(name.to_ascii_lowercase());
             validate_header_entry(&self.id, name, value)?;
+            validate_static_header(&self.id, "optional_headers", name, value)?;
         }
         for (name, value) in &self.required_headers {
             validate_header_entry(&self.id, name, value)?;
+            validate_static_header(&self.id, "required_headers", name, value)?;
             if optional.contains(&name.to_ascii_lowercase()) {
                 return Err(CoreError::Validation {
                     field: "required_headers".to_owned(),
@@ -1039,9 +1041,69 @@ fn validate_header_entry(provider: &ProviderId, name: &str, value: &str) -> Resu
     Ok(())
 }
 
+/// Words that make a static header's name or value read as a credential.
+const CREDENTIAL_WORDS: [&str; 8] = [
+    "authorization",
+    "auth",
+    "bearer",
+    "token",
+    "apikey",
+    "key",
+    "secret",
+    "cookie",
+];
+
+/// Whether a static header's name or value reads as a credential: one of
+/// [`CREDENTIAL_WORDS`] as a word, or a secret-shaped value.
+fn reads_as_credential(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            CREDENTIAL_WORDS
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(word))
+        })
+        || contains_secret_shaped_value(text)
+}
+
+/// Refuse a static header that cannot go into a harness config as a literal;
+/// a refused value is never echoed.
+fn validate_static_header(
+    provider: &ProviderId,
+    field: &str,
+    name: &str,
+    value: &str,
+) -> Result<()> {
+    let refusal = |reason: String| -> Result<()> {
+        Err(CoreError::Validation {
+            field: field.to_owned(),
+            reason: format!("provider `{provider}` {reason}"),
+        })
+    };
+    if reads_as_credential(name) {
+        return refusal(format!(
+            "has a credential-bearing header name in `{field}`; provider data must not carry secrets"
+        ));
+    }
+    if name.contains('.') {
+        return refusal(format!(
+            "header {name:?} in `{field}` cannot be one config key: a header name must not contain `.`"
+        ));
+    }
+    if value.contains("${ENV:") {
+        return refusal(format!(
+            "header {name:?} in `{field}` is an env placeholder; a static header carries a literal"
+        ));
+    }
+    if reads_as_credential(value) {
+        return refusal(format!(
+            "header {name:?} in `{field}` has a secret-bearing value; provider data must not carry secrets"
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `text` contains `sk-` (or `sk-live-`) followed by a run of 16+
 /// token characters; documentation placeholders like `sk-...` do not match.
-#[cfg(test)]
 pub(crate) fn contains_secret_shaped_value(text: &str) -> bool {
     fn is_token_char(c: char) -> bool {
         c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
@@ -2628,6 +2690,86 @@ status: active
         def.request_params
             .insert("max_tokens".to_owned(), Value::from(1024u32));
         def.validate().unwrap();
+    }
+
+    /// A static header reaches a harness config as a literal, so each of
+    /// these is refused on both header maps without repeating the value.
+    #[test]
+    fn static_headers_are_literals_that_carry_no_credential() {
+        const VALUE: &str = "sentinel-9f3a";
+        let refusal = |field: &str, name: &str, value: &str| {
+            let mut def = def("static-prov", "https://api.example.com");
+            let headers = if field == "required_headers" {
+                &mut def.required_headers
+            } else {
+                &mut def.optional_headers
+            };
+            headers.insert(name.to_owned(), value.to_owned());
+            let err = def.validate().unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(
+                matches!(err, CoreError::Validation { field: at, .. } if at == field),
+                "{name}: {shown}"
+            );
+            assert!(
+                shown.contains("static-prov") && shown.contains(field),
+                "{name}: {shown}"
+            );
+            assert!(
+                !shown.contains(value),
+                "refusal of {name:?} leaked the value {value:?}: {shown}"
+            );
+            shown
+        };
+        // A credential-bearing name is refused without repeating the name.
+        for name in [
+            "Authorization",
+            "X-Api-Key",
+            "api_key",
+            "x-auth",
+            "Ocp-Apim-Subscription-Key",
+            "Set-Cookie",
+            "sk-secretname-abcdefghijklmnopqrst",
+        ] {
+            for field in ["required_headers", "optional_headers"] {
+                let shown = refusal(field, name, VALUE);
+                assert!(!shown.contains(name), "{shown}");
+            }
+        }
+        for (name, value) in [
+            ("X-Title", "sk-abcdefghijklmnopqrstuvwx"),
+            ("X-Title", "Bearer abc"),
+            ("X-Title", "token=abc"),
+            ("X-Title", "${ENV:SITE_TOKEN}"),
+            ("X-Title", "${ENV:SITE_ID}"),
+            ("X.Title", VALUE),
+        ] {
+            for field in ["required_headers", "optional_headers"] {
+                refusal(field, name, value);
+            }
+        }
+
+        // The static headers the Codex docs show are literals and load.
+        let mut def = def("static-prov", "https://api.example.com");
+        def.required_headers.insert(
+            "HTTP-Referer".to_owned(),
+            "https://yourapp.example".to_owned(),
+        );
+        def.optional_headers
+            .insert("X-Title".to_owned(), "Codex".to_owned());
+        def.validate().unwrap();
+
+        // A probe header is a template and may name the credential header.
+        let mut probed = bundled_providers()
+            .unwrap()
+            .iter()
+            .find(|p| p.id.as_str() == "anthropic")
+            .cloned()
+            .expect("anthropic is bundled");
+        probed.health_probes[0]
+            .headers
+            .insert("Authorization".to_owned(), "${AUTH}".to_owned());
+        probed.validate().unwrap();
     }
 
     #[test]

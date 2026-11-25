@@ -92,8 +92,8 @@ fn is_writable(surface: &ConfigSurface) -> bool {
         )
 }
 
-/// Pick the rendering strategy for a surface: what its owned selectors
-/// express, or the declared `shape` where it owns a plain `provider` map.
+/// Pick the rendering strategy for a surface: a declared shape decides the
+/// table it names, else the owned selectors; a `provider` map needs its shape.
 fn strategy_for(surface: &ConfigSurface, shape: Option<ProviderShape>) -> Option<RenderStrategy> {
     if !is_writable(surface) || surface.owned_selectors.is_empty() {
         return None;
@@ -110,7 +110,8 @@ fn strategy_for(surface: &ConfigSurface, shape: Option<ProviderShape>) -> Option
             .iter()
             .any(|s| s.to_ascii_lowercase().contains(needle))
     };
-    if contains("model_providers") {
+    let codex = shape == Some(ProviderShape::CodexModelProviders);
+    if (codex && owned("model_providers")) || (!codex && contains("model_providers")) {
         return Some(RenderStrategy::ModelProvidersTable);
     }
     if owned("providers") {
@@ -416,6 +417,23 @@ fn render_provider_with_surfaces(
             });
             let table = format!("model_providers.{}", provider.id.as_str());
             operations.push(merge_op(&table, entry, owned_keys.clone()));
+            if adapter.provider_shape() == Some(ProviderShape::CodexModelProviders)
+                && (!provider.required_headers.is_empty() || !provider.optional_headers.is_empty())
+            {
+                // A merge of its own, so a header the user wrote in the table
+                // stays beside the provider's.
+                let headers = provider
+                    .required_headers
+                    .iter()
+                    .chain(&provider.optional_headers)
+                    .map(|(name, value)| (name.clone(), Value::String(value.clone())))
+                    .collect::<serde_json::Map<_, _>>();
+                operations.push(merge_op(
+                    &format!("{table}.http_headers"),
+                    Value::Object(headers),
+                    owned_keys.clone(),
+                ));
+            }
             if owned("model_provider") {
                 operations.push(set_op(
                     "model_provider",
@@ -3158,6 +3176,257 @@ wire_api = "chat"
             std::fs::read_to_string(&config).unwrap(),
             first,
             "a second commit rewrites nothing"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A provider's static headers ride a Codex entry as its `http_headers`
+    /// table (codex-cli.md §1); a provider that declares none gets neither.
+    #[test]
+    fn codex_entry_carries_the_static_headers_of_its_provider() {
+        let dir = tmp_dir("codex-headers");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let mut provider = universal_provider("hdr-prov");
+        provider.required_headers.insert(
+            "HTTP-Referer".to_owned(),
+            "https://yourapp.example".to_owned(),
+        );
+        provider
+            .optional_headers
+            .insert("X-Title".to_owned(), "Codex".to_owned());
+
+        let instance = instance_in(&dir, "codex-cli", "fresh");
+        let outcome = commit_add(&instance, &cx, &provider);
+        let config = instance.config_root.as_path().join("config.toml");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "model_provider = \"hdr-prov\"\nmodel = \"model-a\"\n\n[model_providers]\n\n[model_providers.hdr-prov]\nname = \"Universal\"\nbase_url = \"https://api.example.com/v1\"\nenv_key = \"UNIVERSAL_API_KEY\"\nwire_api = \"chat\"\n\n[model_providers.hdr-prov.http_headers]\nHTTP-Referer = \"https://yourapp.example\"\nX-Title = \"Codex\"\n"
+        );
+        let after = load_surface_value(&config, DocumentKind::Toml)
+            .unwrap()
+            .expect("the file still parses");
+        assert_eq!(
+            after["model_providers"]["hdr-prov"],
+            serde_json::json!({
+                "name": "Universal",
+                "base_url": "https://api.example.com/v1",
+                "env_key": "UNIVERSAL_API_KEY",
+                "wire_api": "chat",
+                "http_headers": {
+                    "HTTP-Referer": "https://yourapp.example",
+                    "X-Title": "Codex",
+                },
+            })
+        );
+        assert!(
+            outcome
+                .applied
+                .iter()
+                .any(|line| line
+                    == "model_providers.hdr-prov.http_headers.X-Title: (absent) -> Codex"),
+            "{:?}",
+            outcome.applied
+        );
+
+        let plain = universal_provider("plain-prov");
+        let instance = instance_in(&dir, "codex-cli", "plain");
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(&plain, None, &cx, &instance)
+        else {
+            panic!("codex did not render")
+        };
+        let selectors: Vec<String> = render
+            .operations
+            .iter()
+            .filter_map(|op| match op.selector() {
+                Selector::Key(key) => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            selectors,
+            ["model_providers.plain-prov", "model_provider", "model"]
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A header the user wrote into `http_headers` outlives a render in each
+    /// TOML spelling that holds it; an inline table makes the commit refuse.
+    #[test]
+    fn codex_headers_merge_beside_the_users_own() {
+        let dir = tmp_dir("codex-headers-merge");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let mut provider = universal_provider("hdr-prov");
+        provider
+            .required_headers
+            .insert("X-Title".to_owned(), "Codex".to_owned());
+        let expected = serde_json::json!({"X-Trace": "on", "X-Title": "Codex"});
+        for (name, seed, kept) in [
+            (
+                "sub-table",
+                "[model_providers.hdr-prov]\nname = \"Old\"\nrequest_max_retries = 7\n\n[model_providers.hdr-prov.http_headers]\n# mine\n\"X-Trace\" = \"on\"\n",
+                "[model_providers.hdr-prov.http_headers]\n# mine\n\"X-Trace\" = \"on\"\nX-Title = \"Codex\"\n",
+            ),
+            (
+                "dotted",
+                "[model_providers.hdr-prov]\nname = \"Old\"\nrequest_max_retries = 7\nhttp_headers.\"X-Trace\" = \"on\"\n",
+                "http_headers.\"X-Trace\" = \"on\"\nhttp_headers.X-Title = \"Codex\"\n",
+            ),
+        ] {
+            let instance = instance_in(&dir, "codex-cli", name);
+            let config = instance.config_root.as_path().join("config.toml");
+            std::fs::write(&config, seed).unwrap();
+            let preview = preview_provider_change(
+                &instance,
+                &cx,
+                &ProviderChange::AddOrUpdate {
+                    provider: &provider,
+                },
+            );
+            assert!(
+                preview
+                    .edits
+                    .iter()
+                    .any(|line| line == "model_providers.hdr-prov.http_headers: keeps X-Trace"),
+                "{name}: {:?}",
+                preview.edits
+            );
+            // `http_headers` is written into, so the entry does not keep it.
+            assert!(
+                preview
+                    .edits
+                    .iter()
+                    .any(|line| line == "model_providers.hdr-prov: keeps request_max_retries"),
+                "{name}: {:?}",
+                preview.edits
+            );
+            assert!(
+                preview.redacted_fields.is_empty(),
+                "{name}: a header literal is no secret, {:?}",
+                preview.redacted_fields
+            );
+            commit_add(&instance, &cx, &provider);
+            let first = std::fs::read_to_string(&config).unwrap();
+            assert!(first.contains(kept), "{name}: {first}");
+            let after = load_surface_value(&config, DocumentKind::Toml)
+                .unwrap()
+                .expect("the file still parses");
+            assert_eq!(
+                value_at(&after, "model_providers.hdr-prov.http_headers"),
+                Some(&expected),
+                "{name}"
+            );
+            commit_add(&instance, &cx, &provider);
+            assert_eq!(
+                std::fs::read_to_string(&config).unwrap(),
+                first,
+                "{name}: a second commit rewrites nothing"
+            );
+        }
+
+        let instance = instance_in(&dir, "codex-cli", "inline");
+        let config = instance.config_root.as_path().join("config.toml");
+        let original =
+            "[model_providers.hdr-prov]\nname = \"Old\"\nhttp_headers = { \"X-Trace\" = \"on\" }\n";
+        std::fs::write(&config, original).unwrap();
+        let err = commit_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("crosses a non-table value"),
+            "got: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A secret-shaped value the user left under a header the provider
+    /// rewrites stays out of the preview and the applied edits.
+    #[test]
+    fn preview_hides_a_secret_left_under_a_provider_header() {
+        let dir = tmp_dir("header-secret");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "stale");
+        let sentinel = "sk-staleheadersecret-abcdefghijklmnop";
+        std::fs::write(
+            instance.config_root.as_path().join("config.toml"),
+            format!(
+                "[model_providers.hdr-prov]\n\n[model_providers.hdr-prov.http_headers]\n\"X-Title\" = \"{sentinel}\"\n"
+            ),
+        )
+        .unwrap();
+        let mut provider = universal_provider("hdr-prov");
+        provider
+            .required_headers
+            .insert("X-Title".to_owned(), "Codex".to_owned());
+
+        let preview = preview_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        assert!(
+            !format!("{preview:?}").contains(sentinel),
+            "preview leaked the key: {preview:?}"
+        );
+        let leaf = "model_providers.hdr-prov.http_headers.X-Title";
+        assert!(
+            preview
+                .edits
+                .iter()
+                .any(|line| line.starts_with(&format!("{leaf}: [REDACTED"))
+                    && line.ends_with("-> Codex")),
+            "{:?}",
+            preview.edits
+        );
+        assert_eq!(preview.redacted_fields, [leaf]);
+
+        let outcome = commit_add(&instance, &cx, &provider);
+        assert!(
+            !format!("{outcome:?}").contains(sentinel),
+            "outcome leaked the key: {outcome:?}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// trae-agent owns a `model_providers` table of another shape and declares
+    /// no provider shape, so static headers stay out of its entry.
+    #[test]
+    fn trae_agent_entry_takes_no_http_headers() {
+        let dir = tmp_dir("trae-headers");
+        let trae = crate::adapters::trae_agent::TraeAgentAdapter::new().unwrap();
+        let instance = instance_in(&dir, "trae-agent", "headers");
+        let mut provider = universal_provider("hdr-prov");
+        provider
+            .required_headers
+            .insert("X-Title".to_owned(), "Codex".to_owned());
+        commit_add(&instance, &trae, &provider);
+        let after = load_surface_value(
+            instance
+                .config_root
+                .as_path()
+                .join("trae_config.yaml")
+                .as_path(),
+            DocumentKind::Yaml,
+        )
+        .unwrap()
+        .expect("the file still parses");
+        assert_eq!(
+            after["model_providers"]["hdr-prov"],
+            serde_json::json!({
+                "name": "Universal",
+                "base_url": "https://api.example.com/v1",
+                "env_key": "UNIVERSAL_API_KEY",
+                "wire_api": "chat",
+            })
         );
         drop(std::fs::remove_dir_all(&dir));
     }
