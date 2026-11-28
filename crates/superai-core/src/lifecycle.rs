@@ -3337,6 +3337,12 @@ pub enum ReconfigureAction {
         /// Model id or alias to make the default.
         model: String,
     },
+    /// Write a provider's model list into its entry, where the harness
+    /// documents one: each model by name and token limits, nothing removed.
+    SyncProviderModels {
+        /// Provider whose models to list (its entry must already be there).
+        provider: ProviderId,
+    },
     /// Remove a provider's owned entries; dangling defaults are caught.
     RemoveProvider {
         /// Provider to remove.
@@ -3409,7 +3415,8 @@ fn resolve_action_providers(
 )> {
     match action {
         ReconfigureAction::ApplyProvider { provider }
-        | ReconfigureAction::SwitchDefaultModel { provider, .. } => {
+        | ReconfigureAction::SwitchDefaultModel { provider, .. }
+        | ReconfigureAction::SyncProviderModels { provider } => {
             Ok((resolve_bundled_provider(provider)?, None))
         }
         ReconfigureAction::RemoveProvider {
@@ -3443,6 +3450,9 @@ fn provider_change_with<'a>(
                 provider: primary,
                 model,
             })
+        }
+        ReconfigureAction::SyncProviderModels { .. } => {
+            Ok(crate::provider_render::ProviderChange::SyncModelList { provider: primary })
         }
         ReconfigureAction::RemoveProvider { provider, .. } => {
             Ok(crate::provider_render::ProviderChange::RemoveProvider {
@@ -3612,6 +3622,7 @@ pub fn preview_reconfigure_with_home(
         match action {
             ReconfigureAction::ApplyProvider { .. }
             | ReconfigureAction::SwitchDefaultModel { .. }
+            | ReconfigureAction::SyncProviderModels { .. }
             | ReconfigureAction::RemoveProvider { .. } => {
                 match resolve_action_providers(action).and_then(|(primary, reassign)| {
                     let change = provider_change_with(action, &primary, reassign.as_ref())?;
@@ -4162,6 +4173,7 @@ fn apply_reconfigure_action(
     match action {
         ReconfigureAction::ApplyProvider { .. }
         | ReconfigureAction::SwitchDefaultModel { .. }
+        | ReconfigureAction::SyncProviderModels { .. }
         | ReconfigureAction::RemoveProvider { .. } => {
             let (primary, reassign) = resolve_action_providers(action)?;
             let change = provider_change_with(action, &primary, reassign.as_ref())?;
@@ -7290,6 +7302,116 @@ mod tests {
             "{env:ZHIPUAI_API_KEY}"
         );
 
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// INS-06: `SyncProviderModels` writes a provider's models into the entry
+    /// an earlier `ApplyProvider` left on an `OpenCode` instance, through the
+    /// same preview and commit; with no entry to list them under, the commit
+    /// refuses and the file stays as it was.
+    #[test]
+    fn reconfigure_lists_a_providers_models_in_its_entry() {
+        let tmp = unique_temp("reconfigure_model_list");
+        let home = tmp.join("home");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".opencode-work");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("opencode.json");
+        let original = r#"{"theme": "tokyonight"}"#;
+        std::fs::write(&config, original).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        let inst = Instance {
+            id: InstanceId::new("id-reconf-models").unwrap(),
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("opencode").unwrap(),
+            config_root: AbsolutePath::from_path(&root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: None,
+            created_at: now_iso8601(),
+            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+        };
+        registry.insert(inst).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let glm = ProviderId::new("glm").unwrap();
+        let sync = ReconfigureRequest::new(vec![ReconfigureAction::SyncProviderModels {
+            provider: glm.clone(),
+        }]);
+
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &sync, Some(&home)).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("apply the provider first")),
+            "{:?}",
+            preview.warnings
+        );
+        match reconfigure_with_home(&registry_path, "work", &adapter, &sync, Some(&home)) {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "provider");
+                assert!(reason.contains("apply the provider first"), "{reason}");
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            1,
+            "a refused sync leaves no backup behind"
+        );
+
+        let apply =
+            ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider { provider: glm }]);
+        reconfigure_with_home(&registry_path, "work", &adapter, &apply, Some(&home)).unwrap();
+        assert!(
+            !std::fs::read_to_string(&config)
+                .unwrap()
+                .contains("\"models\""),
+            "applying a provider lists no models"
+        );
+
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &sync, Some(&home)).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|diff| diff.surface == "opencode.json")
+            .expect("the provider diff");
+        assert!(
+            diff.lexical_redacted
+                .contains("provider.glm.models.glm-4.5.limit.context: (absent) -> 128000")
+                && diff
+                    .lexical_redacted
+                    .contains("provider.glm.models: keeps (none)"),
+            "{diff:?}"
+        );
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &sync, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let models = after["provider"]["glm"]["models"].as_object().unwrap();
+        assert_eq!(
+            models.keys().collect::<Vec<_>>(),
+            ["glm-4.5", "glm-4.5-air", "glm-4", "glm-4v"]
+        );
+        assert_eq!(
+            models["glm-4.5"],
+            serde_json::json!({"name": "GLM-4.5", "limit": {"context": 128_000, "output": 4_096}})
+        );
+        assert_eq!(models["glm-4v"]["name"], "GLM-4V");
+        assert_eq!(after["theme"], "tokyonight", "foreign keys survive");
         drop(std::fs::remove_dir_all(&tmp));
     }
 

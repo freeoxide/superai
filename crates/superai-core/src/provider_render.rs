@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use superai_config::ConfigError;
 use superai_config::document::{
-    DocumentKind as EngineKind, EditOperation, Operation as EngineOperation, Selector,
+    DocumentKind as EngineKind, EditOperation, Operation as EngineOperation, RedactionPolicy,
+    Selector,
 };
 use superai_config::transaction::{FileAction, Transaction};
 
@@ -194,12 +195,12 @@ fn auth_env_var(provider: &ProviderDefinition, warnings: &mut Vec<String>) -> St
     derived
 }
 
-/// Name a harness entry shows for a provider: its display name, else its id.
-fn entry_name(provider: &ProviderDefinition) -> String {
-    if provider.display_name.is_empty() {
-        provider.id.to_string()
+/// Name a harness entry shows: the display name, else the id.
+fn name_or_id(display_name: &str, id: &str) -> String {
+    if display_name.is_empty() {
+        id.to_owned()
     } else {
-        provider.display_name.clone()
+        display_name.to_owned()
     }
 }
 
@@ -430,7 +431,7 @@ fn render_provider_with_surfaces(
                 }
             };
             let entry = serde_json::json!({
-                "name": entry_name(provider),
+                "name": name_or_id(&provider.display_name, provider.id.as_str()),
                 "base_url": provider.base_url,
                 "env_key": auth_env_var(provider, &mut warnings),
                 "wire_api": wire_api,
@@ -553,9 +554,10 @@ fn render_provider_with_surfaces(
                 )),
             }
             let table = format!("provider.{}", provider.id.as_str());
+            let name = name_or_id(&provider.display_name, provider.id.as_str());
             operations.push(merge_op(
                 &table,
-                serde_json::json!({ "npm": npm, "name": entry_name(provider) }),
+                serde_json::json!({ "npm": npm, "name": name }),
                 owned_keys.clone(),
             ));
             operations.push(merge_op(
@@ -988,6 +990,12 @@ pub enum ProviderChange<'a> {
         /// Model id or alias to make the default.
         model: &'a str,
     },
+    /// Write the provider's model list into its entry: each model the
+    /// provider has not retired, by name and token limits. Nothing is removed.
+    SyncModelList {
+        /// Provider whose models to list; its entry must already be there.
+        provider: &'a ProviderDefinition,
+    },
     /// Remove a provider's owned entries only.
     RemoveProvider {
         /// Provider to remove.
@@ -1110,6 +1118,23 @@ fn value_at<'a>(root: &'a Value, selector: &str) -> Option<&'a Value> {
     Some(current)
 }
 
+/// The keys of `map` that `kept` accepts, as a `keeps` line shows them.
+fn kept_keys(map: Option<&serde_json::Map<String, Value>>, kept: impl Fn(&str) -> bool) -> String {
+    let keys: Vec<&str> = map
+        .map(|map| {
+            map.keys()
+                .filter(|key| kept(key.as_str()))
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+    if keys.is_empty() {
+        "(none)".to_owned()
+    } else {
+        keys.join(", ")
+    }
+}
+
 fn addressed_paths(op: &EngineOperation) -> Vec<String> {
     let Selector::Key(target) = op.selector() else {
         return Vec::new();
@@ -1168,26 +1193,15 @@ impl EditLines {
             let leaf = format!("{selector}.{key}");
             self.changed(&leaf, value_at(current, &leaf), value);
         }
-        let keeps: Vec<&str> = value_at(current, selector)
-            .and_then(Value::as_object)
-            .map(|entry| {
-                entry
-                    .keys()
-                    .filter(|key| {
-                        !addressed
-                            .iter()
-                            .any(|path| path == &format!("{selector}.{key}"))
-                    })
-                    .map(String::as_str)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let shown = if keeps.is_empty() {
-            "(none)".to_owned()
-        } else {
-            keeps.join(", ")
-        };
-        self.lines.push(format!("{selector}: keeps {shown}"));
+        let keeps = kept_keys(
+            value_at(current, selector).and_then(Value::as_object),
+            |key| {
+                !addressed
+                    .iter()
+                    .any(|path| path == &format!("{selector}.{key}"))
+            },
+        );
+        self.lines.push(format!("{selector}: keeps {keeps}"));
     }
 }
 
@@ -1333,6 +1347,37 @@ fn plan_change(
             };
             record(&mut ops, &mut diff, model_selector, value, &owned_keys);
         }
+        ProviderChange::SyncModelList { provider } => {
+            let refused = |reason: &str| CoreError::UnsupportedOperation {
+                harness: adapter.id().to_string(),
+                operation: "sync_model_list".to_owned(),
+                reason: reason.to_owned(),
+            };
+            if strategy != RenderStrategy::ProviderMap {
+                return Err(refused(
+                    "a model list goes under `provider.<id>.models`; \
+                     the harness reads another provider shape",
+                ));
+            }
+            if !adapter.documents_provider_models() {
+                return Err(refused(
+                    "harness documents no `models` map under a provider entry",
+                ));
+            }
+            if surface.kind == DocumentKind::Toml {
+                return Err(refused(
+                    "the toml writer splits a key on dots, which a model id may hold; \
+                     the model list is written to json and yaml documents only",
+                ));
+            }
+            ops.push(plan_model_list(
+                provider,
+                &surface,
+                &current,
+                &owned_keys,
+                &mut diff,
+            )?);
+        }
         ProviderChange::RemoveProvider {
             provider_id,
             reassign_to,
@@ -1455,6 +1500,173 @@ fn plan_change(
         kind: surface.kind,
         surface,
     })
+}
+
+fn not_an_object(path: &str, surface_id: &str) -> CoreError {
+    CoreError::Validation {
+        field: "models".to_owned(),
+        reason: format!("`{path}` on `{surface_id}` is not an object; refusing to replace it"),
+    }
+}
+
+/// The provider's entry and its `models` map, `None` when it has none. `Err`
+/// when the entry is missing (it goes in first) or either is not an object.
+fn listed_models<'a>(
+    provider: &ProviderDefinition,
+    surface: &ConfigSurface,
+    current: &'a Value,
+) -> Result<(&'a Value, Option<&'a serde_json::Map<String, Value>>)> {
+    let entry_path = format!("provider.{}", provider.id);
+    let refused = |reason: String| CoreError::Validation {
+        field: "provider".to_owned(),
+        reason,
+    };
+    let entry = match value_at(current, &entry_path) {
+        Some(entry @ Value::Object(_)) => entry,
+        Some(_) => {
+            return Err(refused(format!(
+                "`{entry_path}` on `{}` is not an object",
+                surface.id
+            )));
+        }
+        None => {
+            return Err(refused(format!(
+                "`{entry_path}` is absent from `{}`; apply the provider first",
+                surface.id
+            )));
+        }
+    };
+    let models = match entry.get("models") {
+        None => None,
+        Some(Value::Object(models)) => Some(models),
+        Some(_) => return Err(not_an_object(&format!("{entry_path}.models"), &surface.id)),
+    };
+    Ok((entry, models))
+}
+
+/// The `limit` leaves a model declares, minus a zero: the loader refuses
+/// one, but a definition built in code never went through it.
+fn model_limits(model: &crate::provider::ModelInfo) -> [(&'static str, Option<u64>); 2] {
+    let positive = |tokens: Option<u64>| tokens.filter(|tokens| *tokens > 0);
+    [
+        ("context", positive(model.limits.context_tokens)),
+        ("output", positive(model.limits.output_tokens)),
+    ]
+}
+
+/// One model's `models` entry: what the file has under `path` plus the name
+/// and limits (opencode.md §1). `Err` names an entry or `limit` that is not an object.
+fn model_entry(
+    path: &str,
+    name: Value,
+    limits: [(&'static str, Option<u64>); 2],
+    current: Option<&Value>,
+    surface_id: &str,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut entry = match current {
+        None => serde_json::Map::new(),
+        Some(Value::Object(entry)) => entry.clone(),
+        Some(_) => return Err(not_an_object(path, surface_id)),
+    };
+    entry.insert("name".to_owned(), name);
+    if limits.iter().any(|(_, tokens)| tokens.is_some()) {
+        let mut limit = match current.and_then(|entry| entry.get("limit")) {
+            None => serde_json::Map::new(),
+            Some(Value::Object(limit)) => limit.clone(),
+            Some(_) => return Err(not_an_object(&format!("{path}.limit"), surface_id)),
+        };
+        for (leaf, tokens) in limits {
+            if let Some(tokens) = tokens {
+                limit.insert(leaf.to_owned(), Value::from(tokens));
+            }
+        }
+        entry.insert("limit".to_owned(), Value::Object(limit));
+    }
+    Ok(entry)
+}
+
+/// A model id is a map key in `models`, so it may hold a dot. The entry as
+/// read is the op's expectation: the engine refuses the write once it changed.
+fn plan_model_list(
+    provider: &ProviderDefinition,
+    surface: &ConfigSurface,
+    current: &Value,
+    owned_keys: &[String],
+    diff: &mut EditLines,
+) -> Result<EngineOperation> {
+    let entry_path = format!("provider.{}", provider.id);
+    let models_path = format!("{entry_path}.models");
+    let (entry, models) = listed_models(provider, surface, current)?;
+    let mut merged = models.cloned().unwrap_or_default();
+    let mut written = Vec::new();
+    for model in provider
+        .model_list
+        .iter()
+        .filter(|model| model.status != crate::provider::ModelStatus::Retired)
+    {
+        if model.id.trim().is_empty() || model.id.chars().any(char::is_control) {
+            return Err(CoreError::Validation {
+                field: "model_list.id".to_owned(),
+                reason: format!(
+                    "provider `{}` has a model id that is blank or holds a control character",
+                    provider.id
+                ),
+            });
+        }
+        let model_path = format!("{models_path}.{}", model.id);
+        let base = models.and_then(|models| models.get(model.id.as_str()));
+        let limits = model_limits(model);
+        let wrote_limit = limits.iter().any(|(_, tokens)| tokens.is_some());
+        let name = Value::String(name_or_id(
+            model.display_name.as_deref().unwrap_or_default(),
+            &model.id,
+        ));
+        diff.changed(
+            &format!("{model_path}.name"),
+            base.and_then(|base| base.get("name")),
+            &name,
+        );
+        let base_limit = base.and_then(|base| base.get("limit"));
+        for (leaf, tokens) in limits {
+            if let Some(tokens) = tokens {
+                diff.changed(
+                    &format!("{model_path}.limit.{leaf}"),
+                    base_limit.and_then(|limit| limit.get(leaf)),
+                    &Value::from(tokens),
+                );
+            }
+        }
+        merged.insert(
+            model.id.clone(),
+            Value::Object(model_entry(&model_path, name, limits, base, &surface.id)?),
+        );
+        diff.lines.push(format!(
+            "{model_path}: keeps {}",
+            kept_keys(base.and_then(Value::as_object), |key| key != "name"
+                && !(wrote_limit && key == "limit"),)
+        ));
+        written.push(model.id.as_str());
+    }
+    if written.is_empty() {
+        return Err(CoreError::Validation {
+            field: "model_list".to_owned(),
+            reason: format!(
+                "provider `{}` lists no model that is not retired",
+                provider.id
+            ),
+        });
+    }
+    diff.lines.push(format!(
+        "{models_path}: keeps {}",
+        kept_keys(models, |model| !written.contains(&model))
+    ));
+    Ok(merge_op(
+        &entry_path,
+        serde_json::json!({ "models": merged }),
+        owned_keys.to_vec(),
+    )
+    .with_expected_old(Some(entry.clone()))
+    .with_redaction_policy(RedactionPolicy::RedactValue))
 }
 
 /// Preview a lifecycle change (read-only, redacted; PRV-08).
@@ -4284,6 +4496,608 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// `universal_provider` with three models: one named, with limits and a
+    /// dot in its id; one unnamed and without limits; and one retired.
+    fn listed_provider(id: &str) -> ProviderDefinition {
+        let mut provider = universal_provider(id);
+        let mut named = provider.model_list[0].clone();
+        named.id = "glm-4.5".to_owned();
+        named.display_name = Some("GLM-4.5".to_owned());
+        named.limits.context_tokens = Some(128_000);
+        named.limits.output_tokens = Some(4_096);
+        let plain = crate::provider::ModelInfo {
+            id: "glm-4".to_owned(),
+            display_name: None,
+            status: crate::provider::ModelStatus::Active,
+            alias: None,
+            health_eligible: true,
+            limits: crate::provider::ModelLimits::default(),
+            input_modalities: vec![],
+            output_modalities: vec![],
+            supports_tools: false,
+            supports_reasoning: false,
+        };
+        let mut retired = named.clone();
+        retired.id = "glm-3".to_owned();
+        retired.display_name = Some("GLM-3".to_owned());
+        retired.status = crate::provider::ModelStatus::Retired;
+        provider.model_list = vec![named, plain, retired];
+        provider.defaults.default_model = Some("glm-4.5".to_owned());
+        provider
+            .validate()
+            .expect("the fixture is a valid definition");
+        provider
+    }
+
+    fn commit_sync(
+        instance: &Instance,
+        adapter: &dyn Adapter,
+        provider: &ProviderDefinition,
+    ) -> Result<ProviderChangeOutcome> {
+        commit_provider_change(
+            instance,
+            adapter,
+            &ProviderChange::SyncModelList { provider },
+            &ProviderChangeOptions::default(),
+        )
+    }
+
+    /// An entry whose `models` lists one of the provider's models under
+    /// keys of the user's own, beside a model of the user's.
+    const SEEDED_MODELS: &str = r#"{
+  "provider": {
+    "list-prov": {
+      "npm": "@ai-sdk/openai-compatible",
+      "models": {
+        "glm-4.5": {
+          "name": "Old name",
+          "limit": {"context": 1000, "input": 9000},
+          "options": {"reasoningEffort": "high"},
+          "variants": {"fast": {"disabled": true}}
+        },
+        "my-model": {"name": "Mine", "limit": {"context": 4096}}
+      }
+    }
+  }
+}
+"#;
+
+    /// What a sync reports over [`SEEDED_MODELS`], in order.
+    const SEEDED_LINES: [&str; 7] = [
+        "provider.list-prov.models.glm-4.5.name: Old name -> GLM-4.5",
+        "provider.list-prov.models.glm-4.5.limit.context: 1000 -> 128000",
+        "provider.list-prov.models.glm-4.5.limit.output: (absent) -> 4096",
+        "provider.list-prov.models.glm-4.5: keeps options, variants",
+        "provider.list-prov.models.glm-4.name: (absent) -> glm-4",
+        "provider.list-prov.models.glm-4: keeps (none)",
+        "provider.list-prov.models: keeps my-model",
+    ];
+
+    /// Every model the provider has not retired lands under its own id with
+    /// a `name` and the limits it declares, nothing else; an id with a dot
+    /// stays one key, and a second sync writes the same bytes.
+    #[test]
+    fn a_model_list_sync_lists_each_live_model_under_its_own_id() {
+        let dir = tmp_dir("model-list");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "list");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let provider = listed_provider("list-prov");
+        commit_add(&instance, &adapter, &provider);
+
+        let outcome = commit_sync(&instance, &adapter, &provider).unwrap();
+        assert_eq!(
+            outcome.applied,
+            [
+                "provider.list-prov.models.glm-4.5.name: (absent) -> GLM-4.5",
+                "provider.list-prov.models.glm-4.5.limit.context: (absent) -> 128000",
+                "provider.list-prov.models.glm-4.5.limit.output: (absent) -> 4096",
+                "provider.list-prov.models.glm-4.5: keeps (none)",
+                "provider.list-prov.models.glm-4.name: (absent) -> glm-4",
+                "provider.list-prov.models.glm-4: keeps (none)",
+                "provider.list-prov.models: keeps (none)",
+            ]
+        );
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let entry = &after["provider"]["list-prov"];
+        assert_eq!(
+            entry["models"],
+            serde_json::json!({
+                "glm-4.5": {"name": "GLM-4.5", "limit": {"context": 128_000, "output": 4096}},
+                "glm-4": {"name": "glm-4"}
+            })
+        );
+        assert_eq!(entry["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(entry["name"], "Universal");
+        assert_eq!(entry["options"]["apiKey"], "{env:UNIVERSAL_API_KEY}");
+
+        let first = std::fs::read_to_string(&config).unwrap();
+        commit_sync(&instance, &adapter, &provider).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            first,
+            "a second sync writes the same bytes"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A sync merges onto what is there: the model the user listed and the
+    /// keys the user put on a listed one outlive it, while the name and the
+    /// two limits follow the provider.
+    #[test]
+    fn a_model_list_sync_keeps_a_user_model_and_the_users_keys() {
+        let dir = tmp_dir("model-list-keeps");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "keeps");
+        let config = instance.config_root.as_path().join("opencode.json");
+        std::fs::write(&config, SEEDED_MODELS).unwrap();
+        let provider = listed_provider("list-prov");
+
+        let outcome = commit_sync(&instance, &adapter, &provider).unwrap();
+        assert_eq!(outcome.applied, SEEDED_LINES);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let models = &after["provider"]["list-prov"]["models"];
+        assert_eq!(
+            models["glm-4.5"],
+            serde_json::json!({
+                "name": "GLM-4.5",
+                "limit": {"context": 128_000, "input": 9000, "output": 4096},
+                "options": {"reasoningEffort": "high"},
+                "variants": {"fast": {"disabled": true}}
+            })
+        );
+        assert_eq!(
+            models["my-model"],
+            serde_json::json!({"name": "Mine", "limit": {"context": 4096}})
+        );
+        assert_eq!(models["glm-4"], serde_json::json!({"name": "glm-4"}));
+        assert_eq!(models.as_object().unwrap().len(), 3, "{models}");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The preview writes nothing: it lists each leaf the sync would write
+    /// and what it would leave alone, and no value is hidden.
+    #[test]
+    fn a_model_list_preview_is_read_only_and_lists_leaves() {
+        let dir = tmp_dir("model-list-preview");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "preview");
+        let config = instance.config_root.as_path().join("opencode.json");
+        std::fs::write(&config, SEEDED_MODELS).unwrap();
+        let provider = listed_provider("list-prov");
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.surface_id, "opencode.json");
+        assert_eq!(preview.redacted_fields, Vec::<String>::new());
+        assert_eq!(
+            preview.edits.iter().map(String::as_str).collect::<Vec<_>>(),
+            SEEDED_LINES
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), SEEDED_MODELS);
+        assert_eq!(entries_under(&instance), ["opencode.json"]);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The entry is what the models go under, so a provider with none on
+    /// the surface is refused: the preview warns, the commit fails, and no
+    /// byte moves.
+    #[test]
+    fn a_model_list_sync_refuses_a_provider_with_no_entry_on_the_surface() {
+        let dir = tmp_dir("model-list-absent");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let provider = listed_provider("list-prov");
+
+        let instance = instance_in(&dir, "opencode", "absent");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let original = br#"{"provider": {"other": {"npm": "@ai-sdk/openai-compatible"}}}"#;
+        std::fs::write(&config, original).unwrap();
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.edits.is_empty(), "{preview:?}");
+        assert!(
+            preview.warnings.iter().any(|warning| warning.contains(
+                "`provider.list-prov` is absent from `opencode.json`; apply the provider first"
+            )),
+            "{preview:?}"
+        );
+        match commit_sync(&instance, &adapter, &provider) {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "provider");
+                assert!(reason.contains("apply the provider first"), "{reason}");
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&config).unwrap(), original.to_vec());
+
+        // With no file at all, none is created.
+        let bare = instance_in(&dir, "opencode", "bare");
+        assert!(
+            matches!(
+                commit_sync(&bare, &adapter, &provider),
+                Err(CoreError::Validation { field, .. }) if field == "provider"
+            ),
+            "no entry, so nothing to list under"
+        );
+        assert_eq!(entries_under(&bare), Vec::<String>::new());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// `OpenCode` and `MiMo Code` document the `models` map and take the
+    /// list. Kilo CLI reads the same entry but documents none, and Codex CLI
+    /// keeps its entries in another shape: both refuse, and nothing moves.
+    #[test]
+    fn a_model_list_goes_only_where_the_harness_documents_a_models_map() {
+        let dir = tmp_dir("model-list-harnesses");
+        let provider = listed_provider("list-prov");
+        let documented: Vec<Box<dyn Adapter>> = vec![
+            Box::new(crate::adapters::opencode::OpenCodeAdapter::new().unwrap()),
+            Box::new(crate::adapters::mimo::MimoAdapter::new().unwrap()),
+        ];
+        for adapter in &documented {
+            let instance = instance_in(&dir, adapter.id().as_str(), "listed");
+            commit_add(&instance, adapter.as_ref(), &provider);
+            let path = commit_sync(&instance, adapter.as_ref(), &provider)
+                .unwrap()
+                .path;
+            let after = load_surface_value(&path, DocumentKind::Jsonc)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after["provider"]["list-prov"]["models"]["glm-4.5"]["limit"]["context"],
+                128_000,
+                "{}",
+                adapter.id()
+            );
+        }
+
+        let refusing: [(Box<dyn Adapter>, &str); 2] = [
+            (
+                Box::new(crate::adapters::kilocode_cli::KilocodeCliAdapter::new().unwrap()),
+                "documents no `models` map",
+            ),
+            (
+                Box::new(crate::adapters::codex_cli::CodexCliAdapter::new().unwrap()),
+                "another provider shape",
+            ),
+        ];
+        for (adapter, expected) in refusing {
+            let instance = instance_in(&dir, adapter.id().as_str(), "listed");
+            let entry = commit_add(&instance, adapter.as_ref(), &provider).path;
+            let before = std::fs::read(&entry).unwrap();
+            let preview = preview_provider_change(
+                &instance,
+                adapter.as_ref(),
+                &ProviderChange::SyncModelList {
+                    provider: &provider,
+                },
+            );
+            assert!(!preview.supported, "{}: {preview:?}", adapter.id());
+            assert!(
+                preview
+                    .unsupported_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(expected)),
+                "{}: {preview:?}",
+                adapter.id()
+            );
+            match commit_sync(&instance, adapter.as_ref(), &provider) {
+                Err(CoreError::UnsupportedOperation { operation, .. }) => {
+                    assert_eq!(operation, "sync_model_list");
+                }
+                other => panic!("{}: expected the refusal, got {other:?}", adapter.id()),
+            }
+            assert_eq!(std::fs::read(&entry).unwrap(), before, "{}", adapter.id());
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A `models` map, a model entry or a `limit` that is not an object
+    /// cannot take the merge; the commit refuses instead of replacing it.
+    #[test]
+    fn a_model_list_sync_refuses_to_replace_what_is_not_an_object() {
+        let dir = tmp_dir("model-list-not-object");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "not-object");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let provider = listed_provider("list-prov");
+        let cases = [
+            (
+                r#"{"provider": {"list-prov": "not an entry"}}"#,
+                "`provider.list-prov` on `opencode.json`",
+            ),
+            (
+                r#"{"provider": {"list-prov": {"models": ["glm-4.5"]}}}"#,
+                "`provider.list-prov.models` on `opencode.json`",
+            ),
+            (
+                r#"{"provider": {"list-prov": {"models": {"glm-4.5": "custom"}}}}"#,
+                "`provider.list-prov.models.glm-4.5` on `opencode.json`",
+            ),
+            (
+                r#"{"provider": {"list-prov": {"models": {"glm-4.5": {"limit": 5}}}}}"#,
+                "`provider.list-prov.models.glm-4.5.limit` on `opencode.json`",
+            ),
+        ];
+        for (seed, named) in cases {
+            std::fs::write(&config, seed).unwrap();
+            let err = commit_sync(&instance, &adapter, &provider).unwrap_err();
+            assert!(
+                err.to_string().contains(named) && err.to_string().contains("is not an object"),
+                "{named}: {err}"
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A definition built in code skips the loader's checks, so the sync
+    /// keeps them itself: a model id that is blank or holds a control
+    /// character is refused, and a zero limit is left out.
+    #[test]
+    fn a_model_list_sync_holds_a_definition_built_in_code_to_the_loader_rules() {
+        let dir = tmp_dir("model-list-loader-rules");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "rules");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let seed = SEEDED_MODELS;
+        std::fs::write(&config, seed).unwrap();
+
+        for id in ["", "  ", "glm\n-4.5"] {
+            let mut provider = listed_provider("list-prov");
+            provider.model_list[1].id = id.to_owned();
+            match commit_sync(&instance, &adapter, &provider) {
+                Err(CoreError::Validation { field, reason }) => {
+                    assert_eq!(field, "model_list.id");
+                    assert!(
+                        reason.contains("blank or holds a control character"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("{id:?}: expected the refusal, got {other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        }
+
+        let mut provider = listed_provider("list-prov");
+        provider.model_list[0].limits.output_tokens = Some(0);
+        let outcome = commit_sync(&instance, &adapter, &provider).unwrap();
+        assert!(
+            !outcome
+                .applied
+                .iter()
+                .any(|line| line.contains("limit.output")),
+            "{:?}",
+            outcome.applied
+        );
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["provider"]["list-prov"]["models"]["glm-4.5"]["limit"],
+            serde_json::json!({"context": 128_000, "input": 9000})
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The op carries the entry as it was read, and the engine checks it
+    /// before it writes: an entry that changed since makes the write refuse,
+    /// the refusal carries no value from the file, and the document stands.
+    #[test]
+    fn a_model_list_planned_against_an_earlier_read_writes_nothing() {
+        let dir = tmp_dir("model-list-stale");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "stale");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "provider": {"list-prov": {"models": {"mine": {
+                    "options": {"headers": {"X-Trace": sentinel}}
+                }}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let provider = listed_provider("list-prov");
+        let surfaces = adapter.config_surfaces();
+        let plan = plan_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+            &surfaces,
+        )
+        .unwrap();
+        assert_eq!(plan.ops.len(), 1, "one merge carries the whole list");
+        let as_read = load_surface_value(&config, DocumentKind::Jsonc)
+            .unwrap()
+            .unwrap();
+
+        let mut value = as_read.clone();
+        superai_config::executor::apply_to_value(&config, &mut value, &plan.ops[0]).unwrap();
+        assert_eq!(
+            value["provider"]["list-prov"]["models"]["glm-4.5"]["name"],
+            "GLM-4.5"
+        );
+        assert_eq!(
+            value["provider"]["list-prov"]["models"]["mine"]["options"]["headers"]["X-Trace"],
+            sentinel,
+            "the user's keys ride along untouched"
+        );
+
+        // Each way the entry may have changed since the read.
+        let mut added = as_read.clone();
+        added["provider"]["list-prov"]["models"]["added"] =
+            serde_json::json!({"name": "Added since"});
+        let mut removed = as_read.clone();
+        removed["provider"]
+            .as_object_mut()
+            .unwrap()
+            .remove("list-prov");
+        let mut retuned = as_read;
+        retuned["provider"]["list-prov"]["npm"] = serde_json::json!("@ai-sdk/openai");
+        for mut value in [added, removed, retuned] {
+            let before = value.clone();
+            let err = superai_config::executor::apply_to_value(&config, &mut value, &plan.ops[0])
+                .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::OperationConflict { .. }),
+                "{err:?}"
+            );
+            let shown = err.to_string();
+            assert!(
+                !shown.contains(sentinel) && !shown.contains("Added since"),
+                "the refusal tells values: {shown}"
+            );
+            assert_eq!(value, before);
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    const MAP_NAME: &str = "Provider map";
+    const MAP_DOC: &str = "docs/harness-configs/opencode.md";
+    const MAP_VERIFIED: &str = "2026-08-25";
+
+    /// A provider-map harness whose one surface is a `kind` document, for
+    /// the formats no `OpenCode` fork reads today.
+    #[derive(Debug)]
+    struct ProviderMapOf(DocumentKind);
+
+    impl Adapter for ProviderMapOf {
+        fn id(&self) -> HarnessId {
+            HarnessId::from_validated_const("provider-map")
+        }
+        fn display_name(&self) -> &str {
+            MAP_NAME
+        }
+        fn product_status(&self) -> crate::adapter::ProductStatus {
+            crate::adapter::ProductStatus::Active
+        }
+        fn supported_platforms(&self) -> Vec<crate::adapter::Platform> {
+            Vec::new()
+        }
+        fn adapter_revision(&self) -> &str {
+            crate::adapter::ADAPTER_REVISION
+        }
+        fn research_doc_link(&self) -> &str {
+            MAP_DOC
+        }
+        fn last_verified_date(&self) -> &str {
+            MAP_VERIFIED
+        }
+        fn detection(&self) -> crate::adapter::DetectionResult {
+            crate::adapter::DetectionResult::absent(Vec::new())
+        }
+        fn config_surfaces(&self) -> Vec<ConfigSurface> {
+            let mut surface = ConfigSurface::new(
+                "map.cfg",
+                crate::adapter::PathResolver::fallback_only("map.cfg"),
+                self.0,
+                crate::adapter::ConfigScope::User,
+                crate::adapter::SurfaceOwnership::UserEditable,
+            );
+            surface.owned_selectors = vec!["provider".to_owned(), "model".to_owned()];
+            vec![surface]
+        }
+        fn supported_operations(&self) -> Vec<(String, crate::state::AdapterSupport)> {
+            crate::adapters::all_operations_full()
+        }
+        fn plan_mirror_exclusions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn plan_wrapper(&self, _instance: &Instance) -> Result<crate::adapter::WrapperPlan> {
+            Ok(crate::adapter::WrapperPlan::new("test"))
+        }
+        fn scan_candidates(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn validate_instance(&self, _instance: &Instance) -> Result<()> {
+            Ok(())
+        }
+        fn provider_shape(&self) -> Option<ProviderShape> {
+            Some(ProviderShape::OpenCodeProviderMap)
+        }
+        fn documents_provider_models(&self) -> bool {
+            true
+        }
+    }
+
+    /// A yaml provider map takes the list; a toml one is refused before
+    /// anything is built, since its writer would split a model id on the dot.
+    #[test]
+    fn a_model_list_is_written_to_yaml_and_refused_on_toml() {
+        let dir = tmp_dir("model-list-formats");
+        let provider = listed_provider("list-prov");
+        let seeds = [
+            (
+                DocumentKind::Yaml,
+                "provider:\n  list-prov:\n    npm: \"@ai-sdk/openai-compatible\"\n",
+            ),
+            (
+                DocumentKind::Toml,
+                "[provider.list-prov]\nnpm = \"@ai-sdk/openai-compatible\"\n",
+            ),
+        ];
+        for (kind, seed) in seeds {
+            let adapter = ProviderMapOf(kind);
+            let instance = instance_in(&dir, "provider-map", "format");
+            let config = instance.config_root.as_path().join("map.cfg");
+            std::fs::write(&config, seed).unwrap();
+            let outcome = commit_sync(&instance, &adapter, &provider);
+            if kind == DocumentKind::Toml {
+                let preview = preview_provider_change(
+                    &instance,
+                    &adapter,
+                    &ProviderChange::SyncModelList {
+                        provider: &provider,
+                    },
+                );
+                assert!(!preview.supported, "{preview:?}");
+                assert!(
+                    preview
+                        .unsupported_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("toml")),
+                    "{preview:?}"
+                );
+                assert!(matches!(
+                    outcome,
+                    Err(CoreError::UnsupportedOperation {
+                        operation,
+                        ..
+                    }) if operation == "sync_model_list"
+                ));
+                assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+                continue;
+            }
+            outcome.unwrap();
+            let after = load_surface_value(&config, kind).unwrap().unwrap();
+            assert_eq!(
+                after["provider"]["list-prov"]["models"]["glm-4.5"],
+                serde_json::json!({
+                    "name": "GLM-4.5",
+                    "limit": {"context": 128_000, "output": 4096}
+                })
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// The level the adapter declares for `configure_provider`.
     fn declared_provider_support(adapter: &dyn Adapter) -> Option<crate::state::AdapterSupport> {
         adapter
@@ -4293,13 +5107,14 @@ wire_api = "chat"
     }
 
     /// One change of each kind.
-    fn provider_changes(provider: &ProviderDefinition) -> [ProviderChange<'_>; 3] {
+    fn provider_changes(provider: &ProviderDefinition) -> [ProviderChange<'_>; 4] {
         [
             ProviderChange::AddOrUpdate { provider },
             ProviderChange::SwitchDefaultModel {
                 provider,
                 model: "model-a",
             },
+            ProviderChange::SyncModelList { provider },
             ProviderChange::RemoveProvider {
                 provider_id: &provider.id,
                 reassign_to: None,

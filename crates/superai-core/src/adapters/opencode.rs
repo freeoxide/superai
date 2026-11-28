@@ -664,6 +664,10 @@ impl Adapter for OpenCodeAdapter {
         Some(crate::adapter::ProviderShape::OpenCodeProviderMap)
     }
 
+    fn documents_provider_models(&self) -> bool {
+        true
+    }
+
     fn mcp_decl(&self) -> Option<crate::adapter::McpAdapterDecl> {
         Some(crate::adapter::McpAdapterDecl::new(
             "opencode.json",

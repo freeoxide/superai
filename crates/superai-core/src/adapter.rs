@@ -1445,6 +1445,12 @@ pub trait Adapter: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Whether the harness documents a `models` map in a provider entry (`name`
+    /// and token limits per model); it counts only beside [`ProviderShape::OpenCodeProviderMap`].
+    fn documents_provider_models(&self) -> bool {
+        false
+    }
+
     /// Model roles the harness pins through a variable of its own, as `(role,
     /// owned selector)`. An env-key render writes the roles a provider assigns.
     fn model_role_selectors(&self) -> &'static [(&'static str, &'static str)] {

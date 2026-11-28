@@ -439,6 +439,10 @@ impl Adapter for MimoAdapter {
         Some(crate::adapter::ProviderShape::OpenCodeProviderMap)
     }
 
+    fn documents_provider_models(&self) -> bool {
+        true
+    }
+
     /// `mcp` record (Local/Remote/disabled) inside mimocode.jsonc.
     fn mcp_decl(&self) -> Option<crate::adapter::McpAdapterDecl> {
         Some(crate::adapter::McpAdapterDecl::new(
