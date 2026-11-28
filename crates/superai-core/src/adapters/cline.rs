@@ -668,6 +668,10 @@ impl Adapter for ClineAdapter {
         ))
     }
 
+    fn provider_shape(&self) -> Option<crate::adapter::ProviderShape> {
+        Some(crate::adapter::ProviderShape::ClineOpenAiCompatible)
+    }
+
     fn plugin_absence_reason(&self) -> Option<&'static str> {
         Some(
             "no plugin mechanism documented; extensions are VS Code-level, not Cline plugins (cline.md)",

@@ -78,6 +78,9 @@ enum RenderStrategy {
     /// A `language_models.openai_compatible.<id>` object of `api_url` and an
     /// `available_models` array ([`ProviderShape::ZedOpenAiCompatible`]).
     ZedOpenAiCompatible,
+    /// The flat `apiProvider`, `openAiBaseUrl` and `openAiModelId` keys of
+    /// Cline's `providers.json` ([`ProviderShape::ClineOpenAiCompatible`]).
+    ClineOpenAiCompatible,
 }
 
 fn writable_surface_kinds(kind: DocumentKind) -> bool {
@@ -95,6 +98,13 @@ fn is_writable(surface: &ConfigSurface) -> bool {
                 | crate::adapter::SurfaceOwnership::HarnessManaged
         )
 }
+
+/// The Cline surface that carries the provider; `global-settings.json` owns
+/// the same selectors and is not one.
+const CLINE_PROVIDERS: &str = "providers.json";
+
+/// What `apiProvider` holds for the one Cline provider superai renders.
+const CLINE_OPENAI_COMPATIBLE: &str = "openai-compatible";
 
 /// Pick the rendering strategy for a surface: a declared shape decides the
 /// table it names, else the owned selectors; a `provider` map needs its shape.
@@ -120,6 +130,14 @@ fn strategy_for(surface: &ConfigSurface, shape: Option<ProviderShape>) -> Option
     }
     if shape == Some(ProviderShape::ZedOpenAiCompatible) && owned("language_models") {
         return Some(RenderStrategy::ZedOpenAiCompatible);
+    }
+    if shape == Some(ProviderShape::ClineOpenAiCompatible)
+        && surface.id == CLINE_PROVIDERS
+        && owned("apiProvider")
+        && owned("openAiBaseUrl")
+        && owned("openAiModelId")
+    {
+        return Some(RenderStrategy::ClineOpenAiCompatible);
     }
     if owned("providers") {
         return Some(RenderStrategy::ProvidersTable);
@@ -694,6 +712,33 @@ fn render_provider_with_surfaces(
                     "name",
                     &owned_keys,
                 ));
+            }
+        }
+        RenderStrategy::ClineOpenAiCompatible => {
+            if provider.protocol != Protocol::OpenAiChat {
+                return RenderOutcome::Unsupported(RenderUnsupported {
+                    harness: adapter.id().to_string(),
+                    protocol: provider.protocol,
+                    reason: format!(
+                        "`apiProvider` `{CLINE_OPENAI_COMPATIBLE}` speaks the openai chat completions protocol; provider `{}` protocol has no mapping",
+                        provider.id
+                    ),
+                });
+            }
+            // Whether a current Cline still reads these flat keys is not
+            // established; they are the ones the adapter declares.
+            operations.push(set_op(
+                "apiProvider",
+                Value::String(CLINE_OPENAI_COMPATIBLE.to_owned()),
+                owned_keys.clone(),
+            ));
+            operations.push(set_op(
+                "openAiBaseUrl",
+                Value::String(provider.base_url.clone()),
+                owned_keys.clone(),
+            ));
+            if let Some(model) = model_default {
+                operations.push(set_op("openAiModelId", Value::String(model), owned_keys));
             }
         }
     }
@@ -1603,6 +1648,10 @@ fn plan_change(
                     // only clears keys currently pointing at the provider.
                     String::new()
                 }
+                RenderStrategy::ClineOpenAiCompatible => {
+                    // One flat provider: no entry carries its id.
+                    String::new()
+                }
             };
             let mut dangling: Vec<String> = Vec::new();
 
@@ -1614,6 +1663,8 @@ fn plan_change(
                         ops.push(remove_op(sel, owned_keys.clone()));
                     }
                 }
+            } else if strategy == RenderStrategy::ClineOpenAiCompatible {
+                remove_cline_provider(&current, &surface.id, &owned_keys, &mut ops, &mut diff)?;
             } else if strategy == RenderStrategy::ProviderOptions {
                 diff.removed("provider", value_at(&current, "provider"));
                 ops.push(remove_op("provider", owned_keys.clone()));
@@ -1694,6 +1745,44 @@ fn plan_change(
         kind: surface.kind,
         surface,
     })
+}
+
+/// Remove the endpoint and model of the one openai-compatible provider on a
+/// Cline surface; `Err` when the file is on another provider. The key beside
+/// them belongs to no provider change: it stays, and the lines say so.
+fn remove_cline_provider(
+    current: &Value,
+    surface_id: &str,
+    owned_keys: &[String],
+    ops: &mut Vec<EngineOperation>,
+    diff: &mut EditLines,
+) -> Result<()> {
+    let on_provider =
+        value_at(current, "apiProvider").and_then(Value::as_str) == Some(CLINE_OPENAI_COMPATIBLE);
+    if !on_provider {
+        return Err(CoreError::Validation {
+            field: "provider".to_owned(),
+            reason: format!(
+                "`apiProvider` on `{surface_id}` is not `{CLINE_OPENAI_COMPATIBLE}`; nothing of an openai-compatible provider to remove"
+            ),
+        });
+    }
+    for selector in ["openAiBaseUrl", "openAiModelId"] {
+        if let Some(old) = value_at(current, selector) {
+            diff.removed(selector, Some(old));
+            // The file is read again at the commit: a value that changed
+            // since refuses the removal, and the refusal prints no value.
+            ops.push(
+                remove_op(selector, owned_keys.to_vec())
+                    .with_expected_old(Some(old.clone()))
+                    .with_redaction_policy(RedactionPolicy::RedactValue),
+            );
+        }
+    }
+    if let Some(key) = value_at(current, "openAiApiKey") {
+        diff.kept("openAiApiKey", key);
+    }
+    Ok(())
 }
 
 fn not_an_object(path: &str, surface_id: &str) -> CoreError {
@@ -5964,6 +6053,646 @@ wire_api = "chat"
             other => panic!("expected the refusal, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    fn cline() -> crate::adapters::cline::ClineAdapter {
+        crate::adapters::cline::ClineAdapter::new().unwrap()
+    }
+
+    /// The Cline adapter with the version gate answered: the real one probes
+    /// whatever `cline` or `code` is on PATH before any key write.
+    #[derive(Debug)]
+    struct DetectedCline(crate::adapters::cline::ClineAdapter);
+
+    impl Adapter for DetectedCline {
+        fn id(&self) -> HarnessId {
+            self.0.id()
+        }
+        fn display_name(&self) -> &str {
+            self.0.display_name()
+        }
+        fn product_status(&self) -> crate::adapter::ProductStatus {
+            self.0.product_status()
+        }
+        fn supported_platforms(&self) -> Vec<crate::adapter::Platform> {
+            self.0.supported_platforms()
+        }
+        fn adapter_revision(&self) -> &str {
+            self.0.adapter_revision()
+        }
+        fn research_doc_link(&self) -> &str {
+            self.0.research_doc_link()
+        }
+        fn last_verified_date(&self) -> &str {
+            self.0.last_verified_date()
+        }
+        fn detection(&self) -> crate::adapter::DetectionResult {
+            crate::adapter::DetectionResult::absent(Vec::new())
+        }
+        fn version_resolution(&self) -> crate::adapter::VersionResolution {
+            crate::adapter::VersionResolution::new(
+                Some("1.2.3".to_owned()),
+                Some(crate::adapters::cline::SCHEMA_VERSION_STR.to_owned()),
+                true,
+            )
+        }
+        fn config_surfaces(&self) -> Vec<ConfigSurface> {
+            self.0.config_surfaces()
+        }
+        fn supported_operations(&self) -> Vec<(String, crate::state::AdapterSupport)> {
+            self.0.supported_operations()
+        }
+        fn plan_mirror_exclusions(&self) -> Vec<String> {
+            self.0.plan_mirror_exclusions()
+        }
+        fn plan_wrapper(&self, instance: &Instance) -> Result<crate::adapter::WrapperPlan> {
+            self.0.plan_wrapper(instance)
+        }
+        fn scan_candidates(&self) -> Vec<String> {
+            self.0.scan_candidates()
+        }
+        fn validate_instance(&self, instance: &Instance) -> Result<()> {
+            self.0.validate_instance(instance)
+        }
+        fn surface_schema(&self, surface_id: &str) -> Option<crate::adapter::SurfaceSchema> {
+            self.0.surface_schema(surface_id)
+        }
+    }
+
+    fn detected_cline() -> DetectedCline {
+        DetectedCline(cline())
+    }
+
+    /// `providers.populated.json` with its fake key replaced by the sentinel:
+    /// the flat keys, a key beside them, and keys of the user's.
+    fn seeded_cline() -> Value {
+        let fixture = std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("fixtures/cline/providers.populated.json"),
+        )
+        .unwrap();
+        let mut seeded: Value = serde_json::from_slice(&fixture).unwrap();
+        seeded["openAiApiKey"] = Value::String(crate::abuse::SENTINEL.to_owned());
+        seeded
+    }
+
+    fn read_providers(instance: &Instance) -> Value {
+        load_surface_value(
+            &instance.config_root.as_path().join("providers.json"),
+            DocumentKind::Json,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    /// The key each of `ops` addresses, in order.
+    fn addressed(ops: &[EngineOperation]) -> Vec<&str> {
+        ops.iter()
+            .filter_map(|op| match op.selector() {
+                Selector::Key(key) => Some(key.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What a render reports over [`seeded_cline`], in order.
+    const CLINE_SEEDED_LINES: [&str; 3] = [
+        "apiProvider: openai-compatible -> openai-compatible",
+        "openAiBaseUrl: http://localhost:4000/v1 -> https://api.example.com/v1",
+        "openAiModelId: claude-sonnet-4-5 -> model-a",
+    ];
+
+    /// The render writes the three flat keys and nothing else: the key beside
+    /// them and every key of the user's stay, no line tells the key, and a
+    /// second commit writes the same bytes.
+    #[test]
+    fn cline_render_keeps_the_key_and_the_users_keys() {
+        let dir = tmp_dir("cline-render");
+        let cline = cline();
+        let provider = universal_provider("key-prov");
+        let instance = instance_in(&dir, "cline", "render");
+        let providers = instance.config_root.as_path().join("providers.json");
+        let seeded = seeded_cline();
+        std::fs::write(&providers, seeded.to_string()).unwrap();
+
+        // The render addresses the three keys, and names the field the key
+        // goes into without writing it.
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(&provider, None, &cline, &instance)
+        else {
+            panic!("the provider did not render")
+        };
+        assert_eq!(render.surface_id, "providers.json");
+        assert_eq!(
+            addressed(&render.operations),
+            ["apiProvider", "openAiBaseUrl", "openAiModelId"]
+        );
+        assert_eq!(
+            render.auth_sink.map(|sink| sink.selector),
+            Some("openAiApiKey".to_owned())
+        );
+        assert_eq!(render.auth_env_var, None);
+        assert!(render.warnings.is_empty(), "{:?}", render.warnings);
+
+        let preview = preview_provider_change(
+            &instance,
+            &cline,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.surface_id, "providers.json");
+        assert_eq!(preview.path, providers);
+        assert_eq!(preview.redacted_fields, Vec::<String>::new());
+        assert_eq!(preview.edits, CLINE_SEEDED_LINES);
+        crate::abuse::assert_no_sentinel_in_debug(&preview, "the preview");
+        assert_eq!(
+            std::fs::read_to_string(&providers).unwrap(),
+            seeded.to_string(),
+            "a preview writes nothing"
+        );
+
+        let outcome = commit_add(&instance, &cline, &provider);
+        assert_eq!(outcome.applied, CLINE_SEEDED_LINES);
+        crate::abuse::assert_no_sentinel_in_debug(&outcome, "the outcome");
+        let after = read_providers(&instance);
+        for (selector, expected) in [
+            ("apiProvider", "openai-compatible"),
+            ("openAiBaseUrl", "https://api.example.com/v1"),
+            ("openAiModelId", "model-a"),
+        ] {
+            assert_eq!(after[selector], expected, "{selector}");
+        }
+        let written = ["apiProvider", "openAiBaseUrl", "openAiModelId"];
+        for (key, value) in seeded.as_object().unwrap() {
+            if !written.contains(&key.as_str()) {
+                assert_eq!(after.get(key), Some(value), "{key} stays as it was");
+            }
+        }
+        assert_eq!(
+            after.as_object().unwrap().len(),
+            seeded.as_object().unwrap().len(),
+            "no key is added or removed"
+        );
+        assert!(
+            superai_config::backup::list_backups(&providers)
+                .is_ok_and(|backups| !backups.is_empty())
+        );
+
+        let first = std::fs::read_to_string(&providers).unwrap();
+        commit_add(&instance, &cline, &provider);
+        assert_eq!(
+            std::fs::read_to_string(&providers).unwrap(),
+            first,
+            "a second commit rewrites nothing"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// `global-settings.json` owns the same selectors as `providers.json` and
+    /// is never a target: nothing renders for it alone, and no provider change
+    /// nor the key commit writes it.
+    #[test]
+    fn cline_global_settings_is_never_a_target() {
+        let dir = tmp_dir("cline-sibling");
+        let cline = cline();
+        let provider = universal_provider("sibling-prov");
+        let instance = instance_in(&dir, "cline", "sibling");
+        let sibling = instance.config_root.as_path().join("global-settings.json");
+        let seeded = seeded_cline().to_string();
+        std::fs::write(&sibling, &seeded).unwrap();
+
+        let surfaces = cline.config_surfaces();
+        let alone: Vec<ConfigSurface> = surfaces
+            .iter()
+            .filter(|surface| surface.id == "global-settings.json")
+            .cloned()
+            .collect();
+        assert_eq!(alone.len(), 1);
+        assert!(first_renderable_surface(&alone, &cline).is_none());
+        assert_eq!(
+            first_renderable_surface(&surfaces, &cline).map(|(surface, _)| surface.id.as_str()),
+            Some("providers.json")
+        );
+
+        commit_add(&instance, &cline, &provider);
+        crate::provider::commit_api_key(
+            &crate::error::RedactedString::new("sibling-key-0123456789"),
+            &provider,
+            &detected_cline(),
+            &instance,
+        )
+        .unwrap();
+        commit_provider_change(
+            &instance,
+            &cline,
+            &ProviderChange::RemoveProvider {
+                provider_id: &provider.id,
+                reassign_to: None,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), seeded);
+        let entries = entries_under(&instance);
+        assert!(
+            entries
+                .iter()
+                .all(|name| name == "global-settings.json" || name.starts_with("providers.json")),
+            "{entries:?}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The key reaches `openAiApiKey` through the key sink alone: a provider
+    /// change leaves what is there, the key commit writes that field and
+    /// nothing else, and no preview tells the value.
+    #[test]
+    fn cline_key_is_written_by_the_key_commit_alone() {
+        let dir = tmp_dir("cline-key");
+        let cline = cline();
+        let provider = universal_provider("key-prov");
+        let sentinel = crate::abuse::SENTINEL;
+        let instance = instance_in(&dir, "cline", "key");
+        let providers = instance.config_root.as_path().join("providers.json");
+
+        let sink = crate::provider::resolve_api_key_sink(&cline).unwrap();
+        assert_eq!(
+            (&sink.kind, sink.surface_id.as_str(), sink.selector.as_str()),
+            (
+                &crate::provider::ApiKeySinkKind::ConfigField,
+                "providers.json",
+                "openAiApiKey"
+            )
+        );
+
+        let users_key = "user-key-left-in-place-7f3a";
+        std::fs::write(
+            &providers,
+            format!(r#"{{"openAiApiKey": "{users_key}", "modelId": "mine"}}"#),
+        )
+        .unwrap();
+        commit_add(&instance, &cline, &provider);
+        let after = read_providers(&instance);
+        assert_eq!(after["openAiApiKey"], users_key);
+        assert_eq!(after["modelId"], "mine");
+
+        let key = crate::error::RedactedString::new(sentinel);
+        let placed = crate::provider::preview_api_key_placement(
+            &key,
+            &provider,
+            &detected_cline(),
+            &instance,
+        )
+        .unwrap();
+        let written =
+            crate::provider::commit_api_key(&key, &provider, &detected_cline(), &instance).unwrap();
+        for preview in [&placed, &written] {
+            let json = serde_json::to_string(preview).unwrap();
+            assert!(!json.contains(sentinel), "{json}");
+            crate::abuse::assert_no_sentinel_in_debug(preview, "a key preview");
+            assert_eq!(preview.redacted, "[REDACTED]");
+            assert_eq!(preview.sink, sink);
+        }
+        assert_eq!(written.destination, providers.display().to_string());
+        let after = read_providers(&instance);
+        assert_eq!(after["openAiApiKey"], sentinel);
+        assert_eq!(after["openAiBaseUrl"], "https://api.example.com/v1");
+        assert_eq!(after["modelId"], "mine");
+        assert_eq!(after.as_object().unwrap().len(), 5, "{after}");
+        let backups = superai_config::backup::list_backups(&providers).unwrap();
+        assert!(
+            !backups.is_empty(),
+            "the key commit backs up the file it overwrites"
+        );
+        for backup in &backups {
+            let bytes = std::fs::read(&backup.backup_path).unwrap();
+            assert!(
+                String::from_utf8_lossy(&bytes).contains(users_key),
+                "each backup holds the file as it was before the key commit"
+            );
+            crate::abuse::assert_no_sentinel_bytes(&bytes, "a backup");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&providers).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+
+        // A key carried in the endpoint is hidden like one in the key field.
+        let mut keyed = provider;
+        keyed.base_url = "https://gw.example.com/v1?api_key=query-cline-98765&v=4".to_owned();
+        let preview = preview_provider_change(
+            &instance,
+            &cline,
+            &ProviderChange::AddOrUpdate { provider: &keyed },
+        );
+        assert!(
+            preview.edits.iter().any(|line| line
+                == "openAiBaseUrl: https://api.example.com/v1 -> https://gw.example.com/v1?api_key=[REDACTED]&v=4"),
+            "{:?}",
+            preview.edits
+        );
+        assert_eq!(preview.redacted_fields, ["openAiBaseUrl"]);
+        crate::abuse::assert_no_sentinel_in_debug(&preview, "the preview");
+        assert!(!format!("{preview:?}").contains("query-cline-98765"));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removal takes the endpoint and model of the one openai-compatible
+    /// provider and nothing else: the key stays and the lines say so.
+    #[test]
+    fn cline_removal_takes_the_endpoint_and_model_and_leaves_the_key() {
+        let dir = tmp_dir("cline-removal");
+        let cline = cline();
+        let provider = universal_provider("key-prov");
+        let sentinel = crate::abuse::SENTINEL;
+        let instance = instance_in(&dir, "cline", "removal");
+        let providers = instance.config_root.as_path().join("providers.json");
+        let removal = ProviderChange::RemoveProvider {
+            provider_id: &provider.id,
+            reassign_to: None,
+        };
+        let seeded = seeded_cline();
+        let removed = [
+            "openAiBaseUrl: http://localhost:4000/v1 -> (removed)",
+            "openAiModelId: claude-sonnet-4-5 -> (removed)",
+        ];
+
+        // With no key in the file, no line claims one stays.
+        let mut keyless = seeded.clone();
+        keyless.as_object_mut().unwrap().remove("openAiApiKey");
+        std::fs::write(&providers, keyless.to_string()).unwrap();
+        let preview = preview_provider_change(&instance, &cline, &removal);
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.edits, removed);
+        assert_eq!(preview.redacted_fields, Vec::<String>::new());
+
+        std::fs::write(&providers, seeded.to_string()).unwrap();
+        let preview = preview_provider_change(&instance, &cline, &removal);
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.path, providers);
+        let kept = format!(
+            "openAiApiKey: keeps [REDACTED len={}]",
+            sentinel.chars().count()
+        );
+        assert_eq!(preview.edits, [removed[0], removed[1], kept.as_str()]);
+        assert_eq!(preview.redacted_fields, ["openAiApiKey"]);
+        crate::abuse::assert_no_sentinel_in_debug(&preview, "the removal preview");
+        let plan = plan_change(&instance, &cline, &removal, &cline.config_surfaces()).unwrap();
+        assert_eq!(
+            addressed(&plan.ops),
+            ["openAiBaseUrl", "openAiModelId"],
+            "no operation addresses the key"
+        );
+
+        let outcome = commit_provider_change(
+            &instance,
+            &cline,
+            &removal,
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.applied, preview.edits);
+        crate::abuse::assert_no_sentinel_in_debug(&outcome, "the removal outcome");
+        let mut expected = seeded;
+        let expected_object = expected.as_object_mut().unwrap();
+        expected_object.remove("openAiBaseUrl");
+        expected_object.remove("openAiModelId");
+        assert_eq!(
+            read_providers(&instance),
+            expected,
+            "the provider stays selected, with its key and the user's keys"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A file on another provider, or on none, has nothing of the removed
+    /// provider in it: the preview names the provider it expects, and nothing
+    /// is written.
+    #[test]
+    fn cline_removal_refuses_a_file_on_another_provider() {
+        let dir = tmp_dir("cline-removal-refused");
+        let cline = cline();
+        let provider = universal_provider("key-prov");
+        let instance = instance_in(&dir, "cline", "refused");
+        let providers = instance.config_root.as_path().join("providers.json");
+        let removal = ProviderChange::RemoveProvider {
+            provider_id: &provider.id,
+            reassign_to: None,
+        };
+        for seed in [
+            r#"{"apiProvider": "anthropic", "openAiBaseUrl": "https://api.anthropic.com"}"#,
+            "{}",
+        ] {
+            std::fs::write(&providers, seed).unwrap();
+            let preview = preview_provider_change(&instance, &cline, &removal);
+            assert!(
+                preview.edits.is_empty()
+                    && preview.warnings.iter().any(|warning| warning
+                        .contains("`apiProvider` on `providers.json` is not `openai-compatible`")),
+                "{preview:?}"
+            );
+            match commit_provider_change(
+                &instance,
+                &cline,
+                &removal,
+                &ProviderChangeOptions::default(),
+            ) {
+                Err(CoreError::Validation { field, .. }) => assert_eq!(field, "provider"),
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&providers).unwrap(), seed);
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Each removal carries its key as it was read, so the engine refuses one
+    /// applied to a file where that key changed since; the refusal prints no
+    /// value from the file.
+    #[test]
+    fn a_cline_removal_planned_against_an_earlier_read_writes_nothing() {
+        let dir = tmp_dir("cline-stale");
+        let cline = cline();
+        let provider = universal_provider("key-prov");
+        let instance = instance_in(&dir, "cline", "stale");
+        let providers = instance.config_root.as_path().join("providers.json");
+        let seeded = seeded_cline();
+        std::fs::write(&providers, seeded.to_string()).unwrap();
+        let plan = plan_change(
+            &instance,
+            &cline,
+            &ProviderChange::RemoveProvider {
+                provider_id: &provider.id,
+                reassign_to: None,
+            },
+            &cline.config_surfaces(),
+        )
+        .unwrap();
+        let [url_removal, model_removal] = plan.ops.as_slice() else {
+            panic!("one removal per key: {:?}", plan.ops)
+        };
+
+        // The file as the plan read it takes both removals, and keeps the key.
+        let mut as_read = seeded.clone();
+        for op in &plan.ops {
+            superai_config::executor::apply_to_value(&providers, &mut as_read, op).unwrap();
+        }
+        assert!(as_read.get("openAiBaseUrl").is_none() && as_read.get("openAiModelId").is_none());
+        assert_eq!(as_read["openAiApiKey"], crate::abuse::SENTINEL);
+
+        let stale = "https://other.example.com/v1?api_key=stale-cline-98765";
+        let mut retuned = seeded.clone();
+        retuned["openAiBaseUrl"] = stale.into();
+        let mut dropped = seeded.clone();
+        dropped.as_object_mut().unwrap().remove("openAiBaseUrl");
+        let mut remodelled = seeded;
+        remodelled["openAiModelId"] = "glm-4.5".into();
+        for (mut changed, op) in [
+            (retuned, url_removal),
+            (dropped, url_removal),
+            (remodelled, model_removal),
+        ] {
+            let before = changed.clone();
+            let err =
+                superai_config::executor::apply_to_value(&providers, &mut changed, op).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::OperationConflict { .. }),
+                "{err:?}"
+            );
+            let shown = err.to_string();
+            for value in [
+                "stale-cline-98765",
+                "localhost:4000",
+                "claude-sonnet-4-5",
+                "glm-4.5",
+                crate::abuse::SENTINEL,
+            ] {
+                assert!(!shown.contains(value), "the refusal tells {value}: {shown}");
+            }
+            assert_eq!(changed, before);
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The default-model switch and the model list are not this shape's.
+    #[test]
+    fn cline_refuses_the_default_model_switch_and_the_model_list() {
+        let dir = tmp_dir("cline-other-changes");
+        let cline = cline();
+        let provider = universal_provider("key-prov");
+        let instance = instance_in(&dir, "cline", "other");
+        for (change, refused) in [
+            (
+                ProviderChange::SwitchDefaultModel {
+                    provider: &provider,
+                    model: "model-a",
+                },
+                "harness owns no `model` selector",
+            ),
+            (
+                ProviderChange::SyncModelList {
+                    provider: &provider,
+                },
+                "another provider shape",
+            ),
+        ] {
+            let preview = preview_provider_change(&instance, &cline, &change);
+            assert!(!preview.supported, "{preview:?}");
+            assert!(
+                preview
+                    .unsupported_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(refused)),
+                "{preview:?}"
+            );
+        }
+        assert_eq!(entries_under(&instance), Vec::<String>::new());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Only an `openai_chat` provider maps onto `openai-compatible`.
+    #[test]
+    fn cline_refuses_providers_that_are_not_openai_chat() {
+        let dir = tmp_dir("cline-protocol");
+        let cline = cline();
+        let instance = instance_in(&dir, "cline", "protocol");
+        for protocol in [
+            Protocol::Anthropic,
+            Protocol::OpenAiResponses,
+            Protocol::Gemini,
+            Protocol::Other,
+        ] {
+            let mut provider = universal_provider("key-prov");
+            provider.protocol = protocol;
+            let RenderOutcome::Unsupported(reason) =
+                render_provider_into_adapter(&provider, None, &cline, &instance)
+            else {
+                panic!("{protocol} rendered")
+            };
+            assert_eq!(reason.protocol, protocol);
+            assert!(
+                reason.reason.contains("chat completions"),
+                "{}",
+                reason.reason
+            );
+            let change = ProviderChange::AddOrUpdate {
+                provider: &provider,
+            };
+            let preview = preview_provider_change(&instance, &cline, &change);
+            assert!(
+                !preview.supported && preview.edits.is_empty(),
+                "{protocol}: {preview:?}"
+            );
+            assert!(
+                commit_provider_change(
+                    &instance,
+                    &cline,
+                    &change,
+                    &ProviderChangeOptions::default()
+                )
+                .is_err(),
+                "{protocol} committed"
+            );
+        }
+        assert_eq!(entries_under(&instance), Vec::<String>::new());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A Cline shape whose surface does not own one of the three keys refuses
+    /// up front, instead of planning a write the executor would reject.
+    #[test]
+    fn a_cline_shape_that_lacks_one_of_the_flat_keys_refuses_up_front() {
+        let dir = tmp_dir("cline-unowned-key");
+        let cline = cline();
+        let provider = universal_provider("key-prov");
+        let instance = instance_in(&dir, "cline", "unowned");
+        for unowned in ["apiProvider", "openAiBaseUrl", "openAiModelId"] {
+            let mut surfaces = cline.config_surfaces();
+            let surface = surfaces
+                .iter_mut()
+                .find(|surface| surface.id == "providers.json")
+                .unwrap();
+            surface
+                .owned_selectors
+                .retain(|selector| selector != unowned);
+            let RenderOutcome::Unsupported(reason) =
+                render_provider_with_surfaces(&provider, None, &cline, &instance, &surfaces)
+            else {
+                panic!("{unowned} unowned, and the provider still rendered")
+            };
+            assert!(
+                reason
+                    .reason
+                    .contains("declares no provider shape that renders them"),
+                "{unowned}: {}",
+                reason.reason
+            );
+        }
+        assert_eq!(entries_under(&instance), Vec::<String>::new());
         drop(std::fs::remove_dir_all(&dir));
     }
 

@@ -1029,6 +1029,9 @@ pub enum ProviderShape {
     /// Zed: a `language_models.openai_compatible.<id>` object holding
     /// `api_url` and an `available_models` array of models named by `name`.
     ZedOpenAiCompatible,
+    /// Cline: the flat `apiProvider`, `openAiBaseUrl` and `openAiModelId` keys
+    /// of `providers.json`. No render writes the key beside them.
+    ClineOpenAiCompatible,
 }
 
 /// Where an adapter expects MCP servers to be persisted (EXT-08/09).

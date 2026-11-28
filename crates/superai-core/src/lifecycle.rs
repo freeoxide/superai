@@ -7529,6 +7529,93 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
+    /// INS-06: `ApplyProvider` on a Cline instance writes the three flat keys into
+    /// `providers.json`; the key already there reaches neither the diff nor the result.
+    #[test]
+    fn reconfigure_applies_a_bundled_provider_to_a_cline_instance() {
+        let tmp = unique_temp("reconfigure_cline_provider");
+        let registry_path = tmp.join("registry.json");
+        let home = tmp.join("home");
+        let root = tmp.join(".cline-work");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "cline"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::cline::ClineAdapter::new().unwrap();
+        let loaded = Registry::load(&registry_path).unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: ProviderId::new("glm").unwrap(),
+        }]);
+        let glm = crate::provider::load_bundled_providers()
+            .unwrap()
+            .into_iter()
+            .find(|provider| provider.id.as_str() == "glm")
+            .unwrap();
+        let sentinel = crate::abuse::SENTINEL;
+        let providers = root.join("providers.json");
+        std::fs::write(
+            &providers,
+            format!(
+                r#"{{"apiProvider": "openai-compatible", "openAiApiKey": "{sentinel}", "modelId": "old"}}"#
+            ),
+        )
+        .unwrap();
+
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &request, Some(&home))
+                .unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|diff| diff.surface == "providers.json")
+            .expect("the provider diff");
+        assert_eq!(diff.path.as_path(), providers);
+        let lines: Vec<String> = diff
+            .lexical_redacted
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "apiProvider: openai-compatible -> openai-compatible".to_owned(),
+                format!("openAiBaseUrl: (absent) -> {}", glm.base_url),
+                format!(
+                    "openAiModelId: (absent) -> {}",
+                    glm.defaults.default_model.as_deref().unwrap()
+                ),
+            ]
+        );
+        assert!(diff.redacted_fields.is_empty(), "{diff:?}");
+        crate::abuse::assert_no_sentinel_in_debug(&preview, "the preview");
+
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        crate::abuse::assert_no_sentinel_in_debug(&result, "the result");
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&providers).unwrap()).unwrap();
+        assert_eq!(after["apiProvider"], "openai-compatible");
+        assert_eq!(after["openAiBaseUrl"], glm.base_url);
+        assert_eq!(after["openAiModelId"], "glm-4.5");
+        assert_eq!(
+            after["openAiApiKey"], sentinel,
+            "the key stays in the file, and only there"
+        );
+        assert_eq!(after["modelId"], "old", "foreign keys survive");
+        assert!(
+            !root.join("global-settings.json").exists(),
+            "the sibling surface owns the same selectors and is not written"
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
     #[test]
     fn reconfigure_refuses_jsonc_settings_instead_of_stripping() {
         // codec-honesty (DOC-05): JSONC settings fail with the typed
