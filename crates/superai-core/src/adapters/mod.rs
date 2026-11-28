@@ -1145,7 +1145,7 @@ mod decl_tests {
         ("warp", ".mcp.json", "mcpServers"),
         ("windsurf", "mcp_config.json", "mcpServers"),
         ("workbuddy", ".mcp.json", "mcpServers"),
-        ("zed-acp", "settings.json", "context_servers"),
+        ("zed-acp", "zed/settings.json", "context_servers"),
         ("zulu-cli", "mcp.json", "mcpServers"),
     ];
 

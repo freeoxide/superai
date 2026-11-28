@@ -1362,22 +1362,20 @@ impl EditLines {
         ));
     }
 
-    /// The items of the array at `selector` that `kept` accepts, by identity.
+    /// The identities in the array at `selector` that `kept` accepts.
     fn kept_items(
         &mut self,
         selector: &str,
         identity_key: &str,
         items: &[Value],
-        kept: impl Fn(&Value) -> bool,
+        kept: impl Fn(&str) -> bool,
     ) {
-        let identities: Vec<&str> = items
+        let identities = items
             .iter()
-            .filter(|item| kept(item))
-            .filter_map(|item| item.get(identity_key).and_then(Value::as_str))
-            .collect();
+            .filter_map(|item| item.get(identity_key).and_then(Value::as_str));
         self.lines.push(format!(
             "{selector}: keeps {}",
-            kept_names(identities, |_| true)
+            kept_names(identities, kept)
         ));
     }
 }
@@ -1572,6 +1570,16 @@ fn plan_change(
                 RenderStrategy::ProvidersTable => format!("providers.{provider_id}"),
                 RenderStrategy::ProviderMap => format!("provider.{provider_id}"),
                 RenderStrategy::ZedOpenAiCompatible => {
+                    // The same ids the render writes: another would address a
+                    // key inside some other entry once the selector is split.
+                    if zed_api_key_var(provider_id.as_str()).is_none() {
+                        return Err(CoreError::Validation {
+                            field: "provider".to_owned(),
+                            reason: format!(
+                                "provider id `{provider_id}` cannot be a zed entry: zed names the key variable after the id in upper snake case, which needs lowercase letters, digits, `-` and `_`"
+                            ),
+                        });
+                    }
                     format!("language_models.openai_compatible.{provider_id}")
                 }
                 RenderStrategy::ProviderOptions => {
@@ -1766,17 +1774,17 @@ fn merged_items(
         );
     }
     for (target, identity_key) in arrays {
-        let listed: Vec<&Value> = render
+        let listed: Vec<&str> = render
             .iter()
             .filter_map(identity_item)
             .filter(|(other, _, _)| *other == target)
-            .filter_map(|(_, value, key)| value.get(key))
+            .filter_map(|(_, value, key)| value.get(key).and_then(Value::as_str))
             .collect();
         let items = value_at(current, target)
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice);
-        diff.kept_items(target, identity_key, items, |item| {
-            !listed.contains(&item.get(identity_key).unwrap_or(&Value::Null))
+        diff.kept_items(target, identity_key, items, |identity| {
+            !listed.contains(&identity)
         });
     }
     Ok(ops)
@@ -5415,6 +5423,28 @@ wire_api = "chat"
         provider
     }
 
+    /// Where the Zed that superai's wrapper launches reads an instance's
+    /// settings: the wrapper's `XDG_CONFIG_HOME`, then `zed/settings.json`.
+    fn zed_settings(instance: &Instance) -> PathBuf {
+        let xdg = zed()
+            .plan_wrapper(instance)
+            .unwrap()
+            .env_vars
+            .into_iter()
+            .find(|(name, _)| name == "XDG_CONFIG_HOME")
+            .map_or_else(PathBuf::new, |(_, value)| PathBuf::from(value));
+        xdg.join("zed").join("settings.json")
+    }
+
+    /// `seed` as the user left it in that settings file, which the wrapper's
+    /// Zed may not have created yet; the file is returned.
+    fn seed_zed(instance: &Instance, seed: &str) -> PathBuf {
+        let config = zed_settings(instance);
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, seed).unwrap();
+        config
+    }
+
     /// Zed puts `<id>_API_KEY` in upper snake case (its `api_compatible.rs`),
     /// so a digit beside a letter starts a word; a capital is not traced.
     #[test]
@@ -5440,9 +5470,8 @@ wire_api = "chat"
         }
     }
 
-    /// A Zed `settings.json` as a user left it. Their own model comes first;
-    /// one of the provider's models carries an effort and capabilities they
-    /// chose, and a provider of their own sits beside it.
+    /// A Zed `settings.json` as a user left it: their own model first, an effort
+    /// and capabilities of their own on one of the provider's, a provider beside it.
     const SEEDED_ZED: &str = r#"{
   "unmodelledKey": "preserve-me",
   "language_models": {
@@ -5482,6 +5511,16 @@ wire_api = "chat"
 
         let instance = instance_in(&dir, "zed-acp", "window");
         let outcome = commit_add(&instance, &zed, &provider);
+        // A fresh instance has no `zed/` yet; the entry goes where the wrapped Zed reads.
+        assert_eq!(outcome.path, zed_settings(&instance));
+        assert!(
+            !instance
+                .config_root
+                .as_path()
+                .join("settings.json")
+                .exists(),
+            "nothing lands at the root of the instance"
+        );
         assert_eq!(
             load_surface_value(&outcome.path, DocumentKind::Json)
                 .unwrap()
@@ -5541,16 +5580,14 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// The render merges onto the entry and onto the item: the user's model,
-    /// effort and capabilities outlive it, the endpoint, display name and
-    /// window follow the provider, and a second commit writes the same bytes.
+    /// The render merges onto the entry and onto the item: the user's model and keys
+    /// outlive it, the endpoint, name and window follow the provider, in the file Zed reads.
     #[test]
     fn zed_render_keeps_the_users_models_and_their_keys() {
         let dir = tmp_dir("zed-keeps");
         let zed = zed();
         let instance = instance_in(&dir, "zed-acp", "keeps");
-        let config = instance.config_root.as_path().join("settings.json");
-        std::fs::write(&config, SEEDED_ZED).unwrap();
+        let config = seed_zed(&instance, SEEDED_ZED);
         let provider = zed_provider("list-prov");
 
         let preview = preview_provider_change(
@@ -5561,7 +5598,8 @@ wire_api = "chat"
             },
         );
         assert!(preview.supported, "{preview:?}");
-        assert_eq!(preview.surface_id, "settings.json");
+        assert_eq!(preview.path, config);
+        assert_eq!(preview.surface_id, "zed/settings.json");
         assert_eq!(preview.redacted_fields, Vec::<String>::new());
         assert_eq!(
             preview.edits.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -5614,15 +5652,15 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// Each item op carries its item as it was read, so the engine refuses
-    /// one that changed since, whether it was retuned, dropped, or added
-    /// after a read that lacked it; the refusal prints nothing from the file.
+    /// Each item op carries its item as it was read, so the engine refuses one that
+    /// was retuned, dropped or added since; the refusal prints nothing from the file.
     #[test]
     fn a_zed_item_planned_against_an_earlier_read_writes_nothing() {
         let dir = tmp_dir("zed-stale");
         let zed = zed();
         let instance = instance_in(&dir, "zed-acp", "stale");
-        let config = instance.config_root.as_path().join("settings.json");
+        let config = zed_settings(&instance);
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         let sentinel = "not-shaped-like-a-key-sentinel-12345";
         let array = "language_models.openai_compatible.list-prov.available_models";
         let document = |models: Value| {
@@ -5811,8 +5849,34 @@ wire_api = "chat"
         let dir = tmp_dir("zed-removal");
         let zed = zed();
         let instance = instance_in(&dir, "zed-acp", "removal");
-        let config = instance.config_root.as_path().join("settings.json");
-        std::fs::write(&config, SEEDED_ZED).unwrap();
+        let config = seed_zed(&instance, SEEDED_ZED);
+
+        // An id the render would refuse names no entry superai can address:
+        // with a dot it would reach a key inside another provider's entry.
+        let dotted = ProviderId::new("list-prov.api_url").unwrap();
+        let change = ProviderChange::RemoveProvider {
+            provider_id: &dotted,
+            reassign_to: None,
+        };
+        let preview = preview_provider_change(&instance, &zed, &change);
+        assert!(
+            preview.edits.is_empty()
+                && preview
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("cannot be a zed entry")),
+            "{preview:?}"
+        );
+        match commit_provider_change(&instance, &zed, &change, &ProviderChangeOptions::default()) {
+            Err(CoreError::Validation { field, .. }) => assert_eq!(field, "provider"),
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            SEEDED_ZED,
+            "the leaf inside the other entry stays"
+        );
+
         let removed = ProviderId::new("list-prov").unwrap();
         let removal = ProviderChange::RemoveProvider {
             provider_id: &removed,
@@ -5820,6 +5884,7 @@ wire_api = "chat"
         };
         let preview = preview_provider_change(&instance, &zed, &removal);
         assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.path, config);
         assert_eq!(
             preview.edits,
             ["language_models.openai_compatible.list-prov: (removed)"]
@@ -5881,9 +5946,8 @@ wire_api = "chat"
         let dir = tmp_dir("zed-not-array");
         let zed = zed();
         let instance = instance_in(&dir, "zed-acp", "not-array");
-        let config = instance.config_root.as_path().join("settings.json");
         let seed = r#"{"language_models": {"openai_compatible": {"list-prov": {"available_models": "glm-4.5"}}}}"#;
-        std::fs::write(&config, seed).unwrap();
+        let config = seed_zed(&instance, seed);
         let change = ProviderChange::AddOrUpdate {
             provider: &zed_provider("list-prov"),
         };
@@ -5891,7 +5955,7 @@ wire_api = "chat"
         assert!(preview.edits.is_empty(), "{preview:?}");
         assert!(
             preview.warnings.iter().any(|warning| warning.contains(
-                "`language_models.openai_compatible.list-prov.available_models` on `settings.json` is not an array"
+                "`language_models.openai_compatible.list-prov.available_models` on `zed/settings.json` is not an array"
             )),
             "{preview:?}"
         );

@@ -7415,23 +7415,18 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
-    /// INS-06: `ApplyProvider` writes a bundled provider into a Zed instance
-    /// as an `openai_compatible` entry holding each of its models, through
-    /// the same preview and commit. A provider that declares another key
-    /// variable than the one Zed derives from its id is refused up front.
+    /// INS-06: `ApplyProvider` writes a bundled provider into a Zed instance as an
+    /// `openai_compatible` entry, in the file the Zed that superai's wrapper launches reads.
     #[test]
     fn reconfigure_applies_a_bundled_provider_to_a_zed_instance() {
         let tmp = unique_temp("reconfigure_zed_provider");
         let registry_path = tmp.join("registry.json");
         let root = tmp.join(".zed-work");
         std::fs::create_dir_all(&root).unwrap();
-        let config = root.join("settings.json");
-        std::fs::write(&config, r#"{"theme": "one dark"}"#).unwrap();
 
         let mut registry = Registry::load(&registry_path).unwrap();
-        registry
-            .insert(make_instance("work", &root, "zed-acp"))
-            .unwrap();
+        let inst = make_instance("work", &root, "zed-acp");
+        registry.insert(inst.clone()).unwrap();
         registry.store(&registry_path).unwrap();
 
         let adapter = crate::adapters::zed_acp::ZedAcpAdapter::new().unwrap();
@@ -7456,6 +7451,20 @@ mod tests {
             conflict.message
         );
 
+        // Zed reads `<XDG_CONFIG_HOME>/zed/settings.json`; the wrapper superai writes
+        // for this instance points that variable at the instance root.
+        let wrapper = adapter.plan_wrapper(&inst).unwrap();
+        assert!(
+            wrapper
+                .env_vars
+                .contains(&("XDG_CONFIG_HOME".to_owned(), root.display().to_string())),
+            "{:?}",
+            wrapper.env_vars
+        );
+        let config = root.join("zed").join("settings.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, r#"{"theme": "one dark"}"#).unwrap();
+
         let minimax = crate::provider::load_bundled_providers()
             .unwrap()
             .into_iter()
@@ -7478,8 +7487,9 @@ mod tests {
         let diff = preview
             .diffs
             .iter()
-            .find(|diff| diff.surface == "settings.json")
+            .find(|diff| diff.surface == "zed/settings.json")
             .expect("the provider diff");
+        assert_eq!(diff.path.as_path(), config, "{diff:?}");
         assert!(
             diff.lexical_redacted.contains(&format!(
                 "{entry}.api_url: (absent) -> {}",
@@ -7493,6 +7503,10 @@ mod tests {
 
         let result = reconfigure(&registry_path, "work", &adapter, &request).unwrap();
         assert!(result.success, "{:?}", result.diagnostics_redacted);
+        assert!(
+            !root.join("settings.json").exists(),
+            "nothing lands at the root of the instance"
+        );
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(!text.contains("sk-"), "no secret embedded: {text}");
         let after: serde_json::Value = serde_json::from_str(&text).unwrap();
