@@ -639,11 +639,9 @@ impl ProviderDefinition {
         let mut optional = HashSet::new();
         for (name, value) in &self.optional_headers {
             optional.insert(name.to_ascii_lowercase());
-            validate_header_entry(&self.id, name, value)?;
             validate_static_header(&self.id, "optional_headers", name, value)?;
         }
         for (name, value) in &self.required_headers {
-            validate_header_entry(&self.id, name, value)?;
             validate_static_header(&self.id, "required_headers", name, value)?;
             if optional.contains(&name.to_ascii_lowercase()) {
                 return Err(CoreError::Validation {
@@ -1023,26 +1021,43 @@ fn is_iso_date(value: &str) -> bool {
     dash_at(4) && dash_at(7) && digits_at((0, 4)) && digits_at((5, 7)) && digits_at((8, 10))
 }
 
-fn validate_header_entry(provider: &ProviderId, name: &str, value: &str) -> Result<()> {
+/// Which half of a header cannot be sent as written.
+enum HeaderFlaw {
+    /// Blank, or holding a space or a control character.
+    Name,
+    /// Holding a control character.
+    Value,
+}
+
+fn header_flaw(name: &str, value: &str) -> Option<HeaderFlaw> {
     if name.trim().is_empty() || name.chars().any(char::is_control) || name.contains(' ') {
-        return Err(CoreError::Validation {
+        Some(HeaderFlaw::Name)
+    } else if value.chars().any(char::is_control) || value.contains('\0') {
+        Some(HeaderFlaw::Value)
+    } else {
+        None
+    }
+}
+
+/// Refuse a probe header that cannot be sent as written.
+fn validate_header_entry(provider: &ProviderId, name: &str, value: &str) -> Result<()> {
+    match header_flaw(name, value) {
+        Some(HeaderFlaw::Name) => Err(CoreError::Validation {
             field: "headers".to_owned(),
             reason: format!("provider `{provider}` header name `{name}` invalid"),
-        });
-    }
-    if value.chars().any(char::is_control) || value.contains('\0') {
-        return Err(CoreError::Validation {
+        }),
+        Some(HeaderFlaw::Value) => Err(CoreError::Validation {
             field: "headers".to_owned(),
             reason: format!(
                 "provider `{provider}` header `{name}` value contains control characters"
             ),
-        });
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Words that make a static header's name or value read as a credential.
-const CREDENTIAL_WORDS: [&str; 8] = [
+const CREDENTIAL_WORDS: [&str; 11] = [
     "authorization",
     "auth",
     "bearer",
@@ -1051,6 +1066,9 @@ const CREDENTIAL_WORDS: [&str; 8] = [
     "key",
     "secret",
     "cookie",
+    "password",
+    "passwd",
+    "credential",
 ];
 
 /// Whether a static header's name or value reads as a credential: one of
@@ -1065,41 +1083,53 @@ fn reads_as_credential(text: &str) -> bool {
         || contains_secret_shaped_value(text)
 }
 
-/// Refuse a static header that cannot go into a harness config as a literal;
-/// a refused value is never echoed.
+/// Why a static header on `field` cannot go into a harness config as a
+/// literal. The loader and the render both ask; the reason never has the value.
+pub(crate) fn static_header_refusal(field: &str, name: &str, value: &str) -> Option<String> {
+    if reads_as_credential(name) {
+        return Some(format!(
+            "has a credential-bearing header name in `{field}`; provider data must not carry secrets"
+        ));
+    }
+    // Before the checks that name the header: a malformed one may be a header
+    // line pasted whole into the name, whatever shape its secret has.
+    if let Some(flaw) = header_flaw(name, value) {
+        let what = match flaw {
+            HeaderFlaw::Name => "its name is blank or holds a space or a control character",
+            HeaderFlaw::Value => "its value holds a control character",
+        };
+        return Some(format!("has a malformed header in `{field}`: {what}"));
+    }
+    if name.contains('.') {
+        return Some(format!(
+            "header {name:?} in `{field}` cannot be one config key: a header name must not contain `.`"
+        ));
+    }
+    if value.contains("${ENV:") {
+        return Some(format!(
+            "header {name:?} in `{field}` is an env placeholder; a static header carries a literal"
+        ));
+    }
+    reads_as_credential(value).then(|| {
+        format!(
+            "header {name:?} in `{field}` has a secret-bearing value; provider data must not carry secrets"
+        )
+    })
+}
+
+/// Refuse a static header that cannot go into a harness config as a literal.
 fn validate_static_header(
     provider: &ProviderId,
     field: &str,
     name: &str,
     value: &str,
 ) -> Result<()> {
-    let refusal = |reason: String| -> Result<()> {
+    static_header_refusal(field, name, value).map_or(Ok(()), |reason| {
         Err(CoreError::Validation {
             field: field.to_owned(),
             reason: format!("provider `{provider}` {reason}"),
         })
-    };
-    if reads_as_credential(name) {
-        return refusal(format!(
-            "has a credential-bearing header name in `{field}`; provider data must not carry secrets"
-        ));
-    }
-    if name.contains('.') {
-        return refusal(format!(
-            "header {name:?} in `{field}` cannot be one config key: a header name must not contain `.`"
-        ));
-    }
-    if value.contains("${ENV:") {
-        return refusal(format!(
-            "header {name:?} in `{field}` is an env placeholder; a static header carries a literal"
-        ));
-    }
-    if reads_as_credential(value) {
-        return refusal(format!(
-            "header {name:?} in `{field}` has a secret-bearing value; provider data must not carry secrets"
-        ));
-    }
-    Ok(())
+    })
 }
 
 /// Whether `text` contains `sk-` (or `sk-live-`) followed by a run of 16+
@@ -2709,11 +2739,11 @@ status: active
             let shown = format!("{err} {err:?}");
             assert!(
                 matches!(err, CoreError::Validation { field: at, .. } if at == field),
-                "{name}: {shown}"
+                "{name:?}: {shown}"
             );
             assert!(
                 shown.contains("static-prov") && shown.contains(field),
-                "{name}: {shown}"
+                "{name:?}: {shown}"
             );
             assert!(
                 !shown.contains(value),
@@ -2729,6 +2759,9 @@ status: active
             "x-auth",
             "Ocp-Apim-Subscription-Key",
             "Set-Cookie",
+            "X-Password",
+            "X-Passwd",
+            "X-Credential",
             "sk-secretname-abcdefghijklmnopqrst",
         ] {
             for field in ["required_headers", "optional_headers"] {
@@ -2736,10 +2769,39 @@ status: active
                 assert!(!shown.contains(name), "{shown}");
             }
         }
+        // A header line typed where the name goes, malformed or not, is
+        // refused the same way.
+        for name in [
+            "Authorization: Bearer sk-live-abcdefghijklmnopqrst",
+            "X-Api-Key\tsk-live-abcdefghijklmnopqrst",
+        ] {
+            for field in ["required_headers", "optional_headers"] {
+                let shown = refusal(field, name, VALUE);
+                assert!(
+                    !shown.contains(name)
+                        && !shown.contains("Bearer")
+                        && !shown.contains("sk-live-"),
+                    "{shown}"
+                );
+            }
+        }
+        // Neither is a header that is not shaped like one, whatever it holds.
+        for (name, value) in [
+            ("malformed name-7c1d", VALUE),
+            ("malformed\tname-7c1d", VALUE),
+            ("", VALUE),
+            ("X-Title", "malformed\u{1f}value-7c1d"),
+        ] {
+            for field in ["required_headers", "optional_headers"] {
+                let shown = refusal(field, name, value);
+                assert!(!shown.contains("7c1d"), "{shown}");
+            }
+        }
         for (name, value) in [
             ("X-Title", "sk-abcdefghijklmnopqrstuvwx"),
             ("X-Title", "Bearer abc"),
             ("X-Title", "token=abc"),
+            ("X-Title", "password=hunter2"),
             ("X-Title", "${ENV:SITE_TOKEN}"),
             ("X-Title", "${ENV:SITE_ID}"),
             ("X.Title", VALUE),

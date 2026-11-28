@@ -220,6 +220,26 @@ fn opencode_package(provider: &ProviderDefinition) -> Option<(&'static str, &str
     base_url.map(|base_url| (npm, base_url))
 }
 
+/// The `http_headers` of a Codex entry: the provider's required headers, then
+/// its optional ones. `Err` names the first that cannot go in as a literal.
+fn codex_http_headers(
+    provider: &ProviderDefinition,
+) -> std::result::Result<serde_json::Map<String, Value>, String> {
+    let mut headers = serde_json::Map::new();
+    for (field, source) in [
+        ("required_headers", &provider.required_headers),
+        ("optional_headers", &provider.optional_headers),
+    ] {
+        for (name, value) in source {
+            if let Some(reason) = crate::provider::static_header_refusal(field, name, value) {
+                return Err(format!("provider `{}` {reason}", provider.id));
+            }
+            headers.insert(name.clone(), Value::String(value.clone()));
+        }
+    }
+    Ok(headers)
+}
+
 /// Why no surface takes the provider: the harness owns no writable
 /// selectors, or none that a declared shape renders.
 fn no_strategy_reason(surfaces: &[ConfigSurface]) -> String {
@@ -417,22 +437,28 @@ fn render_provider_with_surfaces(
             });
             let table = format!("model_providers.{}", provider.id.as_str());
             operations.push(merge_op(&table, entry, owned_keys.clone()));
-            if adapter.provider_shape() == Some(ProviderShape::CodexModelProviders)
-                && (!provider.required_headers.is_empty() || !provider.optional_headers.is_empty())
-            {
+            if adapter.provider_shape() == Some(ProviderShape::CodexModelProviders) {
+                // Checked here as well as at load: a definition built in code
+                // never went through `validate`.
+                let headers = match codex_http_headers(provider) {
+                    Ok(headers) => headers,
+                    Err(reason) => {
+                        return RenderOutcome::Unsupported(RenderUnsupported {
+                            harness: adapter.id().to_string(),
+                            protocol: provider.protocol,
+                            reason,
+                        });
+                    }
+                };
                 // A merge of its own, so a header the user wrote in the table
                 // stays beside the provider's.
-                let headers = provider
-                    .required_headers
-                    .iter()
-                    .chain(&provider.optional_headers)
-                    .map(|(name, value)| (name.clone(), Value::String(value.clone())))
-                    .collect::<serde_json::Map<_, _>>();
-                operations.push(merge_op(
-                    &format!("{table}.http_headers"),
-                    Value::Object(headers),
-                    owned_keys.clone(),
-                ));
+                if !headers.is_empty() {
+                    operations.push(merge_op(
+                        &format!("{table}.http_headers"),
+                        Value::Object(headers),
+                        owned_keys.clone(),
+                    ));
+                }
             }
             if owned("model_provider") {
                 operations.push(set_op(
@@ -1416,6 +1442,12 @@ fn plan_change(
     if strategy == RenderStrategy::EnvKeys {
         list_kept_roles(&ops, &mut diff);
     }
+    // The parsed value cannot show an inline table, so the writer is asked
+    // too: a preview then reports a change the commit would refuse.
+    if surface.kind == DocumentKind::Toml {
+        let mut doc = load_toml_document(&path)?;
+        apply_ops_to_toml(&mut doc, &ops)?;
+    }
     Ok(ChangePlan {
         ops,
         diff,
@@ -1518,42 +1550,150 @@ fn ensure_table<'t>(
     ensure_table(child, rest)
 }
 
+/// The inline table a merge into `key` writes inside. Only a map nested in
+/// an entry of this batch may be inline; an entry itself stays a real table.
+fn nested_inline_table<'t>(
+    doc: &'t mut toml_edit::DocumentMut,
+    key: &str,
+    merge_targets: &[&str],
+) -> Option<&'t mut toml_edit::InlineTable> {
+    if !merge_targets
+        .iter()
+        .any(|target| key.starts_with(&format!("{target}.")))
+    {
+        return None;
+    }
+    let segments: Vec<&str> = key.split('.').collect();
+    let (last, parents) = segments.split_last()?;
+    let mut table = doc.as_table_mut();
+    for segment in parents {
+        table = table.get_mut(segment)?.as_table_mut()?;
+    }
+    table.get_mut(last)?.as_inline_table_mut()
+}
+
+/// Write one leaf inside an inline table, keeping the spelling of a key
+/// already there; a leaf that is not a value cannot go in.
+fn set_inline_leaf(
+    inline: &mut toml_edit::InlineTable,
+    key: &str,
+    leaf: &str,
+    value: &Value,
+) -> Result<()> {
+    let toml_edit::Item::Value(value) = crate::toml_convert::json_value_to_toml_lenient(value)
+    else {
+        return Err(CoreError::UnsupportedOperation {
+            harness: "toml".to_owned(),
+            operation: "provider_render".to_owned(),
+            reason: format!(
+                "`{key}.{leaf}` is not a value and cannot go inside an inline table; refusing the write"
+            ),
+        });
+    };
+    match inline.entry(leaf.to_owned()) {
+        toml_edit::InlineEntry::Occupied(mut slot) => {
+            slot.insert(value);
+        }
+        toml_edit::InlineEntry::Vacant(slot) => {
+            slot.insert(value);
+        }
+    }
+    Ok(())
+}
+
+/// The TOML document at `path`; a missing or blank file is an empty document.
+/// A read error propagates, so the file is never silently rewritten.
+fn load_toml_document(path: &std::path::Path) -> Result<toml_edit::DocumentMut> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(CoreError::Config(ConfigError::Io {
+                path: path.to_path_buf(),
+                source: e,
+            }));
+        }
+    };
+    Ok(match bytes.as_deref() {
+        Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => String::from_utf8_lossy(bytes)
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| CoreError::Parse {
+                path: path.to_path_buf(),
+                kind: "toml".to_owned(),
+                message: e.to_string(),
+            })?,
+        _ => toml_edit::DocumentMut::new(),
+    })
+}
+
+/// Write `value` at the dotted `key`, creating the parent tables.
+fn set_toml_leaf(doc: &mut toml_edit::DocumentMut, key: &str, value: &Value) -> Result<()> {
+    let segments: Vec<&str> = key.split('.').collect();
+    let Some((last, parents)) = segments.split_last() else {
+        return Ok(());
+    };
+    let Some(table) = ensure_table(doc.as_table_mut(), parents) else {
+        return Err(CoreError::UnsupportedOperation {
+            harness: "toml".to_owned(),
+            operation: "provider_render".to_owned(),
+            reason: format!("dotted key `{key}` crosses a non-table value; refusing the write"),
+        });
+    };
+    if table.get(last).is_some() {
+        // Index assignment keeps the existing key's decor
+        // (comments, spacing); `insert` would drop it.
+        table[last] = crate::toml_convert::json_value_to_toml_lenient(value);
+    } else {
+        table.insert(last, crate::toml_convert::json_value_to_toml_lenient(value));
+    }
+    Ok(())
+}
+
+/// Merge `leaves` into the table at `key`: inside it when it is an inline
+/// table [`nested_inline_table`] accepts, else one dotted key per leaf.
+fn merge_toml_leaves(
+    doc: &mut toml_edit::DocumentMut,
+    key: &str,
+    leaves: &serde_json::Map<String, Value>,
+    merge_targets: &[&str],
+) -> Result<()> {
+    if let Some(inline) = nested_inline_table(doc, key, merge_targets) {
+        for (leaf, value) in leaves {
+            set_inline_leaf(inline, key, leaf, value)?;
+        }
+        return Ok(());
+    }
+    for (leaf, value) in leaves {
+        set_toml_leaf(doc, &format!("{key}.{leaf}"), value)?;
+    }
+    Ok(())
+}
+
 /// Apply engine Set/Merge/Remove operations to a TOML document in place,
 /// preserving decor of untouched keys.
 fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) -> Result<()> {
-    let set_leaf = |doc: &mut toml_edit::DocumentMut, key: &str, value: &Value| -> Result<()> {
-        let segments: Vec<&str> = key.split('.').collect();
-        let Some((last, parents)) = segments.split_last() else {
-            return Ok(());
-        };
-        let Some(table) = ensure_table(doc.as_table_mut(), parents) else {
-            return Err(CoreError::UnsupportedOperation {
-                harness: "toml".to_owned(),
-                operation: "provider_render".to_owned(),
-                reason: format!("dotted key `{key}` crosses a non-table value; refusing the write"),
-            });
-        };
-        if table.get(last).is_some() {
-            // Index assignment keeps the existing key's decor
-            // (comments, spacing); `insert` would drop it.
-            table[last] = crate::toml_convert::json_value_to_toml_lenient(value);
-        } else {
-            table.insert(last, crate::toml_convert::json_value_to_toml_lenient(value));
-        }
-        Ok(())
-    };
     let non_key = || CoreError::UnsupportedOperation {
         harness: "toml".to_owned(),
         operation: "provider_render".to_owned(),
         reason: "only key selectors render into toml".to_owned(),
     };
+    let merge_targets: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            EditOperation::Merge {
+                selector: Selector::Key(key),
+                ..
+            } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
     for op in ops {
         match &op.kind {
             EditOperation::Set { selector, value } => {
                 let Selector::Key(key) = selector else {
                     return Err(non_key());
                 };
-                set_leaf(doc, key, value)?;
+                set_toml_leaf(doc, key, value)?;
             }
             EditOperation::Merge { selector, value } => {
                 let Selector::Key(key) = selector else {
@@ -1566,9 +1706,7 @@ fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) 
                         reason: "a toml merge needs an object of leaves".to_owned(),
                     });
                 };
-                for (leaf, leaf_value) in entry {
-                    set_leaf(doc, &format!("{key}.{leaf}"), leaf_value)?;
-                }
+                merge_toml_leaves(doc, key, entry, &merge_targets)?;
             }
             EditOperation::Remove { selector } => {
                 let Selector::Key(key) = selector else {
@@ -1625,33 +1763,22 @@ pub fn commit_provider_change(
         });
     }
     let path = instance.config_root.as_path().join(&surface.id);
-    // Absent file means a fresh document; a read error must not be
-    // silently rewritten, so it propagates.
-    let existing = match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(CoreError::Config(ConfigError::Io { path, source: e }));
-        }
-    };
     let new_bytes = match kind {
         DocumentKind::Toml => {
-            let mut doc = match existing.as_deref() {
-                Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
-                    String::from_utf8_lossy(bytes)
-                        .parse::<toml_edit::DocumentMut>()
-                        .map_err(|e| CoreError::Parse {
-                            path: path.clone(),
-                            kind: "toml".to_owned(),
-                            message: e.to_string(),
-                        })?
-                }
-                _ => toml_edit::DocumentMut::new(),
-            };
+            let mut doc = load_toml_document(&path)?;
             apply_ops_to_toml(&mut doc, &ops)?;
             doc.to_string().into_bytes()
         }
         DocumentKind::Json | DocumentKind::Jsonc | DocumentKind::Yaml => {
+            // Absent file means a fresh document; a read error must not be
+            // silently rewritten, so it propagates.
+            let existing = match std::fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(CoreError::Config(ConfigError::Io { path, source: e }));
+                }
+            };
             let mut value = match kind {
                 DocumentKind::Json => {
                     serde_json::from_slice::<Value>(existing.as_deref().unwrap_or_default())
@@ -2393,6 +2520,48 @@ mod tests {
             "got: {err}"
         );
         assert_eq!(doc.to_string(), "a = 1\n");
+    }
+
+    /// A merge into an inline table goes inside it, and only a value fits.
+    #[test]
+    fn a_nested_merge_writes_inside_an_inline_table_but_only_values() {
+        const SEED: &str = "[model_providers.x]\nhttp_headers = { \"X-Trace\" = \"on\" }\n";
+        let entry = merge_op(
+            "model_providers.x",
+            serde_json::json!({ "name": "X" }),
+            Vec::new(),
+        );
+
+        let headers = merge_op(
+            "model_providers.x.http_headers",
+            serde_json::json!({ "X-Title": "Codex" }),
+            Vec::new(),
+        );
+        let mut doc = SEED.parse::<toml_edit::DocumentMut>().unwrap();
+        apply_ops_to_toml(&mut doc, &[entry.clone(), headers]).unwrap();
+        let after = crate::toml_convert::document_to_value(&doc);
+        assert_eq!(
+            value_at(&after, "model_providers.x.http_headers"),
+            Some(&serde_json::json!({ "X-Trace": "on", "X-Title": "Codex" }))
+        );
+        assert_eq!(
+            value_at(&after, "model_providers.x.name"),
+            Some(&Value::String("X".to_owned()))
+        );
+
+        let nested = merge_op(
+            "model_providers.x.http_headers",
+            serde_json::json!({ "deep": { "b": "1" } }),
+            Vec::new(),
+        );
+        let mut doc = SEED.parse::<toml_edit::DocumentMut>().unwrap();
+        let ops = [nested, entry];
+        let err = apply_ops_to_toml(&mut doc, &ops).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot go inside an inline table"),
+            "got: {err}"
+        );
+        assert_eq!(doc.to_string(), SEED);
     }
 
     #[test]
@@ -3251,7 +3420,7 @@ wire_api = "chat"
     }
 
     /// A header the user wrote into `http_headers` outlives a render in each
-    /// TOML spelling that holds it; an inline table makes the commit refuse.
+    /// TOML spelling that holds it, the inline table of codex-cli.md included.
     #[test]
     fn codex_headers_merge_beside_the_users_own() {
         let dir = tmp_dir("codex-headers-merge");
@@ -3261,27 +3430,45 @@ wire_api = "chat"
             .required_headers
             .insert("X-Title".to_owned(), "Codex".to_owned());
         let expected = serde_json::json!({"X-Trace": "on", "X-Title": "Codex"});
-        for (name, seed, kept) in [
+        for (name, seed, kept, old) in [
             (
                 "sub-table",
                 "[model_providers.hdr-prov]\nname = \"Old\"\nrequest_max_retries = 7\n\n[model_providers.hdr-prov.http_headers]\n# mine\n\"X-Trace\" = \"on\"\n",
                 "[model_providers.hdr-prov.http_headers]\n# mine\n\"X-Trace\" = \"on\"\nX-Title = \"Codex\"\n",
+                "(absent)",
             ),
             (
                 "dotted",
                 "[model_providers.hdr-prov]\nname = \"Old\"\nrequest_max_retries = 7\nhttp_headers.\"X-Trace\" = \"on\"\n",
                 "http_headers.\"X-Trace\" = \"on\"\nhttp_headers.X-Title = \"Codex\"\n",
+                "(absent)",
+            ),
+            (
+                "inline",
+                "[model_providers.hdr-prov]\nname = \"Old\"\nrequest_max_retries = 7\nhttp_headers = { \"X-Trace\" = \"on\" }\n",
+                "http_headers = { \"X-Trace\" = \"on\" , X-Title = \"Codex\" }\n",
+                "(absent)",
+            ),
+            (
+                "inline, same header",
+                "[model_providers.hdr-prov]\nname = \"Old\"\nrequest_max_retries = 7\nhttp_headers = { \"X-Trace\" = \"on\", \"X-Title\" = \"Mine\" }\n",
+                "http_headers = { \"X-Trace\" = \"on\", \"X-Title\" = \"Codex\" }\n",
+                "Mine",
             ),
         ] {
             let instance = instance_in(&dir, "codex-cli", name);
             let config = instance.config_root.as_path().join("config.toml");
             std::fs::write(&config, seed).unwrap();
-            let preview = preview_provider_change(
-                &instance,
-                &cx,
-                &ProviderChange::AddOrUpdate {
-                    provider: &provider,
-                },
+            let change = ProviderChange::AddOrUpdate {
+                provider: &provider,
+            };
+            let preview = preview_provider_change(&instance, &cx, &change);
+            assert!(preview.supported, "{name}: {preview:?}");
+            let written = format!("model_providers.hdr-prov.http_headers.X-Title: {old} -> Codex");
+            assert!(
+                preview.edits.iter().any(|line| line == &written),
+                "{name}: {:?}",
+                preview.edits
             );
             assert!(
                 preview
@@ -3323,26 +3510,91 @@ wire_api = "chat"
                 "{name}: a second commit rewrites nothing"
             );
         }
+        drop(std::fs::remove_dir_all(&dir));
+    }
 
-        let instance = instance_in(&dir, "codex-cli", "inline");
+    /// An entry written as an inline table cannot take the entry merge. The
+    /// commit refuses and writes nothing, and the preview says so beforehand.
+    #[test]
+    fn preview_reports_a_write_the_toml_writer_refuses() {
+        let dir = tmp_dir("toml-refusal");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "inline-entry");
         let config = instance.config_root.as_path().join("config.toml");
         let original =
-            "[model_providers.hdr-prov]\nname = \"Old\"\nhttp_headers = { \"X-Trace\" = \"on\" }\n";
+            "[model_providers]\nhdr-prov = { name = \"Old\", request_max_retries = 7 }\n";
         std::fs::write(&config, original).unwrap();
-        let err = commit_provider_change(
-            &instance,
-            &cx,
-            &ProviderChange::AddOrUpdate {
+        let mut with_header = universal_provider("hdr-prov");
+        with_header
+            .required_headers
+            .insert("X-Title".to_owned(), "Codex".to_owned());
+        for provider in [&with_header, &universal_provider("hdr-prov")] {
+            let change = ProviderChange::AddOrUpdate { provider };
+            let preview = preview_provider_change(&instance, &cx, &change);
+            assert!(!preview.supported, "{preview:?}");
+            assert!(preview.edits.is_empty(), "{preview:?}");
+            let reason = preview.unsupported_reason.clone().unwrap_or_default();
+            assert!(reason.contains("crosses a non-table value"), "{reason}");
+
+            let err =
+                commit_provider_change(&instance, &cx, &change, &ProviderChangeOptions::default())
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains(&reason),
+                "commit says {err}, preview said {reason}"
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            assert_eq!(entries_under(&instance), ["config.toml"]);
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The write path checks each header itself, so a definition that never
+    /// went through `validate` puts no refused header into an entry.
+    #[test]
+    fn a_refused_header_stops_the_render_the_preview_and_the_commit() {
+        let dir = tmp_dir("codex-header-guard");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "guard");
+        for (name, value) in [
+            ("X-Custom", "sk-guardvalue-abcdefghijklmnopqrst"),
+            ("X.Title", "guardvalue-dotted-9f3a"),
+            ("Authorization", "guardvalue-named-9f3a"),
+            ("X-Title", "${ENV:guardvalue}"),
+        ] {
+            let mut provider = universal_provider("guard-prov");
+            provider
+                .required_headers
+                .insert(name.to_owned(), value.to_owned());
+            let RenderOutcome::Unsupported(reason) =
+                render_provider_into_adapter(&provider, None, &cx, &instance)
+            else {
+                panic!("{name:?} with {value:?} rendered")
+            };
+            assert_eq!(reason.harness, "codex-cli");
+            assert!(
+                !format!("{reason:?}").contains("guardvalue"),
+                "{name:?}: {reason:?}"
+            );
+
+            let change = ProviderChange::AddOrUpdate {
                 provider: &provider,
-            },
-            &ProviderChangeOptions::default(),
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("crosses a non-table value"),
-            "got: {err}"
-        );
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+            };
+            let preview = preview_provider_change(&instance, &cx, &change);
+            assert!(
+                !preview.supported && preview.edits.is_empty(),
+                "{name:?}: {preview:?}"
+            );
+            if let Ok(outcome) =
+                commit_provider_change(&instance, &cx, &change, &ProviderChangeOptions::default())
+            {
+                panic!("{name:?} was committed: {:?}", outcome.applied);
+            }
+            assert!(
+                entries_under(&instance).is_empty(),
+                "{name:?}: something was written"
+            );
+        }
         drop(std::fs::remove_dir_all(&dir));
     }
 

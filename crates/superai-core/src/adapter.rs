@@ -1439,8 +1439,8 @@ pub trait Adapter: Send + Sync + fmt::Debug {
         Vec::new()
     }
 
-    /// Provider-entry shape the harness reads (PRV-03); `None` refuses
-    /// provider rendering instead of guessing from owned selectors.
+    /// Provider-entry shape the harness reads (PRV-03). With `None` the owned
+    /// selectors decide alone; a plain `provider` map then refuses to render.
     fn provider_shape(&self) -> Option<ProviderShape> {
         None
     }
