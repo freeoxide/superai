@@ -1026,6 +1026,9 @@ pub enum ProviderShape {
     /// Codex CLI: a `model_providers.<id>` table whose entry holds `name`,
     /// `base_url`, `env_key`, `wire_api` and the provider's static headers.
     CodexModelProviders,
+    /// Zed: a `language_models.openai_compatible.<id>` object holding
+    /// `api_url` and an `available_models` array of models named by `name`.
+    ZedOpenAiCompatible,
 }
 
 /// Where an adapter expects MCP servers to be persisted (EXT-08/09).

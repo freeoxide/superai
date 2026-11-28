@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use superai_config::ConfigError;
 use superai_config::document::{
-    DocumentKind as EngineKind, EditOperation, Operation as EngineOperation, RedactionPolicy,
-    Selector,
+    DocumentKind as EngineKind, DuplicateHandling, EditOperation, Operation as EngineOperation,
+    RedactionPolicy, Selector,
 };
 use superai_config::transaction::{FileAction, Transaction};
 
@@ -75,6 +75,9 @@ enum RenderStrategy {
     /// A declared `provider.<id>` map of `npm`/`name`/`options` entries
     /// ([`ProviderShape::OpenCodeProviderMap`]).
     ProviderMap,
+    /// A `language_models.openai_compatible.<id>` object of `api_url` and an
+    /// `available_models` array ([`ProviderShape::ZedOpenAiCompatible`]).
+    ZedOpenAiCompatible,
 }
 
 fn writable_surface_kinds(kind: DocumentKind) -> bool {
@@ -114,6 +117,9 @@ fn strategy_for(surface: &ConfigSurface, shape: Option<ProviderShape>) -> Option
     let codex = shape == Some(ProviderShape::CodexModelProviders);
     if (codex && owned("model_providers")) || (!codex && contains("model_providers")) {
         return Some(RenderStrategy::ModelProvidersTable);
+    }
+    if shape == Some(ProviderShape::ZedOpenAiCompatible) && owned("language_models") {
+        return Some(RenderStrategy::ZedOpenAiCompatible);
     }
     if owned("providers") {
         return Some(RenderStrategy::ProvidersTable);
@@ -162,6 +168,24 @@ fn remove_op(selector: &str, owned_keys: Vec<String>) -> EngineOperation {
     })
     .with_owned_keys(owned_keys)
     .with_create_parent(false)
+}
+
+/// Upsert `item` in the array at `selector`, matched on `identity_key`; the
+/// item replaces the one it matches whole, so a merge is built beforehand.
+fn item_op(
+    selector: &str,
+    item: Value,
+    identity_key: &str,
+    owned_keys: &[String],
+) -> EngineOperation {
+    EngineOperation::new(EditOperation::AppendIdentityItem {
+        selector: Selector::Key(selector.to_owned()),
+        value: item,
+        identity_key: identity_key.to_owned(),
+    })
+    .with_owned_keys(owned_keys.to_vec())
+    .with_create_parent(true)
+    .with_duplicate_handling(DuplicateHandling::Overwrite)
 }
 
 /// Resolve the default model to write: the harness-provider template's
@@ -239,6 +263,30 @@ fn codex_http_headers(
         }
     }
     Ok(headers)
+}
+
+/// The variable Zed reads the key from: `<id>_API_KEY` in upper snake case, where a digit
+/// beside a letter starts a word. `None` for an id beyond lowercase letters, digits, `-` and `_`.
+fn zed_api_key_var(id: &str) -> Option<String> {
+    let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if !id.chars().all(|c| alnum(c) || c == '-' || c == '_') {
+        return None;
+    }
+    let mut name = String::with_capacity(id.len() + 8);
+    let mut previous: Option<char> = None;
+    for c in id.chars() {
+        let meets = |p: char| alnum(p) && alnum(c) && p.is_ascii_digit() != c.is_ascii_digit();
+        if previous.is_some_and(meets) {
+            name.push('_');
+        }
+        name.push(if c == '-' || c == '_' {
+            '_'
+        } else {
+            c.to_ascii_uppercase()
+        });
+        previous = Some(c);
+    }
+    Some(format!("{name}_API_KEY"))
 }
 
 /// Why no surface takes the provider: the harness owns no writable
@@ -570,6 +618,81 @@ fn render_provider_with_surfaces(
                     "model",
                     Value::String(format!("{}/{}", provider.id, model)),
                     owned_keys,
+                ));
+            }
+        }
+        RenderStrategy::ZedOpenAiCompatible => {
+            if provider.protocol != Protocol::OpenAiChat {
+                return RenderOutcome::Unsupported(RenderUnsupported {
+                    harness: adapter.id().to_string(),
+                    protocol: provider.protocol,
+                    reason: format!(
+                        "language_models.openai_compatible speaks the openai chat completions protocol; provider `{}` protocol has no mapping",
+                        provider.id
+                    ),
+                });
+            }
+            // Zed names the key variable after the entry's id and reads no
+            // other, so a provider declaring a different name gets no entry.
+            let Some(zed_var) = zed_api_key_var(provider.id.as_str()) else {
+                return RenderOutcome::Unsupported(RenderUnsupported {
+                    harness: adapter.id().to_string(),
+                    protocol: provider.protocol,
+                    reason: format!(
+                        "zed names the key variable after the provider id in upper snake case, which superai derives only for an id of lowercase letters, digits, `-` and `_`; provider id is `{}`",
+                        provider.id
+                    ),
+                });
+            };
+            match provider.auth.env_var_names.first() {
+                Some(name) if name == &zed_var => {}
+                Some(name) => {
+                    return RenderOutcome::Unsupported(RenderUnsupported {
+                        harness: adapter.id().to_string(),
+                        protocol: provider.protocol,
+                        reason: format!(
+                            "zed reads the key of provider `{}` only from `{zed_var}`; the provider declares `{name}`",
+                            provider.id
+                        ),
+                    });
+                }
+                None => warnings.push(format!(
+                    "provider `{}` declares no auth env var; zed reads `{zed_var}`",
+                    provider.id
+                )),
+            }
+            let table = format!("language_models.openai_compatible.{}", provider.id.as_str());
+            operations.push(merge_op(
+                &table,
+                serde_json::json!({ "api_url": provider.base_url }),
+                owned_keys.clone(),
+            ));
+            let models_path = format!("{table}.available_models");
+            for model in &provider.model_list {
+                if model.status == crate::provider::ModelStatus::Retired {
+                    continue;
+                }
+                // Zed takes `max_tokens` as the context window of a custom
+                // model, so a model without one cannot be listed.
+                let Some(window) = model.limits.context_tokens.filter(|window| *window > 0) else {
+                    warnings.push(format!(
+                        "model `{}` of provider `{}` declares no context window; zed requires one, so it is left out of `available_models`",
+                        model.id, provider.id
+                    ));
+                    continue;
+                };
+                operations.push(item_op(
+                    &models_path,
+                    serde_json::json!({
+                        "name": model.id,
+                        "display_name": name_or_id(
+                            model.display_name.as_deref().unwrap_or_default(),
+                            &model.id
+                        ),
+                        "max_tokens": window,
+                    }),
+                    "name",
+                    &owned_keys,
                 ));
             }
         }
@@ -1120,18 +1243,21 @@ fn value_at<'a>(root: &'a Value, selector: &str) -> Option<&'a Value> {
 
 /// The keys of `map` that `kept` accepts, as a `keeps` line shows them.
 fn kept_keys(map: Option<&serde_json::Map<String, Value>>, kept: impl Fn(&str) -> bool) -> String {
-    let keys: Vec<&str> = map
-        .map(|map| {
-            map.keys()
-                .filter(|key| kept(key.as_str()))
-                .map(String::as_str)
-                .collect()
-        })
-        .unwrap_or_default();
-    if keys.is_empty() {
+    kept_names(
+        map.into_iter()
+            .flat_map(|map| map.keys())
+            .map(String::as_str),
+        kept,
+    )
+}
+
+/// `names` that `kept` accepts, joined for a `keeps` line; `(none)` without one.
+fn kept_names<'a>(names: impl IntoIterator<Item = &'a str>, kept: impl Fn(&str) -> bool) -> String {
+    let names: Vec<&str> = names.into_iter().filter(|name| kept(name)).collect();
+    if names.is_empty() {
         "(none)".to_owned()
     } else {
-        keys.join(", ")
+        names.join(", ")
     }
 }
 
@@ -1202,6 +1328,57 @@ impl EditLines {
             },
         );
         self.lines.push(format!("{selector}: keeps {keeps}"));
+    }
+
+    /// An identity item upserted into the array at `selector`: named by its identity
+    /// and the keys written into it, never by a value from the file; then the keys that stay.
+    fn upserted(
+        &mut self,
+        selector: &str,
+        written: &serde_json::Map<String, Value>,
+        identity_key: &str,
+        existing: Option<&serde_json::Map<String, Value>>,
+    ) {
+        let Some(identity) = written.get(identity_key) else {
+            return;
+        };
+        let (identity, hidden) = describe_field(identity_key, Some(identity));
+        if hidden {
+            self.redacted.push(format!("{selector}.{identity_key}"));
+        }
+        let slot = format!("{selector}[{identity_key}={identity}]");
+        let was = if existing.is_some() {
+            "(present)"
+        } else {
+            "(absent)"
+        };
+        self.lines.push(format!(
+            "{slot}: {was} -> {}",
+            kept_keys(Some(written), |_| true)
+        ));
+        self.lines.push(format!(
+            "{slot}: keeps {}",
+            kept_keys(existing, |key| !written.contains_key(key))
+        ));
+    }
+
+    /// The items of the array at `selector` that `kept` accepts, by identity.
+    fn kept_items(
+        &mut self,
+        selector: &str,
+        identity_key: &str,
+        items: &[Value],
+        kept: impl Fn(&Value) -> bool,
+    ) {
+        let identities: Vec<&str> = items
+            .iter()
+            .filter(|item| kept(item))
+            .filter_map(|item| item.get(identity_key).and_then(Value::as_str))
+            .collect();
+        self.lines.push(format!(
+            "{selector}: keeps {}",
+            kept_names(identities, |_| true)
+        ));
     }
 }
 
@@ -1297,6 +1474,12 @@ fn plan_change(
                         }
                         ops.push(op.clone());
                     }
+                    ops.extend(merged_items(
+                        &render.operations,
+                        &current,
+                        &surface.id,
+                        &mut diff,
+                    )?);
                     warnings.extend(render.warnings);
                 }
                 RenderOutcome::Unsupported(reason) => {
@@ -1388,6 +1571,9 @@ fn plan_change(
                 }
                 RenderStrategy::ProvidersTable => format!("providers.{provider_id}"),
                 RenderStrategy::ProviderMap => format!("provider.{provider_id}"),
+                RenderStrategy::ZedOpenAiCompatible => {
+                    format!("language_models.openai_compatible.{provider_id}")
+                }
                 RenderStrategy::ProviderOptions => {
                     // Single-provider shape: removal clears provider/options,
                     // valid only when they point at the removed provider.
@@ -1507,6 +1693,93 @@ fn not_an_object(path: &str, surface_id: &str) -> CoreError {
         field: "models".to_owned(),
         reason: format!("`{path}` on `{surface_id}` is not an object; refusing to replace it"),
     }
+}
+
+fn not_an_array(path: &str, surface_id: &str) -> CoreError {
+    CoreError::Validation {
+        field: "available_models".to_owned(),
+        reason: format!("`{path}` on `{surface_id}` is not an array; refusing to replace it"),
+    }
+}
+
+/// The array, item and identity key an identity-item op carries.
+fn identity_item(op: &EngineOperation) -> Option<(&str, &Value, &str)> {
+    match &op.kind {
+        EditOperation::AppendIdentityItem {
+            selector: Selector::Key(target),
+            value,
+            identity_key,
+        } => Some((target.as_str(), value, identity_key.as_str())),
+        _ => None,
+    }
+}
+
+/// The identity items of `render`, each merged onto the item of that identity
+/// on disk so an unwritten key stays; one that changed since the read refuses the write.
+fn merged_items(
+    render: &[EngineOperation],
+    current: &Value,
+    surface_id: &str,
+    diff: &mut EditLines,
+) -> Result<Vec<EngineOperation>> {
+    let mut ops = Vec::new();
+    let mut arrays: Vec<(&str, &str)> = Vec::new();
+    for op in render {
+        let Some((target, item, identity_key)) = identity_item(op) else {
+            continue;
+        };
+        let items = match value_at(current, target) {
+            None => None,
+            Some(Value::Array(items)) => Some(items.as_slice()),
+            Some(_) => return Err(not_an_array(target, surface_id)),
+        };
+        let existing = items.and_then(|items| {
+            items
+                .iter()
+                .find(|candidate| candidate.get(identity_key) == item.get(identity_key))
+        });
+        let Some(written) = item.as_object() else {
+            continue;
+        };
+        let mut merged = existing
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        merged.extend(
+            written
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        diff.upserted(
+            target,
+            written,
+            identity_key,
+            existing.and_then(Value::as_object),
+        );
+        if !arrays.iter().any(|(seen, _)| *seen == target) {
+            arrays.push((target, identity_key));
+        }
+        ops.push(
+            item_op(target, Value::Object(merged), identity_key, &op.owned_keys)
+                .with_expected_old(existing.cloned())
+                .with_redaction_policy(RedactionPolicy::RedactValue),
+        );
+    }
+    for (target, identity_key) in arrays {
+        let listed: Vec<&Value> = render
+            .iter()
+            .filter_map(identity_item)
+            .filter(|(other, _, _)| *other == target)
+            .filter_map(|(_, value, key)| value.get(key))
+            .collect();
+        let items = value_at(current, target)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        diff.kept_items(target, identity_key, items, |item| {
+            !listed.contains(&item.get(identity_key).unwrap_or(&Value::Null))
+        });
+    }
+    Ok(ops)
 }
 
 /// The provider's entry and its `models` map, `None` when it has none. `Err`
@@ -1993,12 +2266,16 @@ pub fn commit_provider_change(
             };
             let mut value = match kind {
                 DocumentKind::Json => {
-                    serde_json::from_slice::<Value>(existing.as_deref().unwrap_or_default())
-                        .map_err(|e| CoreError::Parse {
+                    let bytes = existing.as_deref().unwrap_or_default();
+                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
+                        Value::Object(serde_json::Map::new())
+                    } else {
+                        serde_json::from_slice::<Value>(bytes).map_err(|e| CoreError::Parse {
                             path: path.clone(),
                             kind: "json".to_owned(),
                             message: e.to_string(),
                         })?
+                    }
                 }
                 DocumentKind::Jsonc => {
                     let bytes = existing.as_deref().unwrap_or_default();
@@ -5095,6 +5372,534 @@ wire_api = "chat"
                 })
             );
         }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A strict-Json surface with no file yet, or a blank one, takes the
+    /// provider into a fresh document, as a JSONC or YAML surface does.
+    #[test]
+    fn a_json_surface_without_a_document_takes_the_provider_into_a_fresh_one() {
+        let dir = tmp_dir("json-fresh");
+        let zc = crate::adapters::zcode::ZcodeAdapter::new().unwrap();
+        let provider = universal_provider("pin-prov");
+        for (name, seed) in [("absent", None), ("blank", Some("\n  \n"))] {
+            let instance = instance_in(&dir, "zcode", name);
+            if let Some(seed) = seed {
+                std::fs::write(instance.config_root.as_path().join("config.json"), seed).unwrap();
+            }
+            let outcome = commit_add(&instance, &zc, &provider);
+            let after = load_surface_value(&outcome.path, DocumentKind::Json)
+                .unwrap()
+                .unwrap();
+            assert_eq!(after["provider"], "pin-prov", "{name}");
+            assert_eq!(
+                after["options"]["baseUrl"], "https://api.example.com/v1",
+                "{name}"
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    fn zed() -> crate::adapters::zed_acp::ZedAcpAdapter {
+        crate::adapters::zed_acp::ZedAcpAdapter::new().unwrap()
+    }
+
+    /// `listed_provider` under an id Zed derives its key variable from; the
+    /// provider declares that variable.
+    fn zed_provider(id: &str) -> ProviderDefinition {
+        let mut provider = listed_provider(id);
+        provider.auth.env_var_names = vec![format!(
+            "{}_API_KEY",
+            id.to_ascii_uppercase().replace('-', "_")
+        )];
+        provider
+    }
+
+    /// Zed puts `<id>_API_KEY` in upper snake case (its `api_compatible.rs`),
+    /// so a digit beside a letter starts a word; a capital is not traced.
+    #[test]
+    fn zed_key_variable_is_the_id_in_upper_snake_case() {
+        for (id, expected) in [
+            ("minimax", "MINIMAX_API_KEY"),
+            ("my-gateway", "MY_GATEWAY_API_KEY"),
+            ("my_gateway", "MY_GATEWAY_API_KEY"),
+            ("glm4", "GLM_4_API_KEY"),
+            ("deepseek-v3", "DEEPSEEK_V_3_API_KEY"),
+            ("provider-2", "PROVIDER_2_API_KEY"),
+        ] {
+            assert_eq!(zed_api_key_var(id).as_deref(), Some(expected), "{id}");
+        }
+        for id in [
+            "myGateway",
+            "MiniMax",
+            "my.gateway",
+            "prov-δelta",
+            "my gateway",
+        ] {
+            assert_eq!(zed_api_key_var(id), None, "{id}");
+        }
+    }
+
+    /// A Zed `settings.json` as a user left it. Their own model comes first;
+    /// one of the provider's models carries an effort and capabilities they
+    /// chose, and a provider of their own sits beside it.
+    const SEEDED_ZED: &str = r#"{
+  "unmodelledKey": "preserve-me",
+  "language_models": {
+    "openai": {"available_models": [{"name": "gpt-5.2", "max_tokens": 272000}]},
+    "openai_compatible": {
+      "my-gateway": {"api_url": "https://other.example.com/v1"},
+      "list-prov": {
+        "api_url": "https://old.example.com/v1",
+        "custom_headers": {"X-Trace": "on"},
+        "available_models": [
+          {"name": "my-model", "display_name": "Mine", "max_tokens": 4096},
+          {"name": "glm-4.5", "display_name": "Old name", "max_tokens": 1000, "reasoning_effort": "low", "capabilities": {"tools": false}}
+        ]
+      }
+    }
+  }
+}
+"#;
+
+    /// What a render reports over [`SEEDED_ZED`], in order. An item is named
+    /// by its model and by the keys written into it; no value from the file.
+    const ZED_SEEDED_LINES: [&str; 5] = [
+        "language_models.openai_compatible.list-prov.api_url: https://old.example.com/v1 -> https://api.example.com/v1",
+        "language_models.openai_compatible.list-prov: keeps custom_headers",
+        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> name, display_name, max_tokens",
+        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps reasoning_effort, capabilities",
+        "language_models.openai_compatible.list-prov.available_models: keeps my-model",
+    ];
+
+    /// Zed takes `max_tokens` as the context window, so a model without one
+    /// is left out and named in a warning; a retired model is not offered.
+    #[test]
+    fn zed_lists_each_model_that_declares_a_context_window() {
+        let dir = tmp_dir("zed-window");
+        let zed = zed();
+        let provider = zed_provider("list-prov");
+
+        let instance = instance_in(&dir, "zed-acp", "window");
+        let outcome = commit_add(&instance, &zed, &provider);
+        assert_eq!(
+            load_surface_value(&outcome.path, DocumentKind::Json)
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({
+                "language_models": {"openai_compatible": {"list-prov": {
+                    "api_url": "https://api.example.com/v1",
+                    "available_models": [
+                        {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000}
+                    ]
+                }}}
+            }),
+            "the endpoint and one item per listed model, and nothing else"
+        );
+        assert_eq!(
+            outcome.applied,
+            [
+                "language_models.openai_compatible.list-prov.api_url: (absent) -> https://api.example.com/v1",
+                "language_models.openai_compatible.list-prov: keeps (none)",
+                "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (absent) -> name, display_name, max_tokens",
+                "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps (none)",
+                "language_models.openai_compatible.list-prov.available_models: keeps (none)",
+            ]
+        );
+        let skipped = "model `glm-4` of provider `list-prov` declares no context window; zed requires one, so it is left out of `available_models`";
+        assert!(
+            outcome.warnings.iter().any(|warning| warning == skipped),
+            "{:?}",
+            outcome.warnings
+        );
+
+        // With no model that has a window, the endpoint goes in alone.
+        let mut windowless = zed_provider("list-prov");
+        windowless.model_list[0].limits.context_tokens = Some(0);
+        let instance = instance_in(&dir, "zed-acp", "windowless");
+        let outcome = commit_add(&instance, &zed, &windowless);
+        assert_eq!(
+            load_surface_value(&outcome.path, DocumentKind::Json)
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"language_models": {"openai_compatible": {"list-prov": {
+                "api_url": "https://api.example.com/v1"
+            }}}})
+        );
+        for model in ["glm-4.5", "glm-4"] {
+            assert!(
+                outcome
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(&format!(
+                        "model `{model}` of provider `list-prov` declares no context window"
+                    ))),
+                "{model}: {:?}",
+                outcome.warnings
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The render merges onto the entry and onto the item: the user's model,
+    /// effort and capabilities outlive it, the endpoint, display name and
+    /// window follow the provider, and a second commit writes the same bytes.
+    #[test]
+    fn zed_render_keeps_the_users_models_and_their_keys() {
+        let dir = tmp_dir("zed-keeps");
+        let zed = zed();
+        let instance = instance_in(&dir, "zed-acp", "keeps");
+        let config = instance.config_root.as_path().join("settings.json");
+        std::fs::write(&config, SEEDED_ZED).unwrap();
+        let provider = zed_provider("list-prov");
+
+        let preview = preview_provider_change(
+            &instance,
+            &zed,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.surface_id, "settings.json");
+        assert_eq!(preview.redacted_fields, Vec::<String>::new());
+        assert_eq!(
+            preview.edits.iter().map(String::as_str).collect::<Vec<_>>(),
+            ZED_SEEDED_LINES
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            SEEDED_ZED,
+            "a preview writes nothing"
+        );
+
+        let outcome = commit_add(&instance, &zed, &provider);
+        assert_eq!(outcome.applied, ZED_SEEDED_LINES);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["language_models"]["openai_compatible"]["list-prov"],
+            serde_json::json!({
+                "api_url": "https://api.example.com/v1",
+                "custom_headers": {"X-Trace": "on"},
+                "available_models": [
+                    {"name": "my-model", "display_name": "Mine", "max_tokens": 4096},
+                    {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000, "reasoning_effort": "low", "capabilities": {"tools": false}}
+                ]
+            })
+        );
+        let seeded: Value = serde_json::from_str(SEEDED_ZED).unwrap();
+        for untouched in [
+            "unmodelledKey",
+            "language_models.openai",
+            "language_models.openai_compatible.my-gateway",
+        ] {
+            assert_eq!(
+                value_at(&after, untouched),
+                value_at(&seeded, untouched),
+                "{untouched}"
+            );
+        }
+        assert!(
+            superai_config::backup::list_backups(&config).is_ok_and(|backups| !backups.is_empty())
+        );
+
+        let first = std::fs::read_to_string(&config).unwrap();
+        commit_add(&instance, &zed, &provider);
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            first,
+            "a second commit rewrites nothing"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Each item op carries its item as it was read, so the engine refuses
+    /// one that changed since, whether it was retuned, dropped, or added
+    /// after a read that lacked it; the refusal prints nothing from the file.
+    #[test]
+    fn a_zed_item_planned_against_an_earlier_read_writes_nothing() {
+        let dir = tmp_dir("zed-stale");
+        let zed = zed();
+        let instance = instance_in(&dir, "zed-acp", "stale");
+        let config = instance.config_root.as_path().join("settings.json");
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        let array = "language_models.openai_compatible.list-prov.available_models";
+        let document = |models: Value| {
+            serde_json::json!({"language_models": {"openai_compatible": {"list-prov": {
+                "available_models": models
+            }}}})
+        };
+        let with_item = |effort: &str| {
+            document(serde_json::json!([
+                {"name": "glm-4.5", "max_tokens": 1000, "reasoning_effort": effort, "api_key": sentinel}
+            ]))
+        };
+        let item_op_of = |plan: &ChangePlan| {
+            plan.ops
+                .iter()
+                .find(|op| matches!(op.kind, EditOperation::AppendIdentityItem { .. }))
+                .cloned()
+                .expect("one item op per listed model")
+        };
+        let plan = || {
+            plan_change(
+                &instance,
+                &zed,
+                &ProviderChange::AddOrUpdate {
+                    provider: &zed_provider("list-prov"),
+                },
+                &zed.config_surfaces(),
+            )
+            .unwrap()
+        };
+
+        std::fs::write(&config, with_item("low").to_string()).unwrap();
+        let item_op = item_op_of(&plan());
+        let mut value = with_item("low");
+        superai_config::executor::apply_to_value(&config, &mut value, &item_op).unwrap();
+        let item = &value_at(&value, array).unwrap()[0];
+        assert_eq!(item["max_tokens"], 128_000);
+        assert_eq!(item["reasoning_effort"], "low");
+        assert_eq!(item["api_key"], sentinel, "an unwritten key rides along");
+
+        for mut value in [with_item("high"), document(serde_json::json!([]))] {
+            let before = value.clone();
+            let err = superai_config::executor::apply_to_value(&config, &mut value, &item_op)
+                .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::OperationConflict { .. }),
+                "{err:?}"
+            );
+            assert!(
+                !err.to_string().contains(sentinel) && !err.to_string().contains("low"),
+                "the refusal tells values: {err}"
+            );
+            assert_eq!(value, before);
+        }
+
+        std::fs::write(&config, document(serde_json::json!([])).to_string()).unwrap();
+        let item_op = item_op_of(&plan());
+        let mut added =
+            document(serde_json::json!([{"name": "glm-4.5", "reasoning_effort": "high"}]));
+        let before = added.clone();
+        let err =
+            superai_config::executor::apply_to_value(&config, &mut added, &item_op).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::OperationConflict { .. }),
+            "an item the user added since the read is not replaced: {err:?}"
+        );
+        assert_eq!(added, before);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Zed reads `<ID>_API_KEY` and nothing else, so a provider declaring
+    /// another variable gets no entry: nothing renders, previews or commits.
+    #[test]
+    fn zed_refuses_a_provider_whose_key_variable_is_not_derived_from_its_id() {
+        let dir = tmp_dir("zed-key-variable");
+        let zed = zed();
+        let instance = instance_in(&dir, "zed-acp", "key");
+        let provider = universal_provider("pin-prov");
+        let RenderOutcome::Unsupported(reason) =
+            render_provider_into_adapter(&provider, None, &zed, &instance)
+        else {
+            panic!("rendered for a variable Zed does not read")
+        };
+        assert_eq!(reason.harness, "zed-acp");
+        assert!(
+            reason.reason.contains("`PIN_PROV_API_KEY`")
+                && reason.reason.contains("`UNIVERSAL_API_KEY`"),
+            "{}",
+            reason.reason
+        );
+        let change = ProviderChange::AddOrUpdate {
+            provider: &provider,
+        };
+        let preview = preview_provider_change(&instance, &zed, &change);
+        assert!(
+            !preview.supported && preview.edits.is_empty(),
+            "{preview:?}"
+        );
+        assert_eq!(
+            preview.unsupported_reason.as_deref(),
+            Some(reason.reason.as_str())
+        );
+        assert!(matches!(
+            commit_provider_change(&instance, &zed, &change, &ProviderChangeOptions::default()),
+            Err(CoreError::UnsupportedOperation {
+                operation,
+                ..
+            }) if operation == "add_or_update_provider"
+        ));
+        assert_eq!(entries_under(&instance), Vec::<String>::new());
+
+        // A capital in the id splits words in Zed's derivation, so none is guessed.
+        let provider = zed_provider("myGateway");
+        let RenderOutcome::Unsupported(reason) =
+            render_provider_into_adapter(&provider, None, &zed, &instance)
+        else {
+            panic!("rendered under a variable superai cannot derive")
+        };
+        assert!(reason.reason.contains("lowercase"), "{}", reason.reason);
+
+        // A provider that declares no variable gets its entry, and a warning
+        // naming the one Zed reads.
+        let mut nameless = zed_provider("list-prov");
+        nameless.auth.env_var_names.clear();
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(&nameless, None, &zed, &instance)
+        else {
+            panic!("a provider without a declared variable did not render")
+        };
+        assert!(
+            render.warnings.iter().any(|warning| warning
+                == "provider `list-prov` declares no auth env var; zed reads `LIST_PROV_API_KEY`"),
+            "{:?}",
+            render.warnings
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Only an `openai_chat` provider has a place under `openai_compatible`.
+    #[test]
+    fn zed_refuses_providers_that_are_not_openai_chat() {
+        let dir = tmp_dir("zed-protocol");
+        let zed = zed();
+        let instance = instance_in(&dir, "zed-acp", "protocol");
+        for protocol in [
+            Protocol::Anthropic,
+            Protocol::OpenAiResponses,
+            Protocol::Gemini,
+            Protocol::Other,
+        ] {
+            let mut provider = zed_provider("list-prov");
+            provider.protocol = protocol;
+            let RenderOutcome::Unsupported(reason) =
+                render_provider_into_adapter(&provider, None, &zed, &instance)
+            else {
+                panic!("{protocol} rendered")
+            };
+            assert_eq!(reason.protocol, protocol);
+            assert!(
+                reason.reason.contains("chat completions"),
+                "{}",
+                reason.reason
+            );
+            let change = ProviderChange::AddOrUpdate {
+                provider: &provider,
+            };
+            let preview = preview_provider_change(&instance, &zed, &change);
+            assert!(
+                !preview.supported && preview.edits.is_empty(),
+                "{protocol}: {preview:?}"
+            );
+            assert!(
+                commit_provider_change(&instance, &zed, &change, &ProviderChangeOptions::default())
+                    .is_err(),
+                "{protocol} committed"
+            );
+        }
+        assert_eq!(entries_under(&instance), Vec::<String>::new());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removal takes the provider's own entry and nothing beside it. The
+    /// default model and the OpenCode-style model list are not this shape's.
+    #[test]
+    fn zed_removal_takes_the_entry_and_leaves_its_neighbours() {
+        let dir = tmp_dir("zed-removal");
+        let zed = zed();
+        let instance = instance_in(&dir, "zed-acp", "removal");
+        let config = instance.config_root.as_path().join("settings.json");
+        std::fs::write(&config, SEEDED_ZED).unwrap();
+        let removed = ProviderId::new("list-prov").unwrap();
+        let removal = ProviderChange::RemoveProvider {
+            provider_id: &removed,
+            reassign_to: None,
+        };
+        let preview = preview_provider_change(&instance, &zed, &removal);
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(
+            preview.edits,
+            ["language_models.openai_compatible.list-prov: (removed)"]
+        );
+        assert_eq!(preview.redacted_fields, Vec::<String>::new());
+        let outcome =
+            commit_provider_change(&instance, &zed, &removal, &ProviderChangeOptions::default())
+                .unwrap();
+        assert_eq!(outcome.applied, preview.edits);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            serde_json::json!({
+                "unmodelledKey": "preserve-me",
+                "language_models": {
+                    "openai": {"available_models": [{"name": "gpt-5.2", "max_tokens": 272_000}]},
+                    "openai_compatible": {"my-gateway": {"api_url": "https://other.example.com/v1"}}
+                }
+            })
+        );
+        assert!(
+            superai_config::backup::list_backups(&config).is_ok_and(|backups| !backups.is_empty())
+        );
+
+        let provider = zed_provider("list-prov");
+        for (change, expected) in [
+            (
+                ProviderChange::SwitchDefaultModel {
+                    provider: &provider,
+                    model: "glm-4.5",
+                },
+                "harness owns no `model` selector",
+            ),
+            (
+                ProviderChange::SyncModelList {
+                    provider: &provider,
+                },
+                "another provider shape",
+            ),
+        ] {
+            let preview = preview_provider_change(&instance, &zed, &change);
+            assert!(!preview.supported, "{preview:?}");
+            assert!(
+                preview
+                    .unsupported_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(expected)),
+                "{preview:?}"
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An `available_models` that is not an array cannot take an item: the
+    /// preview names it, the commit fails, and the file stands.
+    #[test]
+    fn zed_refuses_to_replace_an_available_models_that_is_not_an_array() {
+        let dir = tmp_dir("zed-not-array");
+        let zed = zed();
+        let instance = instance_in(&dir, "zed-acp", "not-array");
+        let config = instance.config_root.as_path().join("settings.json");
+        let seed = r#"{"language_models": {"openai_compatible": {"list-prov": {"available_models": "glm-4.5"}}}}"#;
+        std::fs::write(&config, seed).unwrap();
+        let change = ProviderChange::AddOrUpdate {
+            provider: &zed_provider("list-prov"),
+        };
+        let preview = preview_provider_change(&instance, &zed, &change);
+        assert!(preview.edits.is_empty(), "{preview:?}");
+        assert!(
+            preview.warnings.iter().any(|warning| warning.contains(
+                "`language_models.openai_compatible.list-prov.available_models` on `settings.json` is not an array"
+            )),
+            "{preview:?}"
+        );
+        match commit_provider_change(&instance, &zed, &change, &ProviderChangeOptions::default()) {
+            Err(CoreError::Validation { field, .. }) => assert_eq!(field, "available_models"),
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
         drop(std::fs::remove_dir_all(&dir));
     }
 

@@ -7415,6 +7415,106 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
+    /// INS-06: `ApplyProvider` writes a bundled provider into a Zed instance
+    /// as an `openai_compatible` entry holding each of its models, through
+    /// the same preview and commit. A provider that declares another key
+    /// variable than the one Zed derives from its id is refused up front.
+    #[test]
+    fn reconfigure_applies_a_bundled_provider_to_a_zed_instance() {
+        let tmp = unique_temp("reconfigure_zed_provider");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".zed-work");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("settings.json");
+        std::fs::write(&config, r#"{"theme": "one dark"}"#).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "zed-acp"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::zed_acp::ZedAcpAdapter::new().unwrap();
+        let loaded = Registry::load(&registry_path).unwrap();
+        let apply = |provider: &str| {
+            ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+                provider: ProviderId::new(provider).unwrap(),
+            }])
+        };
+
+        let preview = preview_reconfigure(&loaded, "work", &adapter, &apply("glm")).unwrap();
+        assert!(preview.diffs.is_empty(), "{:?}", preview.diffs);
+        let conflict = preview
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.code == "provider_unsupported")
+            .expect("the preview names the variable Zed reads");
+        assert!(
+            conflict.message.contains("`GLM_API_KEY`")
+                && conflict.message.contains("`ZHIPUAI_API_KEY`"),
+            "{}",
+            conflict.message
+        );
+
+        let minimax = crate::provider::load_bundled_providers()
+            .unwrap()
+            .into_iter()
+            .find(|provider| provider.id.as_str() == "minimax")
+            .unwrap();
+        let entry = "language_models.openai_compatible.minimax";
+        let with_window: Vec<&str> = minimax
+            .model_list
+            .iter()
+            .filter(|model| {
+                model.status != crate::provider::ModelStatus::Retired
+                    && model.limits.context_tokens.is_some_and(|window| window > 0)
+            })
+            .map(|model| model.id.as_str())
+            .collect();
+        assert!(!with_window.is_empty(), "the fixture needs a listed model");
+        let request = apply("minimax");
+        let preview = preview_reconfigure(&loaded, "work", &adapter, &request).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|diff| diff.surface == "settings.json")
+            .expect("the provider diff");
+        assert!(
+            diff.lexical_redacted.contains(&format!(
+                "{entry}.api_url: (absent) -> {}",
+                minimax.base_url
+            )) && diff.lexical_redacted.contains(&format!(
+                "{entry}.available_models[name={}]",
+                with_window[0]
+            )),
+            "{diff:?}"
+        );
+
+        let result = reconfigure(&registry_path, "work", &adapter, &request).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(!text.contains("sk-"), "no secret embedded: {text}");
+        let after: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entry = &after["language_models"]["openai_compatible"]["minimax"];
+        assert_eq!(entry["api_url"], minimax.base_url);
+        let items = entry["available_models"].as_array().unwrap();
+        let listed: Vec<&str> = items
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, with_window);
+        for item in items {
+            assert_eq!(
+                item.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["name", "display_name", "max_tokens"],
+                "an item carries the window and nothing else: {item}"
+            );
+        }
+        assert_eq!(after["theme"], "one dark", "foreign keys survive");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
     #[test]
     fn reconfigure_refuses_jsonc_settings_instead_of_stripping() {
         // codec-honesty (DOC-05): JSONC settings fail with the typed

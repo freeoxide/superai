@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::adapter::{
     ADAPTER_REVISION, Adapter, ConfigScope, ConfigSurface, DetectionResult, DocumentKind,
-    PathResolver, Platform, ProductStatus, RestartBehavior, SurfaceOwnership, VersionResolution,
-    WrapperPlan,
+    PathResolver, Platform, ProductStatus, ProviderShape, RestartBehavior, SurfaceOwnership,
+    VersionResolution, WrapperPlan,
 };
 use crate::error::CoreError;
 use crate::ids::HarnessId;
@@ -409,6 +409,10 @@ impl Adapter for ZedAcpAdapter {
             ConfigScope::User,
             RestartBehavior::Reload,
         ).with_read_only("context_servers entries use a nested command object schema the canonical renderer does not emit; inspect/diff-only until a per-adapter renderer exists"))
+    }
+
+    fn provider_shape(&self) -> Option<ProviderShape> {
+        Some(ProviderShape::ZedOpenAiCompatible)
     }
 
     fn plugin_absence_reason(&self) -> Option<&'static str> {
