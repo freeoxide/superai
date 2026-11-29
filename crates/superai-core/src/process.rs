@@ -28,7 +28,12 @@ pub(crate) fn contains_shell_metachars(value: &str) -> bool {
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::{PipeReader, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::CoreError;
@@ -43,6 +48,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 // capture pipes; the post-kill reap is grace-bounded so the orphan's
 // lifetime never extends a probe past its budget.
 const REAP_GRACE: Duration = Duration::from_millis(500);
+
+// One read from a child's stream; crossing the cap overshoots by at most
+// two of these, one per stream.
+const READ_CHUNK: usize = 8 * 1024;
 
 /// Flags whose following value is redacted; long-form only, since short
 /// flags like `-p` alias to non-secret meanings across tools.
@@ -107,7 +116,8 @@ pub struct ExecuteOpts {
     pub env_remove: Vec<String>,
     /// Start the child from an empty environment instead of the inherited one.
     pub clear_env: bool,
-    /// Combined byte cap on captured stdout+stderr.
+    /// Combined byte cap on captured stdout+stderr; a child that crosses it
+    /// is killed.
     pub output_limit: Option<usize>,
     /// Whether to redact sensitive args in error messages.
     pub redact: bool,
@@ -373,22 +383,210 @@ pub fn run_command(
         cmd = cmd.full_env(compose_child_env(opts));
     }
 
-    cmd = cmd.stdin_null().stdout_capture().stderr_capture();
-
     let timeout = opts.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    let limit = opts.output_limit.unwrap_or(MAX_OUTPUT_BYTES);
     let display = display_command(executable, args, opts.redact);
+    let (stdout_raw, stderr_raw, exit_code) =
+        run_capped(&cmd, executable, &display, timeout, limit)?;
 
-    let handle = cmd
-        .unchecked()
-        .start()
-        .map_err(|e| CoreError::BinaryDetection {
+    let stdout = String::from_utf8_lossy(&stdout_raw).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_raw).into_owned();
+    let stderr_scrubbed = scrub_stderr(&stderr, opts.redact);
+
+    Ok(ProcessOutput::new(stdout, stderr_scrubbed, exit_code))
+}
+
+/// One byte tally for both output streams of a child. The reader that
+/// pushes it past `limit` kills the child at once; the main thread reaps.
+struct OutputCap {
+    handle: duct::Handle,
+    limit: usize,
+    bytes: AtomicUsize,
+    kill_refused: Mutex<Option<std::io::Error>>,
+}
+
+impl OutputCap {
+    /// Charge `n` read bytes; true when this read pushed the total past
+    /// the cap, which kills the child.
+    fn charge(&self, n: usize) -> bool {
+        let prev = self.bytes.fetch_add(n, Ordering::AcqRel);
+        if prev.saturating_add(n) > self.limit {
+            self.stop_child();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The tally decides: it never shrinks, so past `limit` means crossed.
+    fn over_limit(&self) -> bool {
+        self.bytes.load(Ordering::Acquire) > self.limit
+    }
+
+    /// A refused kill is kept for the main thread to report, since only it
+    /// reaches the caller. `NotFound` means the child exited first.
+    fn stop_child(&self) {
+        if let Err(e) = self.handle.kill()
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            *self
+                .kill_refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(e);
+        }
+    }
+
+    /// The cap error, once the child is reaped; a refused kill or a failed
+    /// reap is appended to the reason.
+    fn exceeded(&self, executable: &str, display: &str) -> CoreError {
+        let kill_note = match self
+            .kill_refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            Some(e) => format!(" (kill failed: {e})"),
+            None => String::new(),
+        };
+        let wait_note = match self.handle.wait_timeout(REAP_GRACE) {
+            Ok(Some(_)) => String::new(),
+            Ok(None) => " (child not reaped; abandoned)".to_owned(),
+            Err(e) => format!(" (wait failed: {e})"),
+        };
+        CoreError::Verification {
+            path: PathBuf::from(executable),
+            kind: "output_limit".to_owned(),
+            reason: format!(
+                "command output limit exceeded: `{display}` (limit: {} bytes, observed: {} bytes){kill_note}{wait_note}",
+                self.limit,
+                self.bytes.load(Ordering::Acquire)
+            ),
+        }
+    }
+}
+
+/// How one stream ended under the cap.
+enum StreamEnd {
+    /// EOF, with the bytes that stayed under the cap.
+    Eof(Vec<u8>),
+    /// The cap was crossed: the child is killed and nothing is kept.
+    Crossed,
+}
+
+/// Read `stream` in bounded chunks and keep what stays under the cap; a
+/// read-to-end would buffer a newline-free flood until memory runs out.
+fn read_under_cap(stream: &mut PipeReader, cap: &OutputCap) -> std::io::Result<StreamEnd> {
+    let mut retained = Vec::new();
+    let mut buf = [0u8; READ_CHUNK];
+    loop {
+        if cap.over_limit() {
+            return Ok(StreamEnd::Crossed);
+        }
+        let n = match stream.read(&mut buf) {
+            Ok(0) => return Ok(StreamEnd::Eof(retained)),
+            Ok(n) => n,
+            Err(e) => return Err(e),
+        };
+        if cap.charge(n) {
+            return Ok(StreamEnd::Crossed);
+        }
+        retained.extend(buf.iter().take(n).copied());
+    }
+}
+
+/// Drain one stream on its own thread and report how it ended.
+fn spawn_reader(
+    mut stream: PipeReader,
+    cap: Arc<OutputCap>,
+) -> Receiver<std::io::Result<StreamEnd>> {
+    let (tx, rx) = mpsc::channel();
+    // The send Result is the thread's value: once the main thread has
+    // returned a cap or timeout error, its receiver is gone by design.
+    std::thread::spawn(move || tx.send(read_under_cap(&mut stream, &cap)));
+    rx
+}
+
+/// One reader's bytes, or `None` when it stopped at the cap, is still
+/// reading at `deadline` behind a pipe-holding descendant, or died.
+fn take_stream(
+    reader: &Receiver<std::io::Result<StreamEnd>>,
+    deadline: std::time::Instant,
+) -> std::io::Result<Option<Vec<u8>>> {
+    match reader.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        Ok(Ok(StreamEnd::Eof(bytes))) => Ok(Some(bytes)),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(StreamEnd::Crossed))
+        | Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+    }
+}
+
+// Held across pipe creation and spawn: without `pipe2` a child started in
+// between could inherit a write end and hold off EOF for good.
+static PIPE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Start `cmd` with both output streams on pipes this process reads; the
+/// returned cap owns the child.
+fn start_captured(
+    cmd: &duct::Expression,
+    executable: &str,
+    display: &str,
+    limit: usize,
+) -> Result<(Arc<OutputCap>, PipeReader, PipeReader), CoreError> {
+    let _serial = PIPE_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let open_pipe = |stream: &str| {
+        std::io::pipe().map_err(|e| CoreError::BinaryDetection {
             binary: executable.to_owned(),
-            reason: format!("failed to spawn `{display}`: {e}"),
-        })?;
+            reason: format!("failed to spawn `{display}`: {stream} pipe: {e}"),
+        })
+    };
+    let (stdout, out_tx) = open_pipe("stdout")?;
+    let (stderr, err_tx) = open_pipe("stderr")?;
+    let handle = {
+        // Scoped so the parent holds no write end once the child runs.
+        cmd.stdin_null()
+            .stdout_file(out_tx)
+            .stderr_file(err_tx)
+            .unchecked()
+            .start()
+            .map_err(|e| CoreError::BinaryDetection {
+                binary: executable.to_owned(),
+                reason: format!("failed to spawn `{display}`: {e}"),
+            })?
+    };
+    let cap = OutputCap {
+        handle,
+        limit,
+        bytes: AtomicUsize::new(0),
+        kill_refused: Mutex::new(None),
+    };
+    Ok((Arc::new(cap), stdout, stderr))
+}
 
-    let output = match handle.wait_timeout(timeout) {
-        // wait_timeout borrows the handle; clone unhooks the captured bytes.
-        Ok(Some(output)) => output.clone(),
+/// Run `cmd` under `timeout` and the output cap `limit`; returns the raw
+/// streams and the exit code.
+fn run_capped(
+    cmd: &duct::Expression,
+    executable: &str,
+    display: &str,
+    timeout: Duration,
+    limit: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Option<i32>), CoreError> {
+    let (cap, out_pipe, err_pipe) = start_captured(cmd, executable, display, limit)?;
+    let handle = &cap.handle;
+    let stdout = spawn_reader(out_pipe, Arc::clone(&cap));
+    let stderr = spawn_reader(err_pipe, Arc::clone(&cap));
+
+    let deadline = std::time::Instant::now() + timeout;
+    let waited = handle.wait_deadline(deadline);
+    // The cap is read first: a reader's kill can end the wait on the very
+    // deadline, and that is the cap crossing, not a timeout.
+    if cap.over_limit() {
+        return Err(cap.exceeded(executable, display));
+    }
+    let output = match waited {
+        Ok(Some(output)) => output,
         Ok(None) => {
             let kill_err = handle.kill().err();
             let (wait_note, include_kill_note) = match handle.wait_timeout(REAP_GRACE) {
@@ -428,26 +626,32 @@ pub fn run_command(
         }
     };
 
-    let stdout_raw = output.stdout;
-    let stderr_raw = output.stderr;
-    let combined_len = stdout_raw.len().saturating_add(stderr_raw.len());
-    let limit = opts.output_limit.unwrap_or(MAX_OUTPUT_BYTES);
-    if combined_len > limit {
-        return Err(CoreError::Verification {
-            path: PathBuf::from(executable),
-            kind: "output_limit".to_owned(),
+    let streams = take_stream(&stdout, deadline)
+        .and_then(|stdout| take_stream(&stderr, deadline).map(|stderr| (stdout, stderr)));
+    let streams = match streams {
+        Ok(streams) => streams,
+        Err(e) => {
+            return Err(CoreError::BinaryDetection {
+                binary: executable.to_owned(),
+                reason: format!("failed to wait for `{display}`: {e}"),
+            });
+        }
+    };
+    // A reader that crossed the cap delivers nothing, and one still reading
+    // at the deadline means a descendant holds its pipe.
+    if cap.over_limit() {
+        return Err(cap.exceeded(executable, display));
+    }
+    let (Some(stdout_raw), Some(stderr_raw)) = streams else {
+        return Err(CoreError::BinaryDetection {
+            binary: executable.to_owned(),
             reason: format!(
-                "command output limit exceeded: `{display}` (limit: {limit} bytes, observed: {combined_len} bytes)"
+                "command timed out after {}s: `{display}` (descendant still holds the pipes; abandoned)",
+                timeout.as_secs()
             ),
         });
-    }
-
-    let stdout = String::from_utf8_lossy(&stdout_raw).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_raw).into_owned();
-    let stderr_scrubbed = scrub_stderr(&stderr, opts.redact);
-    let exit_code = output.status.code();
-
-    Ok(ProcessOutput::new(stdout, stderr_scrubbed, exit_code))
+    };
+    Ok((stdout_raw, stderr_raw, output.status.code()))
 }
 
 /// Run a version probe and parse the first version-like token; `None` on
@@ -660,6 +864,135 @@ mod tests {
         let large = "x".repeat(100);
         let err = run_command("echo", &[large], &opts).unwrap_err();
         assert!(format!("{err}").contains("output limit exceeded"));
+    }
+
+    /// Run a child that records its pid, floods stdout from a SIGPIPE-ignoring
+    /// subshell (a plain flood dies of it once the readers stop), then sleeps a minute.
+    #[cfg(unix)]
+    fn run_flooding_child() -> (CoreError, PathBuf) {
+        let pid_file = crate::test_util::temp_dir_unique("output-cap").join("pid");
+        let script = format!(
+            "echo $$ > '{}'; (trap '' PIPE; i=0; while [ $i -lt 5000 ]; do printf {}; i=$((i+1)); done) 2>/dev/null; sleep 60",
+            pid_file.display(),
+            "x".repeat(64)
+        );
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(30)),
+            output_limit: Some(64 * 1024),
+            ..Default::default()
+        };
+        let err = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap_err();
+        (err, pid_file)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_stops_a_flooding_child_at_the_cap() {
+        let start = std::time::Instant::now();
+        let (err, _) = run_flooding_child();
+        let elapsed = start.elapsed();
+        let CoreError::Verification { kind, reason, .. } = &err else {
+            panic!("expected the output cap, got {err}")
+        };
+        assert_eq!(kind, "output_limit");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the cap, not the timeout, must end the run; took {elapsed:?}"
+        );
+        let observed = reason
+            .rsplit("observed: ")
+            .next()
+            .and_then(|tail| tail.split(' ').next())
+            .and_then(|count| count.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("no byte count in: {reason}"));
+        assert!(
+            observed <= 64 * 1024 + 2 * READ_CHUNK,
+            "the flood ran on past the cap: {reason}"
+        );
+    }
+
+    /// A killed child that was not reaped would still have a `/proc` entry.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn run_command_leaves_no_flooding_child_behind() {
+        let (err, pid_file) = run_flooding_child();
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap_or_else(|e| panic!("the child never wrote its pid: {e}"));
+        assert!(
+            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "child {} outlived the cap: {err}",
+            pid.trim()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_output_cap_counts_both_streams_together() {
+        // Three KiB on each side stay under a 4 KiB cap alone; together they
+        // are six.
+        let script = format!(
+            "printf %s {}; printf %s {} >&2",
+            "o".repeat(3 * 1024),
+            "e".repeat(3 * 1024)
+        );
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(5)),
+            output_limit: Some(4 * 1024),
+            ..Default::default()
+        };
+        let err = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap_err();
+        let CoreError::Verification { kind, .. } = &err else {
+            panic!("expected the output cap, got {err}")
+        };
+        assert_eq!(kind, "output_limit");
+    }
+
+    /// Output a descendant writes after the child's clean exit is still
+    /// output: the cap holds, and partial output is never a result.
+    #[test]
+    #[cfg(unix)]
+    fn run_command_caps_output_a_descendant_writes_after_the_child_exits() {
+        let script = format!("(sleep 0.3; printf {} ) & echo hi", "x".repeat(200));
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(5)),
+            output_limit: Some(10),
+            ..Default::default()
+        };
+        let err = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap_err();
+        let CoreError::Verification { kind, .. } = &err else {
+            panic!("expected the output cap, got {err}")
+        };
+        assert_eq!(kind, "output_limit");
+    }
+
+    /// A descendant that closes the pipe before the deadline is collected
+    /// rather than abandoned, and the child's own exit status stands.
+    #[test]
+    #[cfg(unix)]
+    fn run_command_collects_output_a_short_lived_descendant_writes() {
+        let script = "(sleep 0.3; echo late) & echo hi".to_owned();
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let out = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap();
+        assert!(out.success, "the child itself exited cleanly: {out:?}");
+        assert_eq!(out.stdout, "hi\nlate\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_captures_both_streams_apart() {
+        // Eight bytes in total: exactly at the cap passes, with all of it.
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(5)),
+            output_limit: Some(8),
+            ..Default::default()
+        };
+        let script = "echo out; echo err >&2".to_owned();
+        let out = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap();
+        assert_eq!(out.stdout, "out\n");
+        assert_eq!(out.stderr, "err\n");
     }
 
     #[test]
