@@ -19,7 +19,8 @@ pub struct OperationOutcome {
     pub changed: bool,
     /// Redacted edit summary; never secret-shaped values.
     pub redacted_summary: String,
-    /// Codec warnings (e.g. DOC-10 reformatting notes).
+    /// Codec warnings (DOC-10 reformatting notes) and loose-mode warnings;
+    /// never file contents.
     pub warnings: Vec<String>,
 }
 
@@ -807,7 +808,7 @@ fn summarize(op: &Operation, before: Option<&Value>, after: &Value) -> String {
 /// Apply `op` through the codec for `kind`: fresh read, policy enforcement,
 /// write back only on a semantic change. Opaque documents are refused.
 pub fn apply(path: &Path, kind: DocumentKind, op: &Operation) -> Result<OperationOutcome> {
-    match kind {
+    let mut outcome = match kind {
         DocumentKind::StrictJson => apply_json_family(path, op, JsonFamily::Strict),
         DocumentKind::JsonC => apply_json_family(path, op, JsonFamily::JsonC),
         DocumentKind::Yaml => apply_json_family(path, op, JsonFamily::Yaml),
@@ -819,7 +820,43 @@ pub fn apply(path: &Path, kind: DocumentKind, op: &Operation) -> Result<Operatio
             op.selector().to_typed_string(),
             "opaque documents are read-only".to_owned(),
         )),
+    }?;
+    if outcome.changed {
+        audit_after_write(path, kind, &mut outcome.warnings);
     }
+    Ok(outcome)
+}
+
+/// Warn when the file just written still lets other users at a secret on a
+/// line of it. The write is done: a failed check only adds a warning.
+fn audit_after_write(path: &Path, kind: DocumentKind, warnings: &mut Vec<String>) {
+    let audit = match crate::permissions::audit_path(path) {
+        Ok(audit) => audit,
+        Err(e) => return warnings.push(format!("permissions check skipped: {e}")),
+    };
+    let access = match (audit.readable_by_others, audit.writable_by_others) {
+        (true, true) => "read or write",
+        (true, false) => "read",
+        (false, true) => "write",
+        (false, false) => return,
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return warnings.push(format!(
+                "permissions check skipped: cannot read {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    if crate::raw_editor::find_redaction_spans(&bytes, kind).is_empty() {
+        return;
+    }
+    warnings.push(format!(
+        "{} holds a secret that other users can {access} (mode {:o}); chmod 600 to make it private",
+        path.display(),
+        audit.mode
+    ));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1986,6 +2023,80 @@ mod tests {
         let siblings = std::fs::read_dir(dir).unwrap().flatten().count();
         assert_eq!(siblings, 1, "a no-op must not leave a backup sibling");
         drop(std::fs::remove_file(&path));
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_apply_warns_when_a_secret_lands_where_others_can_reach_it() {
+        let (_dir, path) = scratch("apply-env-mode", ".env");
+        std::fs::write(&path, "MODEL=opus\n").unwrap();
+        let write_key = |value: &str| {
+            set_op("key:API_KEY", json!(value)).with_owned_keys(vec!["API_KEY".into()])
+        };
+
+        set_mode(&path, 0o644);
+        let first = "sk-live-sentinel-not-a-key";
+        let outcome = apply(&path, DocumentKind::Env, &write_key(first)).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        let warning = &outcome.warnings[0];
+        assert!(warning.contains(&path.display().to_string()), "{warning}");
+        assert!(
+            warning.contains("read") && warning.contains("644"),
+            "{warning}"
+        );
+        assert!(!warning.contains(first), "{warning}");
+
+        set_mode(&path, 0o600);
+        let outcome = apply(&path, DocumentKind::Env, &write_key("sk-rotated-one")).unwrap();
+        assert!(outcome.changed, "a rotated key must change the file");
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+
+        set_mode(&path, 0o666);
+        let outcome = apply(&path, DocumentKind::Env, &write_key("sk-rotated-two")).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        let warning = &outcome.warnings[0];
+        assert!(
+            warning.contains("read or write") && warning.contains("666"),
+            "{warning}"
+        );
+
+        // An edit that changes nothing is not a write, so it stays silent.
+        let outcome = apply(&path, DocumentKind::Env, &write_key("sk-rotated-two")).unwrap();
+        assert!(!outcome.changed);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_apply_stays_silent_on_a_loose_file_that_holds_no_secret() {
+        let (_dir, path) = scratch("apply-env-open", ".env");
+        std::fs::write(&path, "MODEL=opus\n").unwrap();
+        set_mode(&path, 0o666);
+
+        let op = set_op("key:MODEL", json!("sonnet")).with_owned_keys(vec!["MODEL".into()]);
+        let outcome = apply(&path, DocumentKind::Env, &op).unwrap();
+        assert!(outcome.changed);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    }
+
+    #[test]
+    fn audit_after_write_turns_a_failed_check_into_a_warning() {
+        let (_dir, path) = scratch("apply-audit-missing", ".env");
+        let mut warnings = Vec::new();
+        audit_after_write(&path, DocumentKind::Env, &mut warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(&path.display().to_string()),
+            "{warnings:?}"
+        );
     }
 
     #[test]

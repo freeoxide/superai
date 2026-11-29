@@ -204,6 +204,7 @@ pub fn persist_receipt(
             value: parent.display().to_string(),
             reason: format!("cannot create receipts dir: {e}"),
         })?;
+        superai_config::permissions::check_dir_not_world_writable(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(receipt).map_err(|e| CoreError::Validation {
         field: "receipt".to_owned(),
@@ -219,20 +220,33 @@ pub fn persist_receipt(
     Ok(path)
 }
 
+/// The receipts directory's entries, or `None` before any exists. Refuses a
+/// directory other users can write to, where a planted receipt would pass as proof.
+fn read_receipts_dir(home: &Path) -> Result<Option<std::fs::ReadDir>, CoreError> {
+    let root = receipts_root(home);
+    let unreadable = |e: std::io::Error| CoreError::InvalidPath {
+        kind: "install_receipts".to_owned(),
+        value: root.display().to_string(),
+        reason: format!("cannot read receipts dir: {e}"),
+    };
+    match superai_config::permissions::check_dir_not_world_writable(&root) {
+        Ok(()) => {}
+        Err(superai_config::ConfigError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(superai_config::ConfigError::Io { source, .. }) => return Err(unreadable(source)),
+        Err(e) => return Err(CoreError::Config(e)),
+    }
+    std::fs::read_dir(&root).map(Some).map_err(unreadable)
+}
+
 /// Load every persisted receipt under `home` (PKG-06); unparseable files are
 /// errors (fail closed), never silently skipped.
 pub fn load_receipts(home: &Path) -> Result<Vec<InstallReceipt>, CoreError> {
-    let root = receipts_root(home);
-    let entries = match std::fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(CoreError::InvalidPath {
-                kind: "install_receipts".to_owned(),
-                value: root.display().to_string(),
-                reason: format!("cannot read receipts dir: {e}"),
-            });
-        }
+    let Some(entries) = read_receipts_dir(home)? else {
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -264,19 +278,10 @@ pub fn find_receipt(
     harness: &HarnessId,
     method: Option<&InstallMethodKind>,
 ) -> Result<Option<InstallReceipt>, CoreError> {
-    let root = receipts_root(home);
     let prefix = format!("{}-", harness.as_str());
     let wanted = method.map(|m| format!("{prefix}{}.json", method_id(m)));
-    let entries = match std::fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(CoreError::InvalidPath {
-                kind: "install_receipts".to_owned(),
-                value: root.display().to_string(),
-                reason: format!("cannot read receipts dir: {e}"),
-            });
-        }
+    let Some(entries) = read_receipts_dir(home)? else {
+        return Ok(None);
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2687,6 +2692,69 @@ mod tests {
         assert!(load_receipts(&home).unwrap().is_empty());
         drop(fs::remove_file(&failing));
         drop(fs::remove_dir_all(&tmp));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    /// A receipts directory other users can write to is refused on the write
+    /// side and the read side; an owner-only one behaves as before.
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_receipts_dir_is_refused_on_write_and_read() {
+        fn refused<T>(result: &Result<T, CoreError>) -> bool {
+            matches!(
+                result,
+                Err(CoreError::Config(
+                    superai_config::ConfigError::WorldWritableDir { .. }
+                ))
+            )
+        }
+        let home = make_temp_dir("home-receipt-world-writable");
+        let receipts = receipts_root(&home);
+        fs::create_dir_all(&receipts).unwrap();
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let receipt = InstallReceipt {
+            method: InstallMethodKind::Npm,
+            package_id: "@openai/codex".to_owned(),
+            executable: "codex".to_owned(),
+            version: "1.0.0".to_owned(),
+            timestamp: "2026-08-26T00:00:00Z".to_owned(),
+            path: home.join("bin/codex"),
+        };
+        let file = receipt_path(&home, "codex-cli", &InstallMethodKind::Npm);
+        let npm = Some(&InstallMethodKind::Npm);
+
+        fs::set_permissions(&receipts, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = persist_receipt(&home, &harness, &receipt).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir {
+                    path,
+                    mode: 0o777
+                }) if *path == receipts
+            ),
+            "{err:?}"
+        );
+        assert!(
+            fs::read_dir(&receipts).unwrap().next().is_none(),
+            "nothing may land in a world-writable receipts dir"
+        );
+
+        // A receipt someone planted there is no proof of ownership.
+        fs::write(&file, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        let planted = find_receipt(&home, &harness, npm);
+        assert!(refused(&planted), "{planted:?}");
+        let loaded = load_receipts(&home);
+        assert!(refused(&loaded), "{loaded:?}");
+
+        fs::set_permissions(&receipts, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            find_receipt(&home, &harness, npm).unwrap(),
+            Some(receipt.clone())
+        );
+        assert_eq!(load_receipts(&home).unwrap(), vec![receipt.clone()]);
+        assert_eq!(persist_receipt(&home, &harness, &receipt).unwrap(), file);
+
         drop(fs::remove_dir_all(&home));
     }
 

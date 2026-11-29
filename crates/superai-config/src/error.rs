@@ -216,6 +216,15 @@ pub enum ConfigError {
         /// Rendering of the declared allowed roots.
         roots: String,
     },
+
+    /// A directory other users can write to; nothing is written into it.
+    #[error("refusing to write into {path}: other users can write to it (mode {mode:o})")]
+    WorldWritableDir {
+        /// Directory whose mode lets other users create or replace entries.
+        path: PathBuf,
+        /// Permission bits of the directory, sticky bit included.
+        mode: u32,
+    },
 }
 
 impl ConfigError {
@@ -361,6 +370,14 @@ impl ConfigError {
             path: path.into(),
             resolved: resolved.into(),
             roots: roots.into(),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn world_writable_dir(path: impl Into<PathBuf>, mode: u32) -> Self {
+        Self::WorldWritableDir {
+            path: path.into(),
+            mode,
         }
     }
 }

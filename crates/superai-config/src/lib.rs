@@ -20,6 +20,8 @@ pub mod journal;
 pub mod json;
 /// JSONC configs (comments + trailing commas); lossy changing writes refused.
 pub mod jsonc;
+/// Unix mode audits for secret-bearing files and directories superai writes into.
+pub mod permissions;
 /// Recoverable quarantine for directory removal.
 pub mod quarantine;
 /// Raw editor backend: read/validate/diff/commit.
