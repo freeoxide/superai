@@ -1535,7 +1535,7 @@ mod tests {
     fn remove_cleans_wrapper_root_and_manifest() {
         let base = base("remove");
         let wrapper_dir = base.join("bin");
-        std::fs::create_dir_all(&wrapper_dir).unwrap();
+        crate::test_util::create_fixture_dir(&wrapper_dir).unwrap();
         let wrapper_path =
             WrapperPath::new(&wrapper_dir.join("team").display().to_string()).unwrap();
         let workbuddy = adapter("workbuddy");

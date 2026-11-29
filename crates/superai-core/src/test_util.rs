@@ -2,11 +2,24 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Create a fixture directory, parents included, at most 0755 whatever the
+/// umask: a wider one is refused by the launcher and receipt checks on purpose.
+pub(crate) fn create_fixture_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(path)
+}
 
 /// Create a unique temporary directory for a per-test isolated filesystem
 /// (millis + atomic counter + pid + hash). No `HOME` or cwd mutation.
@@ -27,7 +40,7 @@ pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
     ));
     // A test fixture that silently skips creation would fail far away at
     // the first write, so creation errors abort the calling test here.
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    if let Err(e) = create_fixture_dir(&dir) {
         panic!("temp dir creation failed for {}: {e}", dir.display());
     }
     dir
@@ -79,7 +92,6 @@ impl Drop for RemovedOnDrop {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::path::Path;
 
     #[test]
     fn temp_dir_unique_is_isolated_and_exists() {

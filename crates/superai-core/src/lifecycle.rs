@@ -2791,6 +2791,14 @@ pub fn create_mirrored(
         &mirror_plan,
     )?;
 
+    // Left to the transaction, a missing launcher directory would be created
+    // with whatever the umask allows; it is created at most 0755 and checked.
+    if let Some(wrapper_path) = &request.wrapper
+        && let Some(wrapper_dir) = wrapper_path.as_path().parent()
+    {
+        wrapper_helper::ensure_wrapper_dir(wrapper_dir)?;
+    }
+
     let op_id_str = crate::registry::unique_operation_string("op");
     let tx_op_id = superai_config::transaction::OperationId::new(&op_id_str).map_err(|e| {
         CoreError::Validation {
@@ -9498,8 +9506,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
-    /// A launcher is never written into a directory other users can write
-    /// to: the preview names the conflict and the create leaves nothing there.
+    /// A launcher is never written into a directory other users can write to
+    /// (the preview names the conflict), and one created for it stays closed.
     #[cfg(unix)]
     #[test]
     fn create_mirrored_refuses_a_wrapper_directory_others_can_write_to() {
@@ -9555,10 +9563,14 @@ mod tests {
         );
         assert!(!target_root.exists(), "no instance may be created");
 
-        set_mode(0o755);
+        // A directory that does not exist yet is created closed to other
+        // users, whatever the umask, and the launcher lands in it.
+        std::fs::remove_dir(&bin).unwrap();
         let result = create_mirrored(&request, &registry_path, &adapter).unwrap();
         assert!(result.success, "{:?}", result.diagnostics_redacted);
         assert!(wrapper_path.as_path().exists());
+        let mode = std::fs::metadata(&bin).unwrap().permissions().mode();
+        assert_eq!(mode & 0o022, 0, "launcher directory mode {mode:o}");
     }
 
     /// INS-04 step 4 end to end: adapter-declared shared assets are installed
@@ -9821,7 +9833,7 @@ mod tests {
         let root = tmp.join(".claude-work");
         std::fs::create_dir_all(&root).unwrap();
         let bin = tmp.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_util::create_fixture_dir(&bin).unwrap();
         let adapter = make_adapter("claude-code");
 
         // Generate + write the wrapper for instance "work" at bin/work.
@@ -9915,7 +9927,7 @@ mod tests {
         let root = tmp.join(".claude-work");
         std::fs::create_dir_all(&root).unwrap();
         let bin = tmp.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_util::create_fixture_dir(&bin).unwrap();
         let adapter = make_adapter("claude-code");
 
         let harness = HarnessId::new("claude-code").unwrap();

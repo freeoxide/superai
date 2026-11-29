@@ -279,6 +279,25 @@ pub(crate) fn check_wrapper_dir(dir: &Path) -> Result<()> {
     }
 }
 
+/// Create the wrapper directory when missing with at most 0755 bits, so no
+/// umask opens it to other users, then refuse one they can write to.
+pub(crate) fn ensure_wrapper_dir(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(dir).map_err(|e| {
+        CoreError::Config(superai_config::ConfigError::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })
+    })?;
+    superai_config::permissions::check_dir_not_world_writable(dir).map_err(CoreError::Config)
+}
+
 /// Write atomically (executable on unix). WRP-08: a file that is not a
 /// superai-owned wrapper is refused, never overwritten; owned files back up.
 pub fn write_wrapper(path: &WrapperPath, content: &str) -> Result<String> {
@@ -286,13 +305,7 @@ pub fn write_wrapper(path: &WrapperPath, content: &str) -> Result<String> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            CoreError::Config(superai_config::ConfigError::Io {
-                path: parent.to_path_buf(),
-                source: e,
-            })
-        })?;
-        check_wrapper_dir(parent)?;
+        ensure_wrapper_dir(parent)?;
     }
     if target.exists() {
         let meta = std::fs::symlink_metadata(target).map_err(|e| CoreError::Validation {
@@ -1733,7 +1746,7 @@ mod tests {
     }
 
     /// A wrapper directory other users can write to is refused before any
-    /// backup or byte lands in it; at 0755 it writes as before.
+    /// backup or byte lands in it; one created for the launcher stays closed.
     #[cfg(unix)]
     #[test]
     fn write_wrapper_refuses_a_directory_others_can_write_to() {
@@ -1785,6 +1798,15 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // A directory created for the launcher is closed to other users,
+        // whatever the umask.
+        set_mode(0o755);
+        let new_dir = dir.join("new/bin");
+        let new_path = WrapperPath::new(&new_dir.join("work").to_string_lossy()).unwrap();
+        write_wrapper(&new_path, &content).unwrap();
+        let mode = std::fs::metadata(&new_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o022, 0, "launcher directory mode {mode:o}");
     }
 
     /// WRP-08: ownership = parseable marker + digest; a forged comment

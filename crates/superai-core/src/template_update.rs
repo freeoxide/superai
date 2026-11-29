@@ -835,7 +835,7 @@ pub fn apply_update_with_catalog_digests(
     {
         let wrapper_path = wrapper_ref.path.as_path().to_path_buf();
         if let Some(wrapper_dir) = wrapper_path.parent() {
-            crate::wrapper::check_wrapper_dir(wrapper_dir)?;
+            crate::wrapper::ensure_wrapper_dir(wrapper_dir)?;
         }
         let temp_instance = fresh_instance.clone();
         let plan = adapter.plan_wrapper(&temp_instance).unwrap_or_else(|_| {
@@ -1580,10 +1580,10 @@ mod tests {
     }
 
     /// A launcher the template changes is not regenerated into a directory
-    /// other users can write to, and nothing else of the update lands either.
+    /// other users can write to (nothing else lands); a recreated one stays closed.
     #[cfg(unix)]
     #[test]
-    fn apply_refuses_to_regenerate_a_wrapper_into_a_directory_others_can_write_to() {
+    fn apply_refuses_an_open_launcher_directory_and_recreates_a_closed_one() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = crate::test_util::temp_dir_unique("tpl-update-open-bin");
         let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
@@ -1670,7 +1670,9 @@ mod tests {
         let kept = stored.get_by_id("test-instance-open-bin").unwrap();
         assert_eq!(kept, &instance);
 
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // With the launcher directory gone, the update recreates it closed
+        // to other users, whatever the umask, and lands in full.
+        std::fs::remove_dir_all(&bin).unwrap();
         apply().unwrap();
         let config_after: Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
@@ -1680,6 +1682,8 @@ mod tests {
             launcher_after.contains("export FOO='baz'"),
             "{launcher_after}"
         );
+        let mode = std::fs::metadata(&bin).unwrap().permissions().mode();
+        assert_eq!(mode & 0o022, 0, "launcher directory mode {mode:o}");
     }
 
     #[test]
