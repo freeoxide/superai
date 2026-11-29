@@ -1099,7 +1099,7 @@ mod decl_tests {
         ("claude-code", ".mcp.json", "mcpServers"),
         ("claude-desktop", "claude_desktop_config.json", "mcpServers"),
         ("claw-code", "settings.json", "mcpServers"),
-        ("cline", "cline_mcp_settings.json", "mcpServers"),
+        ("cline", "settings/cline_mcp_settings.json", "mcpServers"),
         ("coco", "cortex/mcp.json", "mcpServers"),
         ("codex-cli", "config.toml", "mcp_servers"),
         ("command-code", "mcp.json", "mcpServers"),

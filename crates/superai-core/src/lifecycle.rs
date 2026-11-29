@@ -7529,8 +7529,33 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
+    /// A bundled provider definition by id.
+    fn bundled(id: &str) -> crate::provider::ProviderDefinition {
+        crate::provider::load_bundled_providers()
+            .unwrap()
+            .into_iter()
+            .find(|provider| provider.id.as_str() == id)
+            .unwrap()
+    }
+
+    /// Where the Cline the wrapper launches reads an instance's providers: the
+    /// wrapper's `CLINE_DATA_DIR`, then `settings/providers.json`.
+    fn cline_providers(adapter: &crate::adapters::cline::ClineAdapter, inst: &Instance) -> PathBuf {
+        let data_dir = adapter
+            .plan_wrapper(inst)
+            .unwrap()
+            .env_vars
+            .into_iter()
+            .find(|(name, _)| name == crate::adapters::cline::DATA_DIR_ENV_VAR)
+            .map(|(_, value)| PathBuf::from(value))
+            .unwrap();
+        assert_eq!(data_dir, inst.config_root.as_path());
+        data_dir.join("settings").join("providers.json")
+    }
+
     /// INS-06: `ApplyProvider` on a Cline instance writes the three flat keys into
-    /// `providers.json`; the key already there reaches neither the diff nor the result.
+    /// the `settings/providers.json` the wrapped Cline reads, and the result
+    /// detects the provider it wrote.
     #[test]
     fn reconfigure_applies_a_bundled_provider_to_a_cline_instance() {
         let tmp = unique_temp("reconfigure_cline_provider");
@@ -7541,27 +7566,24 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
 
         let mut registry = Registry::load(&registry_path).unwrap();
-        registry
-            .insert(make_instance("work", &root, "cline"))
-            .unwrap();
+        let inst = make_instance("work", &root, "cline");
+        registry.insert(inst.clone()).unwrap();
         registry.store(&registry_path).unwrap();
 
         let adapter = crate::adapters::cline::ClineAdapter::new().unwrap();
         let loaded = Registry::load(&registry_path).unwrap();
+        let providers = cline_providers(&adapter, &inst);
+        std::fs::create_dir_all(providers.parent().unwrap()).unwrap();
         let request = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
             provider: ProviderId::new("glm").unwrap(),
         }]);
-        let glm = crate::provider::load_bundled_providers()
-            .unwrap()
-            .into_iter()
-            .find(|provider| provider.id.as_str() == "glm")
-            .unwrap();
-        let sentinel = crate::abuse::SENTINEL;
-        let providers = root.join("providers.json");
+        let glm = bundled("glm");
+        // Not `sk-` shaped: only its name keeps it out of a line.
+        let key = "zq7-user-key-without-a-recognized-shape-319";
         std::fs::write(
             &providers,
             format!(
-                r#"{{"apiProvider": "openai-compatible", "openAiApiKey": "{sentinel}", "modelId": "old"}}"#
+                r#"{{"apiProvider": "openai-compatible", "openAiApiKey": "{key}", "modelId": "old"}}"#
             ),
         )
         .unwrap();
@@ -7573,7 +7595,7 @@ mod tests {
         let diff = preview
             .diffs
             .iter()
-            .find(|diff| diff.surface == "providers.json")
+            .find(|diff| diff.surface == "settings/providers.json")
             .expect("the provider diff");
         assert_eq!(diff.path.as_path(), providers);
         let lines: Vec<String> = diff
@@ -7593,25 +7615,50 @@ mod tests {
             ]
         );
         assert!(diff.redacted_fields.is_empty(), "{diff:?}");
-        crate::abuse::assert_no_sentinel_in_debug(&preview, "the preview");
+        assert!(!format!("{preview:?}").contains(key), "{preview:?}");
 
         let result =
             reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
         assert!(result.success, "{:?}", result.diagnostics_redacted);
-        crate::abuse::assert_no_sentinel_in_debug(&result, "the result");
+        assert!(!format!("{result:?}").contains(key), "{result:?}");
+        let diagnostics = &result.diagnostics_redacted;
+        assert!(
+            diagnostics.iter().any(|line| line.contains(
+                "effective provider glm, compat Compatible, credential present at openAiApiKey"
+            )),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|line| line.starts_with("capabilities re-resolved: ")
+                    && !line.contains("provider not detected")),
+            "{diagnostics:?}"
+        );
         let after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&providers).unwrap()).unwrap();
         assert_eq!(after["apiProvider"], "openai-compatible");
         assert_eq!(after["openAiBaseUrl"], glm.base_url);
         assert_eq!(after["openAiModelId"], "glm-4.5");
         assert_eq!(
-            after["openAiApiKey"], sentinel,
+            after["openAiApiKey"], key,
             "the key stays in the file, and only there"
         );
         assert_eq!(after["modelId"], "old", "foreign keys survive");
+        let settings = providers.parent().unwrap();
+        let written: Vec<String> = std::fs::read_dir(settings)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         assert!(
-            !root.join("global-settings.json").exists(),
-            "the sibling surface owns the same selectors and is not written"
+            written
+                .iter()
+                .all(|name| name.starts_with("providers.json")),
+            "the sibling surface owns the same selectors and is not written: {written:?}"
+        );
+        assert!(
+            !root.join("providers.json").exists(),
+            "nothing lands at the root of the instance"
         );
         drop(std::fs::remove_dir_all(&tmp));
     }

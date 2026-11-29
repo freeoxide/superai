@@ -60,6 +60,12 @@ pub const OWNED_SELECTORS: &[&str] = &[
 /// Owned selectors for MCP servers inside `cline_mcp_settings.json`.
 pub const MCP_OWNED_SELECTORS: &[&str] = &["mcpServers"];
 
+// The wrapper sets CLINE_DATA_DIR to the instance root, and Cline reads these
+// from `<CLINE_DATA_DIR>/settings/`, so each id carries that directory.
+const PROVIDERS_SURFACE: &str = "settings/providers.json";
+const GLOBAL_SETTINGS_SURFACE: &str = "settings/global-settings.json";
+const MCP_SETTINGS_SURFACE: &str = "settings/cline_mcp_settings.json";
+
 /// `ide-user-data` isolation: `CLINE_DATA_DIR` for the CLI, `--user-data-dir`/`--extensions-dir` for VS Code.
 #[derive(Debug, Clone)]
 pub struct ClineAdapter {
@@ -377,7 +383,7 @@ impl Adapter for ClineAdapter {
             "~/.cline/data/settings/providers.json",
         );
         let mut providers_surface = ConfigSurface::new(
-            "providers.json",
+            PROVIDERS_SURFACE,
             providers_resolver,
             DocumentKind::Json,
             ConfigScope::User,
@@ -397,7 +403,7 @@ impl Adapter for ClineAdapter {
             "~/.cline/data/settings/global-settings.json",
         );
         let mut global_surface = ConfigSurface::new(
-            "global-settings.json",
+            GLOBAL_SETTINGS_SURFACE,
             global_resolver,
             DocumentKind::Json,
             ConfigScope::User,
@@ -415,7 +421,7 @@ impl Adapter for ClineAdapter {
             "~/.cline/data/settings/cline_mcp_settings.json",
         );
         let mut mcp_surface = ConfigSurface::new(
-            "cline_mcp_settings.json",
+            MCP_SETTINGS_SURFACE,
             mcp_resolver,
             DocumentKind::Json,
             ConfigScope::User,
@@ -608,7 +614,7 @@ impl Adapter for ClineAdapter {
 
     fn surface_schema(&self, surface_id: &str) -> Option<SurfaceSchema> {
         match surface_id {
-            "providers.json" | "global-settings.json" => Some(
+            PROVIDERS_SURFACE | GLOBAL_SETTINGS_SURFACE => Some(
                 SurfaceSchema::new()
                     .with_root_shape(RootShape::Object)
                     .with_owned_key("apiProvider", ValueType::String)
@@ -616,7 +622,7 @@ impl Adapter for ClineAdapter {
                     .with_owned_key("openAiModelId", ValueType::String)
                     .with_owned_key("preferredLanguage", ValueType::String),
             ),
-            "cline_mcp_settings.json" | "vscode cline_mcp_settings.json" => Some(
+            MCP_SETTINGS_SURFACE | "vscode cline_mcp_settings.json" => Some(
                 SurfaceSchema::new()
                     .with_root_shape(RootShape::Object)
                     .with_owned_key("mcpServers", ValueType::Object),
@@ -660,7 +666,7 @@ impl Adapter for ClineAdapter {
 
     fn mcp_decl(&self) -> Option<crate::adapter::McpAdapterDecl> {
         Some(crate::adapter::McpAdapterDecl::new(
-            "cline_mcp_settings.json",
+            MCP_SETTINGS_SURFACE,
             "mcpServers",
             DocumentKind::Json,
             ConfigScope::User,
@@ -690,7 +696,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        DATA_DIR_ENV_VAR, EXTENSIONS_DIR_FLAG, HARNESS_ID_STR, OWNED_SELECTORS, USER_DATA_DIR_FLAG,
+        DATA_DIR_ENV_VAR, EXTENSIONS_DIR_FLAG, GLOBAL_SETTINGS_SURFACE, HARNESS_ID_STR,
+        MCP_SETTINGS_SURFACE, OWNED_SELECTORS, PROVIDERS_SURFACE, USER_DATA_DIR_FLAG,
     };
     use crate::adapter::{Adapter, ConfigScope, DocumentKind, SurfaceOwnership};
     use crate::error::CoreError;
@@ -785,8 +792,8 @@ mod tests {
         assert!(surfaces.len() >= 5);
         let providers = surfaces
             .iter()
-            .find(|s| s.id == "providers.json")
-            .expect("providers.json surface must exist");
+            .find(|s| s.id == PROVIDERS_SURFACE)
+            .expect("providers surface must exist");
         assert_eq!(providers.kind, DocumentKind::Json);
         assert_eq!(providers.ownership, SurfaceOwnership::UserEditable);
         assert_eq!(providers.scope, ConfigScope::User);
@@ -806,7 +813,7 @@ mod tests {
 
         let mcp = surfaces
             .iter()
-            .find(|s| s.id == "cline_mcp_settings.json")
+            .find(|s| s.id == MCP_SETTINGS_SURFACE)
             .expect("cline_mcp_settings.json surface");
         assert_eq!(mcp.kind, DocumentKind::Json);
         assert!(mcp.backup_required);
@@ -829,6 +836,55 @@ mod tests {
             .expect(".clinerules surface");
         assert_eq!(rules.kind, DocumentKind::TextFragment);
         assert_eq!(rules.scope, ConfigScope::ProjectWorkspace);
+    }
+
+    /// The wrapper hands Cline `CLINE_DATA_DIR=<root>`, and Cline reads its
+    /// settings from `<CLINE_DATA_DIR>/settings/`: each surface sits where its
+    /// own resolver says, and the MCP dest sits beside them.
+    #[test]
+    fn wrapper_and_surfaces_agree_on_where_cline_reads() {
+        let a = adapter();
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".cline-work"));
+        let data_dir = a
+            .plan_wrapper(&inst)
+            .unwrap()
+            .env_vars
+            .into_iter()
+            .find(|(name, _)| name == DATA_DIR_ENV_VAR)
+            .map(|(_, value)| PathBuf::from(value))
+            .unwrap();
+        assert_eq!(data_dir, inst.config_root.as_path());
+        let root = inst.config_root.as_path();
+        let reads = |file: &str| data_dir.join("settings").join(file);
+        let surfaces = a.config_surfaces();
+        for surface in surfaces.iter().filter(|surface| {
+            [
+                PROVIDERS_SURFACE,
+                GLOBAL_SETTINGS_SURFACE,
+                MCP_SETTINGS_SURFACE,
+            ]
+            .contains(&surface.id.as_str())
+        }) {
+            let hint = surface.path_resolver.linux.as_deref().unwrap().replace(
+                &format!("${DATA_DIR_ENV_VAR}"),
+                &data_dir.display().to_string(),
+            );
+            assert_eq!(
+                PathBuf::from(hint),
+                root.join(&surface.id),
+                "{}",
+                surface.id
+            );
+            assert!(!surface.owned_selectors.is_empty());
+        }
+        assert!(
+            surfaces
+                .iter()
+                .any(|surface| root.join(&surface.id) == reads("providers.json")),
+            "a surface addresses the providers file Cline reads"
+        );
+        let decl = a.mcp_decl().unwrap();
+        assert_eq!(root.join(&decl.dest_file), reads("cline_mcp_settings.json"));
     }
 
     #[test]
@@ -863,7 +919,7 @@ mod tests {
                 "exclusions must contain {pat}"
             );
         }
-        assert!(!exclusions.contains(&"providers.json".to_owned()));
+        assert!(!exclusions.contains(&PROVIDERS_SURFACE.to_owned()));
     }
 
     #[test]
@@ -871,9 +927,9 @@ mod tests {
         let a = adapter();
         let exclusions = a.plan_mirror_exclusions();
         let is_excluded = |file: &str| crate::adapters::exclusion_matches(&exclusions, file);
-        assert!(!is_excluded("providers.json"));
-        assert!(!is_excluded("global-settings.json"));
-        assert!(!is_excluded("cline_mcp_settings.json"));
+        assert!(!is_excluded(PROVIDERS_SURFACE));
+        assert!(!is_excluded(GLOBAL_SETTINGS_SURFACE));
+        assert!(!is_excluded(MCP_SETTINGS_SURFACE));
         assert!(is_excluded("sessions/abc.json"));
         assert!(is_excluded("teams/my-team.json"));
         assert!(is_excluded("db/cron.db"));
@@ -994,7 +1050,7 @@ mod tests {
     fn path_resolution_resolver_fallbacks() {
         let a = adapter();
         let surfaces = a.config_surfaces();
-        let providers = surfaces.iter().find(|s| s.id == "providers.json").unwrap();
+        let providers = surfaces.iter().find(|s| s.id == PROVIDERS_SURFACE).unwrap();
         assert_eq!(
             providers.path_resolver.fallback,
             "~/.cline/data/settings/providers.json"
@@ -1282,7 +1338,7 @@ mod tests {
     fn surface_schema_declares_provider_and_mcp_shapes() {
         let a = adapter();
         let providers = a
-            .surface_schema("providers.json")
+            .surface_schema(PROVIDERS_SURFACE)
             .expect("providers schema");
         assert_eq!(
             providers.root_shape,
@@ -1294,22 +1350,30 @@ mod tests {
                 .iter()
                 .any(|r| r.path == "apiProvider")
         );
-        let mcp = a
-            .surface_schema("cline_mcp_settings.json")
-            .expect("mcp schema");
+        let mcp = a.surface_schema(MCP_SETTINGS_SURFACE).expect("mcp schema");
         assert!(
             mcp.owned_key_rules
                 .iter()
                 .any(|r| r.path == "mcpServers" && r.expected == ValueType::Object)
         );
         assert!(a.surface_schema("unknown").is_none());
+        // A schema declared under another id than the surface's would never
+        // be checked.
+        for surface in a.config_surfaces() {
+            assert_eq!(
+                a.surface_schema(&surface.id).is_some(),
+                surface.kind == DocumentKind::Json,
+                "{}",
+                surface.id
+            );
+        }
     }
 
     #[test]
     fn schema_rejects_wrongly_typed_mcp_servers() {
         let diags = crate::adapter::validate_surface_content(
             &adapter(),
-            "cline_mcp_settings.json",
+            MCP_SETTINGS_SURFACE,
             br#"{"mcpServers": []}"#,
             superai_config::document::DocumentKind::StrictJson,
         );
@@ -1321,7 +1385,7 @@ mod tests {
         );
         let ok = crate::adapter::validate_surface_content(
             &adapter(),
-            "cline_mcp_settings.json",
+            MCP_SETTINGS_SURFACE,
             br#"{"mcpServers": {}}"#,
             superai_config::document::DocumentKind::StrictJson,
         );
@@ -1335,22 +1399,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let inst = sample_instance_with_root(dir.to_str().unwrap());
         a.validate_instance(&inst).unwrap();
+        std::fs::create_dir_all(dir.join("settings")).unwrap();
         std::fs::write(
-            dir.join("cline_mcp_settings.json"),
+            dir.join(MCP_SETTINGS_SURFACE),
             br#"{"mcpServers": {"fetch": {"command": "uvx"}}}"#,
         )
         .unwrap();
         a.validate_instance(&inst).unwrap();
-        std::fs::write(
-            dir.join("cline_mcp_settings.json"),
-            br#"{"mcpServers": 42}"#,
-        )
-        .unwrap();
+        std::fs::write(dir.join(MCP_SETTINGS_SURFACE), br#"{"mcpServers": 42}"#).unwrap();
         let err = a.validate_instance(&inst).unwrap_err();
         match err {
             CoreError::SchemaValidation { details, .. } => {
                 assert!(
-                    details.contains("[cline/cline_mcp_settings.json]"),
+                    details.contains("[cline/settings/cline_mcp_settings.json]"),
                     "{details}"
                 );
             }
