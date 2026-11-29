@@ -423,12 +423,10 @@ impl OutputCap {
         self.bytes.load(Ordering::Acquire) > self.limit
     }
 
-    /// A refused kill is kept for the main thread to report, since only it
-    /// reaches the caller. `NotFound` means the child exited first.
+    /// Kill the child from whichever reader crossed; a refusal is kept for
+    /// the main thread, the only one that can report it.
     fn stop_child(&self) {
-        if let Err(e) = self.handle.kill()
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(e) = self.handle.kill() {
             *self
                 .kill_refused
                 .lock()
@@ -436,8 +434,8 @@ impl OutputCap {
         }
     }
 
-    /// The cap error, once the child is reaped; a refused kill or a failed
-    /// reap is appended to the reason.
+    /// The cap error, after a bounded reap; a refused kill or a reap that
+    /// did not confirm the child gone is appended to the reason.
     fn exceeded(&self, executable: &str, display: &str) -> CoreError {
         let kill_note = match self
             .kill_refused
@@ -520,9 +518,22 @@ fn take_stream(
     }
 }
 
-// Held across pipe creation and spawn: without `pipe2` a child started in
-// between could inherit a write end and hold off EOF for good.
-static PIPE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+/// Without `pipe2` a child spawned as a pipe opens could inherit a write end
+/// and hold off EOF for good. Only spawns made here take the lock.
+fn spawn_under_pipe_lock<T>(spawn: impl FnOnce() -> T) -> T {
+    #[cfg(any(target_os = "macos", target_os = "aix", target_os = "haiku"))]
+    {
+        static PIPE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = PIPE_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        spawn()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "aix", target_os = "haiku")))]
+    {
+        spawn()
+    }
+}
 
 /// Start `cmd` with both output streams on pipes this process reads; the
 /// returned cap owns the child.
@@ -532,36 +543,35 @@ fn start_captured(
     display: &str,
     limit: usize,
 ) -> Result<(Arc<OutputCap>, PipeReader, PipeReader), CoreError> {
-    let _serial = PIPE_SPAWN_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let open_pipe = |stream: &str| {
-        std::io::pipe().map_err(|e| CoreError::BinaryDetection {
-            binary: executable.to_owned(),
-            reason: format!("failed to spawn `{display}`: {stream} pipe: {e}"),
-        })
-    };
-    let (stdout, out_tx) = open_pipe("stdout")?;
-    let (stderr, err_tx) = open_pipe("stderr")?;
-    let handle = {
-        // Scoped so the parent holds no write end once the child runs.
-        cmd.stdin_null()
-            .stdout_file(out_tx)
-            .stderr_file(err_tx)
-            .unchecked()
-            .start()
-            .map_err(|e| CoreError::BinaryDetection {
+    spawn_under_pipe_lock(|| {
+        let open_pipe = |stream: &str| {
+            std::io::pipe().map_err(|e| CoreError::BinaryDetection {
                 binary: executable.to_owned(),
-                reason: format!("failed to spawn `{display}`: {e}"),
-            })?
-    };
-    let cap = OutputCap {
-        handle,
-        limit,
-        bytes: AtomicUsize::new(0),
-        kill_refused: Mutex::new(None),
-    };
-    Ok((Arc::new(cap), stdout, stderr))
+                reason: format!("failed to spawn `{display}`: {stream} pipe: {e}"),
+            })
+        };
+        let (stdout, out_tx) = open_pipe("stdout")?;
+        let (stderr, err_tx) = open_pipe("stderr")?;
+        let handle = {
+            // Scoped so the parent holds no write end once the child runs.
+            cmd.stdin_null()
+                .stdout_file(out_tx)
+                .stderr_file(err_tx)
+                .unchecked()
+                .start()
+                .map_err(|e| CoreError::BinaryDetection {
+                    binary: executable.to_owned(),
+                    reason: format!("failed to spawn `{display}`: {e}"),
+                })?
+        };
+        let cap = OutputCap {
+            handle,
+            limit,
+            bytes: AtomicUsize::new(0),
+            kill_refused: Mutex::new(None),
+        };
+        Ok((Arc::new(cap), stdout, stderr))
+    })
 }
 
 /// Run `cmd` under `timeout` and the output cap `limit`; returns the raw
@@ -925,26 +935,33 @@ mod tests {
         );
     }
 
+    /// Three KiB on each side stay under a 4 KiB cap alone, so only the one
+    /// tally for both can cut the child before it sleeps past the timeout.
     #[test]
     #[cfg(unix)]
     fn run_command_output_cap_counts_both_streams_together() {
-        // Three KiB on each side stay under a 4 KiB cap alone; together they
-        // are six.
+        // exec makes the sleep the child itself, so the kill leaves no orphan.
         let script = format!(
-            "printf %s {}; printf %s {} >&2",
+            "printf %s {}; printf %s {} >&2; exec sleep 60",
             "o".repeat(3 * 1024),
             "e".repeat(3 * 1024)
         );
         let opts = ExecuteOpts {
-            timeout: Some(Duration::from_secs(5)),
+            timeout: Some(Duration::from_secs(30)),
             output_limit: Some(4 * 1024),
             ..Default::default()
         };
+        let start = std::time::Instant::now();
         let err = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap_err();
+        let elapsed = start.elapsed();
         let CoreError::Verification { kind, .. } = &err else {
             panic!("expected the output cap, got {err}")
         };
         assert_eq!(kind, "output_limit");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the cap, not the timeout, must end the run; took {elapsed:?}"
+        );
     }
 
     /// Output a descendant writes after the child's clean exit is still
