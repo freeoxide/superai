@@ -217,8 +217,9 @@ pub enum ConfigError {
         roots: String,
     },
 
-    /// A directory other users can write to; nothing is written into it.
-    #[error("refusing to write into {path}: other users can write to it (mode {mode:o})")]
+    /// A directory other users can write to: nothing is written into it, and
+    /// nothing read from it is trusted.
+    #[error("{path} is writable by other users (mode {mode:o}); refusing to use it")]
     WorldWritableDir {
         /// Directory whose mode lets other users create or replace entries.
         path: PathBuf,

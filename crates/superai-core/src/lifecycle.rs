@@ -1627,14 +1627,16 @@ fn preflight_create(
             }
         }
         // WRP-03: destination checks run through the real resolver (PATH
-        // collisions, case folding, registry collisions, unowned-file refusal).
+        // collisions, case folding, registry collisions, unowned-file refusal)
+        // and refuse a directory other users can write to.
         let bin_dir = wrapper_path
             .as_path()
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        if let Err(e) =
+        let destination =
             wrapper_helper::resolve_wrapper_destination(&bin_dir, &request.name, registry)
-        {
+                .and_then(|_| wrapper_helper::check_wrapper_dir(&bin_dir));
+        if let Err(e) = destination {
             conflicts.push(Conflict {
                 code: "wrapper_destination".to_owned(),
                 message: format!("wrapper destination {wp_str} rejected: {e}"),
@@ -9494,6 +9496,69 @@ mod tests {
             .mode();
         assert_eq!(settings_mode & 0o777, 0o640);
         drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// A launcher is never written into a directory other users can write
+    /// to: the preview names the conflict and the create leaves nothing there.
+    #[cfg(unix)]
+    #[test]
+    fn create_mirrored_refuses_a_wrapper_directory_others_can_write_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = unique_temp("mirror_open_bin");
+        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
+        let registry_path = tmp.join("registry.json");
+        let adapter = make_adapter("claude-code");
+        let source_root = tmp.join("source_claude");
+        std::fs::create_dir_all(&source_root).unwrap();
+        std::fs::write(source_root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let target_root = tmp.join("target_work");
+        let wrapper_path = WrapperPath::new(&bin.join("work").to_string_lossy()).unwrap();
+        let request = CreateRequest {
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source_root).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: Some(wrapper_path.clone()),
+            target_root: Some(AbsolutePath::from_path(&target_root).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+        let set_mode = |mode| {
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o777);
+        let registry = Registry::load(&registry_path).unwrap();
+        let preview = preview_create_mirrored(&request, &registry, &adapter).unwrap();
+        let refused: Vec<&str> = preview
+            .conflicts
+            .iter()
+            .filter(|c| c.code == "wrapper_destination")
+            .map(|c| c.message.as_str())
+            .collect();
+        assert_eq!(refused.len(), 1, "{:?}", preview.conflicts);
+        assert!(
+            refused[0].contains(&bin.display().to_string()) && refused[0].contains("777"),
+            "{}",
+            refused[0]
+        );
+
+        let err = create_mirrored(&request, &registry_path, &adapter).unwrap_err();
+        assert!(err.to_string().contains("wrapper_destination"), "{err}");
+        assert!(
+            !wrapper_path.as_path().exists(),
+            "no launcher may land there"
+        );
+        assert!(!target_root.exists(), "no instance may be created");
+
+        set_mode(0o755);
+        let result = create_mirrored(&request, &registry_path, &adapter).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        assert!(wrapper_path.as_path().exists());
     }
 
     /// INS-04 step 4 end to end: adapter-declared shared assets are installed

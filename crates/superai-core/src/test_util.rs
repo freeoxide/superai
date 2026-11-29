@@ -50,6 +50,31 @@ pub(crate) fn tmp_abs_str(prefix: &str) -> String {
     native.to_string_lossy().into_owned()
 }
 
+/// A fixture directory deleted when dropped, even after a panicked test. Its
+/// own mode goes back to 0755 first, so a failed cleanup leaves no
+/// world-writable directory behind under the temp dir.
+pub(crate) struct RemovedOnDrop(pub(crate) PathBuf);
+
+impl Drop for RemovedOnDrop {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) =
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755))
+            {
+                eprintln!(
+                    "superai-core: chmod back failed for {}: {e}",
+                    self.0.display()
+                );
+            }
+        }
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("superai-core: cleanup failed for {}: {e}", self.0.display());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

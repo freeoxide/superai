@@ -266,6 +266,19 @@ pub fn plan_wrapper_for_instance(instance: &Instance, plan: Option<WrapperPlan>)
     wrapper_plan
 }
 
+/// Refuse a wrapper directory other users can write to: a name planted
+/// there would run as the launcher. One not created yet raises nothing.
+pub(crate) fn check_wrapper_dir(dir: &Path) -> Result<()> {
+    match superai_config::permissions::check_dir_not_world_writable(dir) {
+        Err(superai_config::ConfigError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(())
+        }
+        other => other.map_err(CoreError::Config),
+    }
+}
+
 /// Write atomically (executable on unix). WRP-08: a file that is not a
 /// superai-owned wrapper is refused, never overwritten; owned files back up.
 pub fn write_wrapper(path: &WrapperPath, content: &str) -> Result<String> {
@@ -279,7 +292,7 @@ pub fn write_wrapper(path: &WrapperPath, content: &str) -> Result<String> {
                 source: e,
             })
         })?;
-        superai_config::permissions::check_dir_not_world_writable(parent)?;
+        check_wrapper_dir(parent)?;
     }
     if target.exists() {
         let meta = std::fs::symlink_metadata(target).map_err(|e| CoreError::Validation {
@@ -1720,12 +1733,13 @@ mod tests {
     }
 
     /// A wrapper directory other users can write to is refused before any
-    /// backup or byte lands in it; an owner-only one writes as before.
+    /// backup or byte lands in it; at 0755 it writes as before.
     #[cfg(unix)]
     #[test]
     fn write_wrapper_refuses_a_directory_others_can_write_to() {
         use std::os::unix::fs::PermissionsExt;
         let dir = crate::test_util::temp_dir_unique("wrapper-world-writable");
+        let _remove = crate::test_util::RemovedOnDrop(dir.clone());
         let target = dir.join("work");
         let wrapper_path = WrapperPath::new(&target.to_string_lossy()).unwrap();
         let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-open"));

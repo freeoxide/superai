@@ -834,6 +834,9 @@ pub fn apply_update_with_catalog_digests(
         && let Some(wrapper_ref) = &fresh_instance.wrapper
     {
         let wrapper_path = wrapper_ref.path.as_path().to_path_buf();
+        if let Some(wrapper_dir) = wrapper_path.parent() {
+            crate::wrapper::check_wrapper_dir(wrapper_dir)?;
+        }
         let temp_instance = fresh_instance.clone();
         let plan = adapter.plan_wrapper(&temp_instance).unwrap_or_else(|_| {
             let mut p = crate::adapter::WrapperPlan::new("wrapper for update");
@@ -1574,6 +1577,109 @@ mod tests {
         );
         assert!(!preview.capability_changes.added.is_empty());
         assert!(!preview.capability_changes.changed.is_empty());
+    }
+
+    /// A launcher the template changes is not regenerated into a directory
+    /// other users can write to, and nothing else of the update lands either.
+    #[cfg(unix)]
+    #[test]
+    fn apply_refuses_to_regenerate_a_wrapper_into_a_directory_others_can_write_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::test_util::temp_dir_unique("tpl-update-open-bin");
+        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
+        let registry_path = tmp.join("instances.json");
+        let config_root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let config_path = config_root.join("settings.json");
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let launcher = bin.join("work");
+        std::fs::write(&launcher, "#!/bin/sh\n# earlier launcher\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let mut base_tmpl = minimal_template("1.1.0", vec![patch("key:model", json!("glm-4"))]);
+        base_tmpl
+            .wrapper_env
+            .insert("FOO".to_owned(), "bar".to_owned());
+        let mut new_tmpl = minimal_template("1.2.0", vec![patch("key:model", json!("glm-4.5"))]);
+        new_tmpl.digest = "b".repeat(64);
+        new_tmpl
+            .wrapper_env
+            .insert("FOO".to_owned(), "baz".to_owned());
+        let base_bytes = serde_json::to_vec(&base_tmpl).unwrap();
+        let new_bytes = serde_json::to_vec(&new_tmpl).unwrap();
+
+        let instance = Instance {
+            id: crate::ids::InstanceId::new("test-instance-open-bin").unwrap(),
+            name: crate::ids::InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            config_root: AbsolutePath::from_path(&config_root).unwrap(),
+            binary: None,
+            wrapper: Some(crate::instance::WrapperRef {
+                path: crate::paths::WrapperPath::from_path(&launcher).unwrap(),
+                command_name: crate::ids::InstanceName::new("work").unwrap(),
+                generator_version: crate::wrapper::GENERATOR_VERSION.to_owned(),
+                content_digest: "abc".to_owned(),
+            }),
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: Some(TemplateRef {
+                name: TemplateId::new("claude-glm").unwrap(),
+                version: TemplateVersion::new("1.1.0").unwrap(),
+            }),
+            created_at: "2026-08-26T00:00:00Z".to_owned(),
+            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+        };
+        let mut registry = Registry::default();
+        registry.insert(instance.clone()).unwrap();
+        registry.store(&registry_path).unwrap();
+        let config_before = "{\n  \"model\": \"glm-4\"\n}\n";
+        std::fs::write(&config_path, config_before).unwrap();
+        let launcher_before = std::fs::read(&launcher).unwrap();
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let apply = || {
+            apply_update(
+                &instance,
+                &registry_path,
+                &base_tmpl,
+                &new_tmpl,
+                &base_bytes,
+                &new_bytes,
+                &adapter,
+            )
+        };
+
+        let err = apply().unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir {
+                    path,
+                    mode: 0o777
+                }) if *path == bin
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_eq!(std::fs::read(&launcher).unwrap(), launcher_before);
+        let stored = Registry::load(&registry_path).unwrap();
+        let kept = stored.get_by_id("test-instance-open-bin").unwrap();
+        assert_eq!(kept, &instance);
+
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        apply().unwrap();
+        let config_after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(config_after["model"], json!("glm-4.5"));
+        let launcher_after = std::fs::read_to_string(&launcher).unwrap();
+        assert!(
+            launcher_after.contains("export FOO='baz'"),
+            "{launcher_after}"
+        );
     }
 
     #[test]

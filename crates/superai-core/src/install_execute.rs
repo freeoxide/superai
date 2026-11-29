@@ -189,6 +189,26 @@ fn receipt_path(home: &Path, harness: &str, method: &InstallMethodKind) -> PathB
     receipts_root(home).join(format!("{harness}-{}.json", method_id(method)))
 }
 
+/// Create the receipts directory when missing with at most 0755 bits, so no
+/// umask makes it writable by other users, then refuse one that is.
+fn ensure_receipts_dir(home: &Path) -> Result<(), CoreError> {
+    let root = receipts_root(home);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(&root).map_err(|e| CoreError::InvalidPath {
+        kind: "install_receipts".to_owned(),
+        value: root.display().to_string(),
+        reason: format!("cannot create receipts dir: {e}"),
+    })?;
+    superai_config::permissions::check_dir_not_world_writable(&root)?;
+    Ok(())
+}
+
 /// Persist a verified receipt for an explicit `(harness, method)` key (PKG-06);
 /// called only after `verify_install` claimed a NEW install.
 pub fn persist_receipt(
@@ -197,15 +217,8 @@ pub fn persist_receipt(
     receipt: &InstallReceipt,
 ) -> Result<PathBuf, CoreError> {
     receipt.validate()?;
+    ensure_receipts_dir(home)?;
     let path = receipt_path(home, harness.as_str(), &receipt.method);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| CoreError::InvalidPath {
-            kind: "install_receipts".to_owned(),
-            value: parent.display().to_string(),
-            reason: format!("cannot create receipts dir: {e}"),
-        })?;
-        superai_config::permissions::check_dir_not_world_writable(parent)?;
-    }
     let bytes = serde_json::to_vec_pretty(receipt).map_err(|e| CoreError::Validation {
         field: "receipt".to_owned(),
         reason: format!("serialize receipt failed: {e}"),
@@ -231,15 +244,18 @@ fn read_receipts_dir(home: &Path) -> Result<Option<std::fs::ReadDir>, CoreError>
     };
     match superai_config::permissions::check_dir_not_world_writable(&root) {
         Ok(()) => {}
+        // A missing directory is for the read below to report on every
+        // platform: off unix the check passes without looking.
         Err(superai_config::ConfigError::Io { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return Ok(None);
-        }
+            if source.kind() == std::io::ErrorKind::NotFound => {}
         Err(superai_config::ConfigError::Io { source, .. }) => return Err(unreadable(source)),
         Err(e) => return Err(CoreError::Config(e)),
     }
-    std::fs::read_dir(&root).map(Some).map_err(unreadable)
+    match std::fs::read_dir(&root) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(e)),
+    }
 }
 
 /// Load every persisted receipt under `home` (PKG-06); unparseable files are
@@ -684,6 +700,9 @@ fn execute_and_verify_with_bridge(
     }
 
     plan.command_preview.validate()?;
+    // Refused before the package manager runs: no receipt could be recorded
+    // afterwards, and the binary would stay installed and unowned.
+    ensure_receipts_dir(home)?;
     run_install(entry, plan, requested, redact, bridge)?;
 
     let receipt = verify_install(&harness, requested, &plan.method, &pre, detect_opts)?;
@@ -2696,7 +2715,7 @@ mod tests {
     }
 
     /// A receipts directory other users can write to is refused on the write
-    /// side and the read side; an owner-only one behaves as before.
+    /// side and the read side; at 0755 it behaves as before.
     #[cfg(unix)]
     #[test]
     fn world_writable_receipts_dir_is_refused_on_write_and_read() {
@@ -2709,6 +2728,7 @@ mod tests {
             )
         }
         let home = make_temp_dir("home-receipt-world-writable");
+        let _remove = crate::test_util::RemovedOnDrop(home.clone());
         let receipts = receipts_root(&home);
         fs::create_dir_all(&receipts).unwrap();
         let harness = HarnessId::new("codex-cli").unwrap();
@@ -2754,8 +2774,61 @@ mod tests {
         );
         assert_eq!(load_receipts(&home).unwrap(), vec![receipt.clone()]);
         assert_eq!(persist_receipt(&home, &harness, &receipt).unwrap(), file);
+    }
 
-        drop(fs::remove_dir_all(&home));
+    /// A world-writable receipts directory is refused before the install
+    /// command runs, so no binary is left installed without a receipt.
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_receipts_dir_refuses_before_the_install_runs() {
+        let opts_for = |tmp: &Path, home: &Path| DetectOptions {
+            path_dirs: Some(vec![tmp.to_path_buf()]),
+            home_dir: Some(home.to_path_buf()),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+        let tmp = make_temp_dir("receipt-refuse-early");
+        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
+        let home = make_temp_dir("home-receipt-refuse-early");
+        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
+        let receipts = receipts_root(&home);
+        fs::create_dir_all(&receipts).unwrap();
+        fs::set_permissions(&receipts, fs::Permissions::from_mode(0o777)).unwrap();
+        let marker = tmp.join("ran-marker");
+        let plan = marker_plan(&tmp, &write_marker_prog(&tmp));
+
+        let err = execute_and_verify(&plan, &opts_for(&tmp, &home), false, &home).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir { path, .. })
+                    if *path == receipts
+            ),
+            "{err:?}"
+        );
+        assert!(!marker.exists(), "the install command must not run");
+        assert!(!tmp.join("claude").exists(), "no binary may be installed");
+
+        // A fresh home gets a receipts directory that no umask opens up, and
+        // the install is recorded in it.
+        let tmp = make_temp_dir("receipt-fresh");
+        let _remove_fresh_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
+        let home = make_temp_dir("home-receipt-fresh");
+        let _remove_fresh_home = crate::test_util::RemovedOnDrop(home.clone());
+        let plan = marker_plan(&tmp, &write_marker_prog(&tmp));
+
+        let receipt = execute_and_verify(&plan, &opts_for(&tmp, &home), false, &home).unwrap();
+        assert!(receipt.is_some(), "the install must be recorded");
+        assert_eq!(load_receipts(&home).unwrap().len(), 1);
+        let mode = fs::metadata(receipts_root(&home))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o022, 0, "receipts dir mode {mode:o}");
     }
 
     #[test]
