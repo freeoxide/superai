@@ -2710,28 +2710,29 @@ pub fn commit_provider_change(
         kind,
         options,
     )?;
-    // The record is a second file, outside the transaction: without it the
-    // write goes back, so an error here always means nothing was applied.
-    let recorded = recorded_provider(change).map(|provider| {
-        crate::provider_writes::record(
-            instance,
-            provider,
-            &surface.id,
-            &path,
-            &ops,
-            written.backups(),
-        )
+    // The record is a second file, outside the transaction: when it cannot be
+    // written the write goes back where the file still holds it; the error says which stands.
+    let removed = match change {
+        ProviderChange::RemoveProvider { provider_id, .. } => Some(*provider_id),
+        _ => None,
+    };
+    // One write to the record carries what the change wrote and what a removal
+    // takes away, under the provider its default went to or else the removed one.
+    let writer = recorded_provider(change).or(removed);
+    let backup = written
+        .backups()
+        .iter()
+        .find(|entry| entry.original_path == path);
+    let recorded = writer.map(|writer| {
+        crate::provider_writes::record(instance, writer, &surface.id, backup, &ops, |write| {
+            removed.is_some_and(|removed| write.provider.eq_ignore_ascii_case(removed.as_str()))
+        })
     });
     if let Some(Err(error)) = recorded {
-        let what = format!("provider change to `{}`", surface.id);
-        return Err(written.unrecorded(&path, &what, error));
-    }
-    if let ProviderChange::RemoveProvider { provider_id, .. } = change
-        && let Err(error) = crate::provider_writes::forget(instance, |write| {
-            write.provider.eq_ignore_ascii_case(provider_id.as_str())
-        })
-    {
-        let what = format!("removal of provider `{provider_id}` on `{}`", surface.id);
+        let what = match removed {
+            Some(removed) => format!("removal of provider `{removed}` on `{}`", surface.id),
+            None => format!("provider change to `{}`", surface.id),
+        };
         return Err(written.unrecorded(&path, &what, error));
     }
     Ok(ProviderChangeOutcome {
@@ -7922,6 +7923,27 @@ wire_api = "chat"
         superai_config::backup::list_backups(file).unwrap().len()
     }
 
+    /// How many backups of the write record sit beside it: one per write to it.
+    fn record_backups(instance: &Instance) -> usize {
+        std::fs::read_dir(
+            instance
+                .config_root
+                .as_path()
+                .join(crate::provider_writes::PROVIDER_WRITES_FILE)
+                .parent()
+                .unwrap(),
+        )
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("provider-writes.json.bak.")
+        })
+        .count()
+    }
+
     /// Why an unwire that would change nothing is refused, after checking it
     /// plans no write and carries no warning of its own.
     fn refusal(preview: &ProviderChangePreview) -> &str {
@@ -8283,6 +8305,7 @@ wire_api = "chat"
         let first = superai_config::backup::list_backups(&config)
             .unwrap()
             .remove(0);
+        let writes_before = record_backups(&instance);
         let next = universal_provider("next-prov");
         commit_provider_change(
             &instance,
@@ -8297,6 +8320,11 @@ wire_api = "chat"
 
         let record = record_of(&instance);
         assert_eq!(record["writes"].as_array().unwrap().len(), 1, "{record}");
+        assert_eq!(
+            record_backups(&instance),
+            writes_before + 1,
+            "the relabel and the drop were one write to the record"
+        );
         assert_eq!(record["writes"][0]["provider"], "next-prov");
         assert_eq!(record["writes"][0]["selector"], "model");
         assert_eq!(record["writes"][0]["backup"]["id"], first.id.as_str());

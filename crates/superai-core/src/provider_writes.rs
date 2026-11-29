@@ -1,7 +1,7 @@
 //! What a provider change replaced, selector by selector: the surface, the selector
 //! and the backup holding the file as it was before. No harness config value is here.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -225,24 +225,21 @@ fn store(instance: &Instance, record: &WriteRecord, seen: &Snapshot) -> Result<(
     Ok(())
 }
 
-/// Enter what `ops` wrote under `provider`, each selector once; an unchanged
-/// record is not written.
+/// Enter what `ops` wrote under `provider` and drop every entry `gone`
+/// accepts, in one write; an unchanged record is not written.
 pub(crate) fn record(
     instance: &Instance,
     provider: &ProviderId,
     surface: &str,
-    file: &Path,
+    backup: Option<&BackupEntry>,
     ops: &[EngineOperation],
-    backups: &[BackupEntry],
+    gone: impl Fn(&ProviderWrite) -> bool,
 ) -> Result<()> {
     let (mut record, seen) = load(instance)?;
-    let backup = backups
-        .iter()
-        .find(|entry| entry.original_path == file)
-        .map(|entry| ProviderWriteBackup {
-            id: entry.id.as_str().to_owned(),
-            digest: entry.digest.clone(),
-        });
+    let backup = backup.map(|entry| ProviderWriteBackup {
+        id: entry.id.as_str().to_owned(),
+        digest: entry.digest.clone(),
+    });
     let mut changed = false;
     for leaf in ops.iter().flat_map(leaves) {
         let recorded = record
@@ -273,6 +270,13 @@ pub(crate) fn record(
             }
         }
     }
+    // The drop runs after the entries, so a default handed to the next
+    // provider by `ops` is no longer the removed one's when it runs.
+    let before = record.writes.len();
+    record.writes.retain(|write| !gone(write));
+    if record.writes.len() != before {
+        changed = true;
+    }
     if changed {
         store(instance, &record, &seen)?;
     }
@@ -292,6 +296,8 @@ pub(crate) fn forget(instance: &Instance, gone: impl Fn(&ProviderWrite) -> bool)
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::ids::{HarnessId, InstanceId, InstanceName};
     use crate::paths::AbsolutePath;
@@ -366,8 +372,8 @@ mod tests {
             .count()
     }
 
-    fn enter(instance: &Instance, file: &Path, ops: &[EngineOperation], backups: &[BackupEntry]) {
-        record(instance, &glm(), "opencode.json", file, ops, backups).unwrap();
+    fn enter(instance: &Instance, ops: &[EngineOperation], backup: Option<&BackupEntry>) {
+        record(instance, &glm(), "opencode.json", backup, ops, |_| false).unwrap();
     }
 
     /// The record names the version, the instance and the writes, each naming the
@@ -386,7 +392,6 @@ mod tests {
         let backup = backup_of(&file);
         enter(
             &instance,
-            &file,
             &[
                 set_op("model", Value::String("glm/glm-4.5".to_owned())),
                 merge_op(
@@ -394,7 +399,7 @@ mod tests {
                     serde_json::json!({"apiKey": "{env:GLM_API_KEY}"}),
                 ),
             ],
-            std::slice::from_ref(&backup),
+            Some(&backup),
         );
 
         let text = std::fs::read_to_string(record_path(&instance)).unwrap();
@@ -463,7 +468,7 @@ mod tests {
                 .collect();
             merge_op("provider.glm", serde_json::json!({"models": table}))
         };
-        enter(&instance, &file, &[models(&["glm-4.5", "glm-4"])], &[]);
+        enter(&instance, &[models(&["glm-4.5", "glm-4"])], None);
         assert_eq!(loaded(&instance).writes[0].selector, "provider.glm.models");
         assert_eq!(loaded(&instance).writes[0].keys, ["glm-4.5", "glm-4"]);
         assert_eq!(
@@ -471,12 +476,10 @@ mod tests {
             serde_json::json!(["glm-4.5", "glm-4"])
         );
 
-        enter(
-            &instance,
-            &file,
-            &[models(&["glm-4", "glm-4v"])],
-            &[backup_of(&file)],
-        );
+        {
+            let later = backup_of(&file);
+            enter(&instance, &[models(&["glm-4", "glm-4v"])], Some(&later));
+        }
         let record = loaded(&instance);
         assert_eq!(record.writes.len(), 1, "{:?}", record.writes);
         assert_eq!(record.writes[0].keys, ["glm-4.5", "glm-4", "glm-4v"]);
@@ -493,18 +496,11 @@ mod tests {
         let file = instance.config_root.as_path().join("opencode.json");
         let op = set_op("model", Value::String("glm/glm-4.5".to_owned()));
         let first = backup_of(&file);
-        enter(
-            &instance,
-            &file,
-            std::slice::from_ref(&op),
-            std::slice::from_ref(&first),
-        );
-        enter(
-            &instance,
-            &file,
-            std::slice::from_ref(&op),
-            &[backup_of(&file)],
-        );
+        enter(&instance, std::slice::from_ref(&op), Some(&first));
+        {
+            let later = backup_of(&file);
+            enter(&instance, std::slice::from_ref(&op), Some(&later));
+        }
 
         let first_entry = loaded(&instance);
         assert_eq!(first_entry.writes.len(), 1, "{:?}", first_entry.writes);
@@ -517,13 +513,14 @@ mod tests {
             Some(first.id.as_str())
         );
 
+        let later = backup_of(&file);
         record(
             &instance,
             &ProviderId::new("other").unwrap(),
             "opencode.json",
-            &file,
+            Some(&later),
             std::slice::from_ref(&op),
-            &[backup_of(&file)],
+            |_| false,
         )
         .unwrap();
         let handed = loaded(&instance);
@@ -547,16 +544,14 @@ mod tests {
         let instance = instance_in(&dir, "again");
         let file = instance.config_root.as_path().join("opencode.json");
         let op = set_op("model", Value::String("glm/glm-4.5".to_owned()));
-        enter(&instance, &file, std::slice::from_ref(&op), &[]);
+        enter(&instance, std::slice::from_ref(&op), None);
         let before = std::fs::read(record_path(&instance)).unwrap();
         assert_eq!(record_backups(&instance), 0);
 
-        enter(
-            &instance,
-            &file,
-            std::slice::from_ref(&op),
-            &[backup_of(&file)],
-        );
+        {
+            let later = backup_of(&file);
+            enter(&instance, std::slice::from_ref(&op), Some(&later));
+        }
         assert_eq!(std::fs::read(record_path(&instance)).unwrap(), before);
         assert_eq!(record_backups(&instance), 0, "the record was written again");
         drop(std::fs::remove_dir_all(&dir));
@@ -567,12 +562,10 @@ mod tests {
     fn a_write_that_created_the_file_records_no_backup() {
         let dir = temp_dir_unique("provider-writes-created");
         let instance = instance_in(&dir, "created");
-        let file = instance.config_root.as_path().join("opencode.json");
         enter(
             &instance,
-            &file,
             &[set_op("model", Value::String("glm/glm-4.5".to_owned()))],
-            &[],
+            None,
         );
         let record = loaded(&instance);
         assert_eq!(record.writes.len(), 1);
@@ -586,12 +579,10 @@ mod tests {
     fn a_record_under_another_instance_reads_as_empty() {
         let dir = temp_dir_unique("provider-writes-mirror");
         let source = instance_in(&dir, "source");
-        let file = source.config_root.as_path().join("opencode.json");
         enter(
             &source,
-            &file,
             &[set_op("model", Value::String("glm/glm-4.5".to_owned()))],
-            &[],
+            None,
         );
         let mirror = instance_in(&dir, "mirror");
         std::fs::create_dir_all(record_path(&mirror).parent().unwrap()).unwrap();
@@ -644,18 +635,71 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// A removal hands the default on and drops the rest of the provider's
+    /// entries in one write, so the record never half-follows the file.
+    #[test]
+    fn a_removal_hands_the_default_on_and_drops_the_rest_in_one_write() {
+        let dir = temp_dir_unique("provider-writes-removal");
+        let instance = instance_in(&dir, "removal");
+        let pin = ProviderId::new("pin-prov").unwrap();
+        let next = ProviderId::new("next-prov").unwrap();
+        let model = set_op("model", Value::String("pin-prov/model-a".to_owned()));
+        let entry = set_op(
+            "provider.pin-prov.npm",
+            Value::String("@ai-sdk/openai".to_owned()),
+        );
+        record(
+            &instance,
+            &pin,
+            "opencode.json",
+            None,
+            std::slice::from_ref(&model),
+            |_| false,
+        )
+        .unwrap();
+        record(
+            &instance,
+            &pin,
+            "opencode.json",
+            None,
+            std::slice::from_ref(&entry),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(record_backups(&instance), 1);
+
+        let reassigned = set_op("model", Value::String("next-prov/model-a".to_owned()));
+        record(
+            &instance,
+            &next,
+            "opencode.json",
+            None,
+            std::slice::from_ref(&reassigned),
+            |write| write.provider == "pin-prov",
+        )
+        .unwrap();
+        let record = loaded(&instance);
+        assert_eq!(record.writes.len(), 1, "{:?}", record.writes);
+        assert_eq!(record.writes[0].selector, "model");
+        assert_eq!(record.writes[0].provider, "next-prov");
+        assert_eq!(
+            record_backups(&instance),
+            2,
+            "the relabel and the drop were one write"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// A record another writer changed between the read and the write is
     /// refused, not written over: a dropped entry could never be put back.
     #[test]
     fn a_record_changed_since_it_was_read_is_not_written_over() {
         let dir = temp_dir_unique("provider-writes-conflict");
         let instance = instance_in(&dir, "conflict");
-        let file = instance.config_root.as_path().join("opencode.json");
         enter(
             &instance,
-            &file,
             &[set_op("model", Value::String("glm/glm-4.5".to_owned()))],
-            &[],
+            None,
         );
         let (record, seen) = load(&instance).unwrap();
 
@@ -685,15 +729,13 @@ mod tests {
     fn forget_drops_the_entries_it_accepts_or_writes_nothing() {
         let dir = temp_dir_unique("provider-writes-forget");
         let instance = instance_in(&dir, "forget");
-        let file = instance.config_root.as_path().join("opencode.json");
         enter(
             &instance,
-            &file,
             &[
                 set_op("model", Value::String("glm/glm-4.5".to_owned())),
                 set_op("small_model", Value::String("glm/glm-4-air".to_owned())),
             ],
-            &[],
+            None,
         );
         let before = std::fs::read(record_path(&instance)).unwrap();
         forget(&instance, |write| write.provider == "other").unwrap();

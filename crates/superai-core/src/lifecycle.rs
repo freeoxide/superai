@@ -4119,8 +4119,8 @@ pub fn reconfigure_with_home(
         let taken = match committed {
             Ok(taken) => taken,
             Err(failure) => {
-                // First action failed: nothing applied, the typed error stands; a mid-list
-                // failure rolls the applied actions back.
+                // First action failed: nothing applied unless its error says the
+                // change stands; a mid-list failure rolls the applied actions back.
                 if order == 0 {
                     return Err(failure);
                 }
