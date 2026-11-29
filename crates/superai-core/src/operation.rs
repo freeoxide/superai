@@ -394,7 +394,8 @@ pub struct OperationPreview {
     pub actions: Vec<PlannedAction>,
     /// Redacted lexical and semantic diffs for each affected surface.
     pub diffs: Vec<RedactedDiff>,
-    /// Backups that will be created before first write.
+    /// Backups that will be created before first write, or that an unwire
+    /// reads to put values back.
     pub backups: Vec<BackupPlan>,
     /// Non-blocking warnings.
     pub warnings: Vec<Warning>,

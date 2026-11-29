@@ -1,12 +1,14 @@
 //! Provider → harness rendering, effective-provider inspection, and the
 //! provider lifecycle (PRV-03/05/08): config writes only, auth as names.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::Serialize;
 use serde_json::Value;
 
 use superai_config::ConfigError;
+use superai_config::backup::BackupEntry;
 use superai_config::document::{
     DocumentKind as EngineKind, DuplicateHandling, EditOperation, Operation as EngineOperation,
     RedactionPolicy, Selector,
@@ -18,6 +20,7 @@ use crate::error::{CoreError, Result};
 use crate::ids::ProviderId;
 use crate::instance::Instance;
 use crate::provider::{ApiKeySink, Protocol, ProviderDefinition};
+use crate::provider_writes::{ProviderWrite, ProviderWriteBackup};
 use crate::template::Template;
 
 /// A successful render: typed engine operations against one surface, plus
@@ -861,10 +864,20 @@ fn load_surface_value(path: &std::path::Path, kind: DocumentKind) -> Result<Opti
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
-    let parsed = match kind {
+    parse_surface_bytes(path, &bytes, kind)
+}
+
+/// The `bytes` of a `kind` document as a value; blank bytes and a kind with
+/// no codec read as `None`. A TOML parse message quotes the file's lines.
+fn parse_surface_bytes(
+    path: &std::path::Path,
+    bytes: &[u8],
+    kind: DocumentKind,
+) -> Result<Option<Value>> {
+    Ok(match kind {
         DocumentKind::Json => {
             Some(
-                serde_json::from_slice::<Value>(&bytes).map_err(|e| CoreError::Parse {
+                serde_json::from_slice::<Value>(bytes).map_err(|e| CoreError::Parse {
                     path: path.to_path_buf(),
                     kind: "json".to_owned(),
                     message: e.to_string(),
@@ -872,7 +885,7 @@ fn load_surface_value(path: &std::path::Path, kind: DocumentKind) -> Result<Opti
             )
         }
         DocumentKind::Jsonc => {
-            let text = std::str::from_utf8(&bytes).map_err(|e| CoreError::Parse {
+            let text = std::str::from_utf8(bytes).map_err(|e| CoreError::Parse {
                 path: path.to_path_buf(),
                 kind: "jsonc".to_owned(),
                 message: format!("invalid utf-8: {e}"),
@@ -892,7 +905,7 @@ fn load_surface_value(path: &std::path::Path, kind: DocumentKind) -> Result<Opti
         }
         DocumentKind::Yaml => {
             Some(
-                yaml_serde::from_slice::<Value>(&bytes).map_err(|e| CoreError::Parse {
+                yaml_serde::from_slice::<Value>(bytes).map_err(|e| CoreError::Parse {
                     path: path.to_path_buf(),
                     kind: "yaml".to_owned(),
                     message: e.to_string(),
@@ -900,7 +913,7 @@ fn load_surface_value(path: &std::path::Path, kind: DocumentKind) -> Result<Opti
             )
         }
         DocumentKind::Toml => {
-            let text = String::from_utf8_lossy(&bytes);
+            let text = String::from_utf8_lossy(bytes);
             let doc = text
                 .parse::<toml_edit::DocumentMut>()
                 .map_err(|e| CoreError::Parse {
@@ -911,8 +924,7 @@ fn load_surface_value(path: &std::path::Path, kind: DocumentKind) -> Result<Opti
             Some(crate::toml_convert::document_into_value(doc))
         }
         _ => None,
-    };
-    Ok(parsed)
+    })
 }
 
 fn normalize_endpoint_for_match(url: &str) -> String {
@@ -1207,6 +1219,9 @@ pub struct ProviderChangePreview {
     pub supported: bool,
     /// Reason when unsupported.
     pub unsupported_reason: Option<String>,
+    /// Backups the change reads to put values back; a change that only
+    /// writes takes its backups at the commit, so it plans none.
+    pub backups: Vec<crate::operation::BackupPlan>,
 }
 
 /// Outcome of a committed lifecycle change.
@@ -1218,6 +1233,8 @@ pub struct ProviderChangeOutcome {
     pub path: PathBuf,
     /// Warnings from the commit.
     pub warnings: Vec<String>,
+    /// Backups the commit took before it wrote.
+    pub backups: Vec<crate::operation::BackupRecord>,
 }
 
 /// The surface a change targets, resolved from the render strategy. Declared
@@ -2077,6 +2094,7 @@ pub fn preview_provider_change(
                     warnings: plan.warnings,
                     supported: true,
                     unsupported_reason: None,
+                    backups: Vec::new(),
                 },
                 Err(CoreError::UnsupportedOperation { reason, .. }) => ProviderChangePreview {
                     surface_id,
@@ -2086,6 +2104,7 @@ pub fn preview_provider_change(
                     warnings: Vec::new(),
                     supported: false,
                     unsupported_reason: Some(reason),
+                    backups: Vec::new(),
                 },
                 Err(other) => ProviderChangePreview {
                     surface_id,
@@ -2095,6 +2114,7 @@ pub fn preview_provider_change(
                     warnings: vec![other.to_string()],
                     supported: true,
                     unsupported_reason: None,
+                    backups: Vec::new(),
                 },
             }
         }
@@ -2106,6 +2126,7 @@ pub fn preview_provider_change(
             warnings: Vec::new(),
             supported: false,
             unsupported_reason: Some(reason),
+            backups: Vec::new(),
         },
         Err(other) => ProviderChangePreview {
             surface_id: "(none)".to_owned(),
@@ -2115,6 +2136,7 @@ pub fn preview_provider_change(
             warnings: vec![other.to_string()],
             supported: false,
             unsupported_reason: None,
+            backups: Vec::new(),
         },
     }
 }
@@ -2269,6 +2291,47 @@ fn merge_toml_leaves(
     Ok(())
 }
 
+/// The value engine refuses an operation whose `expected_old` the document
+/// no longer holds; `toml_edit` has no such gate, so the document as a value
+/// is checked here. Nothing of either value is printed.
+fn expect_unchanged_toml(doc: &toml_edit::DocumentMut, op: &EngineOperation) -> Result<()> {
+    let Some(expected) = &op.expected_old else {
+        return Ok(());
+    };
+    let Selector::Key(key) = op.selector() else {
+        return Ok(());
+    };
+    let value = crate::toml_convert::document_to_value(doc);
+    let current = value_at(&value, key);
+    let held = match (expected, current) {
+        (Some(expected), Some(current)) => expected == current,
+        (None, None) => true,
+        _ => false,
+    };
+    if held {
+        return Ok(());
+    }
+    let hides_key = matches!(
+        op.redaction_policy,
+        RedactionPolicy::RedactKey | RedactionPolicy::Full
+    );
+    let slot = |some: bool| if some { "[REDACTED]" } else { "(absent)" };
+    Err(CoreError::UnsupportedOperation {
+        harness: "toml".to_owned(),
+        operation: "provider_render".to_owned(),
+        reason: format!(
+            "`{}` was {} when the change was planned and is {} now; refusing the write",
+            if hides_key {
+                "[REDACTED]"
+            } else {
+                key.as_str()
+            },
+            slot(expected.is_some()),
+            slot(current.is_some()),
+        ),
+    })
+}
+
 /// Apply engine Set/Merge/Remove operations to a TOML document in place,
 /// preserving decor of untouched keys.
 fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) -> Result<()> {
@@ -2288,6 +2351,7 @@ fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) 
         })
         .collect();
     for op in ops {
+        expect_unchanged_toml(doc, op)?;
         match &op.kind {
             EditOperation::Set { selector, value } => {
                 let Selector::Key(key) = selector else {
@@ -2339,10 +2403,195 @@ fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) 
     Ok(())
 }
 
-/// Commit a lifecycle change (PRV-08): fresh read, owned-key edits, backup
-/// + atomic Transaction; JSONC with comments refuses the lossy write.
+/// The bytes `ops` leave `path` with, read fresh; TOML goes through
+/// `toml_edit` so decor survives. An absent file is a fresh document.
 #[expect(clippy::excessive_nesting, reason = "per-kind serialization branches")]
-#[expect(clippy::too_many_lines, reason = "strategy table is deliberate")]
+fn render_surface_bytes(
+    path: &std::path::Path,
+    kind: DocumentKind,
+    ops: &[EngineOperation],
+    harness: &str,
+) -> Result<Vec<u8>> {
+    match kind {
+        DocumentKind::Toml => {
+            let mut doc = load_toml_document(path)?;
+            apply_ops_to_toml(&mut doc, ops)?;
+            Ok(doc.to_string().into_bytes())
+        }
+        DocumentKind::Json | DocumentKind::Jsonc | DocumentKind::Yaml => {
+            // Absent file means a fresh document; a read error must not be
+            // silently rewritten, so it propagates.
+            let existing = match std::fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(source) => {
+                    return Err(CoreError::Config(ConfigError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    }));
+                }
+            };
+            let mut value = match kind {
+                DocumentKind::Json => {
+                    let bytes = existing.as_deref().unwrap_or_default();
+                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
+                        Value::Object(serde_json::Map::new())
+                    } else {
+                        serde_json::from_slice::<Value>(bytes).map_err(|e| CoreError::Parse {
+                            path: path.to_path_buf(),
+                            kind: "json".to_owned(),
+                            message: e.to_string(),
+                        })?
+                    }
+                }
+                DocumentKind::Jsonc => {
+                    let bytes = existing.as_deref().unwrap_or_default();
+                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
+                        Value::Object(serde_json::Map::new())
+                    } else {
+                        match serde_json::from_slice::<Value>(bytes) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                return Err(CoreError::Config(ConfigError::LossyWrite {
+                                    path: path.to_path_buf(),
+                                    format: "jsonc",
+                                }));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let bytes = existing.as_deref().unwrap_or_default();
+                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
+                        Value::Object(serde_json::Map::new())
+                    } else {
+                        yaml_serde::from_slice::<Value>(bytes).map_err(|e| CoreError::Parse {
+                            path: path.to_path_buf(),
+                            kind: "yaml".to_owned(),
+                            message: e.to_string(),
+                        })?
+                    }
+                }
+            };
+            if !value.is_object() {
+                return Err(CoreError::Parse {
+                    path: path.to_path_buf(),
+                    kind: match kind {
+                        DocumentKind::Yaml => "yaml".to_owned(),
+                        DocumentKind::Jsonc => "jsonc".to_owned(),
+                        _ => "json".to_owned(),
+                    },
+                    message: "document root is not an object; refusing the rewrite".to_owned(),
+                });
+            }
+            for op in ops {
+                superai_config::executor::apply_to_value(path, &mut value, op)
+                    .map_err(CoreError::Config)?;
+            }
+            if kind == DocumentKind::Yaml {
+                yaml_serde::to_string(&value)
+                    .map(String::into_bytes)
+                    .map_err(|e| CoreError::SchemaValidation {
+                        path: path.to_path_buf(),
+                        details: format!("yaml serialize failed: {e}"),
+                    })
+            } else {
+                let mut text = serde_json::to_string_pretty(&value).map_err(|e| {
+                    CoreError::SchemaValidation {
+                        path: path.to_path_buf(),
+                        details: format!("json serialize failed: {e}"),
+                    }
+                })?;
+                text.push('\n');
+                Ok(text.into_bytes())
+            }
+        }
+        _ => Err(CoreError::UnsupportedOperation {
+            harness: harness.to_owned(),
+            operation: "provider_lifecycle".to_owned(),
+            reason: format!("surface kind `{kind}` cannot carry provider entries"),
+        }),
+    }
+}
+
+/// One `Write` of `content` to `path` through a transaction, so prepare
+/// backs the file up before anything lands; the backups it took come back.
+fn write_surface(
+    prefix: &str,
+    instance: &Instance,
+    path: PathBuf,
+    content: Vec<u8>,
+    kind: DocumentKind,
+    options: &ProviderChangeOptions,
+) -> Result<Vec<BackupEntry>> {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let op_id = format!("{prefix}-{}-{millis}", instance.id.as_str());
+    let tx_op_id = superai_config::transaction::OperationId::new(&op_id).map_err(|e| {
+        CoreError::Validation {
+            field: "operation_id".to_owned(),
+            reason: format!("op id invalid: {e}"),
+        }
+    })?;
+    let mut transaction = Transaction::new(
+        tx_op_id,
+        vec![FileAction::Write {
+            path: path.clone(),
+            content,
+            kind: engine_kind_for(kind),
+        }],
+    );
+    if let Some(journal_root) = options.journal_root.as_ref() {
+        transaction = transaction.with_journal(journal_root.clone());
+    }
+    let outcome = transaction.execute().map_err(CoreError::Config)?;
+    if !outcome.success {
+        return Err(CoreError::Commit {
+            path,
+            reason: "provider change transaction failed; old content retained".to_owned(),
+        });
+    }
+    Ok(outcome
+        .commit
+        .map(|commit| commit.backups)
+        .unwrap_or_default())
+}
+
+/// The backups a commit took, as the operation result reports them.
+fn backup_records(backups: &[BackupEntry]) -> Result<Vec<crate::operation::BackupRecord>> {
+    backups
+        .iter()
+        .map(|entry| {
+            Ok(crate::operation::BackupRecord {
+                backup_id: crate::ids::BackupId::new(entry.id.as_str())?,
+                source_path: crate::paths::AbsolutePath::from_path(&entry.original_path)?,
+                backup_path: Some(crate::paths::AbsolutePath::from_path(&entry.backup_path)?),
+                digest_before: Some(entry.digest.clone()),
+                created: true,
+            })
+        })
+        .collect()
+}
+
+/// The provider a change's writes count under. A removal replaces nothing,
+/// but a default it reassigned to the next provider is that provider's write.
+fn recorded_provider<'a>(change: &ProviderChange<'a>) -> Option<&'a ProviderId> {
+    match change {
+        ProviderChange::AddOrUpdate { provider }
+        | ProviderChange::SwitchDefaultModel { provider, .. }
+        | ProviderChange::SyncModelList { provider } => Some(&provider.id),
+        ProviderChange::RemoveProvider { reassign_to, .. } => {
+            reassign_to.as_ref().map(|next| &next.id)
+        }
+    }
+}
+
+/// Commit a lifecycle change (PRV-08): fresh read, owned-key edits, a
+/// backup and an atomic Transaction; JSONC with comments refuses the lossy
+/// write. What the change replaced is recorded against the backup that
+/// holds it.
 pub fn commit_provider_change(
     instance: &Instance,
     adapter: &dyn Adapter,
@@ -2363,142 +2612,467 @@ pub fn commit_provider_change(
         });
     }
     let path = instance.config_root.as_path().join(&surface.id);
-    let new_bytes = match kind {
-        DocumentKind::Toml => {
-            let mut doc = load_toml_document(&path)?;
-            apply_ops_to_toml(&mut doc, &ops)?;
-            doc.to_string().into_bytes()
-        }
-        DocumentKind::Json | DocumentKind::Jsonc | DocumentKind::Yaml => {
-            // Absent file means a fresh document; a read error must not be
-            // silently rewritten, so it propagates.
-            let existing = match std::fs::read(&path) {
-                Ok(bytes) => Some(bytes),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => {
-                    return Err(CoreError::Config(ConfigError::Io { path, source: e }));
-                }
-            };
-            let mut value = match kind {
-                DocumentKind::Json => {
-                    let bytes = existing.as_deref().unwrap_or_default();
-                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
-                        Value::Object(serde_json::Map::new())
-                    } else {
-                        serde_json::from_slice::<Value>(bytes).map_err(|e| CoreError::Parse {
-                            path: path.clone(),
-                            kind: "json".to_owned(),
-                            message: e.to_string(),
-                        })?
-                    }
-                }
-                DocumentKind::Jsonc => {
-                    let bytes = existing.as_deref().unwrap_or_default();
-                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
-                        Value::Object(serde_json::Map::new())
-                    } else {
-                        match serde_json::from_slice::<Value>(bytes) {
-                            Ok(value) => value,
-                            Err(_) => {
-                                return Err(CoreError::Config(ConfigError::LossyWrite {
-                                    path: path.clone(),
-                                    format: "jsonc",
-                                }));
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    let bytes = existing.as_deref().unwrap_or_default();
-                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
-                        Value::Object(serde_json::Map::new())
-                    } else {
-                        yaml_serde::from_slice::<Value>(bytes).map_err(|e| CoreError::Parse {
-                            path: path.clone(),
-                            kind: "yaml".to_owned(),
-                            message: e.to_string(),
-                        })?
-                    }
-                }
-            };
-            if !value.is_object() {
-                return Err(CoreError::Parse {
-                    path: path.clone(),
-                    kind: match kind {
-                        DocumentKind::Yaml => "yaml".to_owned(),
-                        DocumentKind::Jsonc => "jsonc".to_owned(),
-                        _ => "json".to_owned(),
-                    },
-                    message: "document root is not an object; refusing the rewrite".to_owned(),
-                });
-            }
-            for op in &ops {
-                superai_config::executor::apply_to_value(&path, &mut value, op)
-                    .map_err(CoreError::Config)?;
-            }
-            if kind == DocumentKind::Yaml {
-                yaml_serde::to_string(&value)
-                    .map_err(|e| CoreError::SchemaValidation {
-                        path: path.clone(),
-                        details: format!("yaml serialize failed: {e}"),
-                    })?
-                    .into_bytes()
-            } else {
-                let mut text = serde_json::to_string_pretty(&value).map_err(|e| {
-                    CoreError::SchemaValidation {
-                        path: path.clone(),
-                        details: format!("json serialize failed: {e}"),
-                    }
-                })?;
-                text.push('\n');
-                text.into_bytes()
-            }
-        }
-        _ => {
-            return Err(CoreError::UnsupportedOperation {
-                harness: adapter.id().to_string(),
-                operation: "provider_lifecycle".to_owned(),
-                reason: format!("surface kind `{kind}` cannot carry provider entries"),
-            });
-        }
+    let new_bytes = render_surface_bytes(&path, kind, &ops, adapter.id().as_str())?;
+    let backups = write_surface(
+        "provider-change",
+        instance,
+        path.clone(),
+        new_bytes,
+        kind,
+        options,
+    )?;
+    // The record is a second file, outside the transaction: when it fails
+    // the change stands, and the error says so instead of "nothing happened".
+    let unrecorded = |reason: String| CoreError::Commit {
+        path: path.clone(),
+        reason,
     };
-
-    let op_id_str = format!(
-        "provider-change-{}-{}",
-        instance.id.as_str(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or_default()
-    );
-    let tx_op_id = superai_config::transaction::OperationId::new(&op_id_str).map_err(|e| {
-        CoreError::Validation {
-            field: "operation_id".to_owned(),
-            reason: format!("op id invalid: {e}"),
-        }
-    })?;
-    let mut transaction = Transaction::new(
-        tx_op_id,
-        vec![FileAction::Write {
-            path: path.clone(),
-            content: new_bytes,
-            kind: engine_kind_for(kind),
-        }],
-    );
-    if let Some(journal_root) = options.journal_root.as_ref() {
-        transaction = transaction.with_journal(journal_root.clone());
+    if let Some(provider) = recorded_provider(change)
+        && let Err(error) =
+            crate::provider_writes::record(instance, provider, &surface.id, &path, &ops, &backups)
+    {
+        return Err(unrecorded(format!(
+            "the provider change is applied to `{}`; what it replaced is not recorded ({error}), so unwire cannot put it back",
+            surface.id
+        )));
     }
-    let outcome = transaction.execute().map_err(CoreError::Config)?;
-    if !outcome.success {
-        return Err(CoreError::Commit {
-            path,
-            reason: "provider change transaction failed; old content retained".to_owned(),
-        });
+    if let ProviderChange::RemoveProvider { provider_id, .. } = change
+        && let Err(error) = crate::provider_writes::forget(instance, |write| {
+            write.provider.eq_ignore_ascii_case(provider_id.as_str())
+        })
+    {
+        return Err(unrecorded(format!(
+            "the removal of provider `{provider_id}` is applied to `{}`; the write record still lists it ({error})",
+            surface.id
+        )));
     }
     Ok(ProviderChangeOutcome {
         applied: diff.lines,
         path,
         warnings,
+        backups: backup_records(&backups)?,
+    })
+}
+
+/// A recorded backup: the file as it was before the write, or why it
+/// cannot be read. The document lives only until the transaction lands.
+enum BackedUp {
+    Before {
+        entry: BackupEntry,
+        document: Box<Value>,
+    },
+    Unusable(String),
+}
+
+/// The file as a recorded backup holds it, or why not. The catalog hashes
+/// whatever is on disk now, so only the digest the record kept tells a
+/// changed backup from the real one. A parser message is dropped: a TOML
+/// one quotes the file's lines.
+fn read_backup(
+    path: &std::path::Path,
+    kind: DocumentKind,
+    recorded: &ProviderWriteBackup,
+) -> BackedUp {
+    let unusable = |reason: &str| BackedUp::Unusable(reason.to_owned());
+    let id = superai_config::backup::BackupId::new(recorded.id.as_str());
+    let entry = match superai_config::backup::find_backup_by_id(path, &id) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return unusable("is gone"),
+        Err(_) => return unusable("cannot be listed"),
+    };
+    let Ok(bytes) = std::fs::read(&entry.backup_path) else {
+        return unusable("cannot be read");
+    };
+    let held = superai_config::snapshot::snapshot_with_bytes(&entry.backup_path, &bytes).digest;
+    if held.as_deref() != Some(recorded.digest.as_str()) {
+        return unusable("no longer holds the bytes it was taken from");
+    }
+    let document = match parse_surface_bytes(&entry.backup_path, &bytes, kind) {
+        Ok(document) => document.unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+        Err(_) => return unusable(&format!("does not parse as {kind}")),
+    };
+    BackedUp::Before {
+        entry,
+        document: Box::new(document),
+    }
+}
+
+/// The proper dotted prefixes of `selector`, shortest first.
+fn ancestors(selector: &str) -> impl Iterator<Item = &str> {
+    selector
+        .match_indices('.')
+        .map(|(at, _)| selector.get(..at).unwrap_or_default())
+}
+
+/// The surface document while an unwire is planned: what each recorded
+/// write goes back to, applied in memory so the next write sees it. The
+/// values come from backups and never leave but through the transaction.
+/// Each operation carries what the surface held when it was planned, so the
+/// commit refuses once a user's edit changed that.
+struct Restore {
+    path: PathBuf,
+    owned_keys: Vec<String>,
+    working: Value,
+    ops: Vec<EngineOperation>,
+    diff: EditLines,
+}
+
+impl Restore {
+    fn apply(&mut self, op: EngineOperation) -> Result<()> {
+        superai_config::executor::apply_to_value(&self.path, &mut self.working, &op)
+            .map_err(CoreError::Config)?;
+        self.ops.push(op);
+        Ok(())
+    }
+
+    /// The leaf at `selector` as `before` held it: set, or removed when it
+    /// was not there. `false` when nothing on the surface is left to put it
+    /// into, so an entry the user took away whole stays away.
+    fn leaf(&mut self, selector: &str, before: &Value) -> Result<bool> {
+        let parent = selector.rsplit_once('.').map_or("", |(parent, _)| parent);
+        let held = if parent.is_empty() {
+            Some(&self.working)
+        } else {
+            value_at(&self.working, parent)
+        };
+        if !held.is_some_and(Value::is_object) {
+            return Ok(false);
+        }
+        let now = value_at(&self.working, selector).cloned();
+        match value_at(before, selector) {
+            Some(old) => {
+                let op = set_op(selector, old.clone(), self.owned_keys.clone())
+                    .with_expected_old(now.clone())
+                    .with_redaction_policy(RedactionPolicy::Full);
+                self.diff.changed(selector, now.as_ref(), old);
+                self.apply(op)?;
+            }
+            None => {
+                if let Some(current) = &now {
+                    self.diff.removed(selector, Some(current));
+                    let op = remove_op(selector, self.owned_keys.clone())
+                        .with_expected_old(now.clone())
+                        .with_redaction_policy(RedactionPolicy::Full);
+                    self.apply(op)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The item `key`=`value` of the array at `selector`: replaced by the
+    /// one `before` held, appended when the surface lacks it, or dropped
+    /// when `before` had none. `false` when the surface holds no array there.
+    fn item(&mut self, selector: &str, key: &str, value: &str, before: &Value) -> Result<bool> {
+        let Some(Value::Array(items)) = value_at(&self.working, selector) else {
+            return Ok(false);
+        };
+        let identifies = |item: &Value| item.get(key).and_then(Value::as_str) == Some(value);
+        let was = value_at(before, selector)
+            .and_then(Value::as_array)
+            .and_then(|old| old.iter().find(|item| identifies(item)));
+        let at = items.iter().position(identifies);
+        let expected = Some(Value::Array(items.clone()));
+        let mut rebuilt = items.clone();
+        let line = match (was.cloned(), at) {
+            (_, Some(at)) if was == items.get(at) => return Ok(true),
+            (Some(old), Some(at)) => {
+                if let Some(slot) = rebuilt.get_mut(at) {
+                    *slot = old;
+                }
+                "(present) -> (put back)"
+            }
+            (Some(old), None) => {
+                rebuilt.push(old);
+                "(absent) -> (put back)"
+            }
+            (None, Some(at)) => {
+                rebuilt.remove(at);
+                "(present) -> (dropped)"
+            }
+            (None, None) => return Ok(true),
+        };
+        let op = set_op(selector, Value::Array(rebuilt), self.owned_keys.clone())
+            .with_expected_old(expected)
+            .with_redaction_policy(RedactionPolicy::Full);
+        self.diff
+            .lines
+            .push(format!("{selector}[{key}={value}]: {line}"));
+        self.apply(op)?;
+        Ok(true)
+    }
+
+    /// Take away what the writes created and putting their leaves back left
+    /// empty: an ancestor `before` never held, or an emptied array.
+    fn prune(&mut self, emptied: &[String]) -> Result<()> {
+        let mut paths: Vec<&str> = emptied.iter().map(String::as_str).collect();
+        paths.sort_unstable_by_key(|path| (std::cmp::Reverse(ancestors(path).count()), *path));
+        paths.dedup();
+        for path in paths {
+            let left = value_at(&self.working, path).cloned();
+            let empty = matches!(
+                left,
+                Some(Value::Object(ref left)) if left.is_empty()
+            ) || matches!(left, Some(Value::Array(ref left)) if left.is_empty());
+            if !empty {
+                continue;
+            }
+            self.diff.lines.push(format!("{path}: (removed)"));
+            let op = remove_op(path, self.owned_keys.clone())
+                .with_expected_old(left)
+                .with_redaction_policy(RedactionPolicy::Full);
+            self.apply(op)?;
+        }
+        Ok(())
+    }
+}
+
+struct UnwirePlan {
+    ops: Vec<EngineOperation>,
+    diff: EditLines,
+    warnings: Vec<String>,
+    surface_id: String,
+    kind: DocumentKind,
+    path: PathBuf,
+    backups: Vec<crate::operation::BackupPlan>,
+    restored: Vec<ProviderWrite>,
+}
+
+/// Plan the unwire of `provider`: each selector its recorded writes touched
+/// goes back to what the backup holds, read now. A write with no usable
+/// backup, or nothing left on the surface to put it back into, is reported
+/// and stays recorded.
+#[expect(clippy::too_many_lines, reason = "one pass over the recorded writes")]
+fn plan_unwire(
+    instance: &Instance,
+    adapter: &dyn Adapter,
+    provider_id: &ProviderId,
+) -> Result<UnwirePlan> {
+    if let Some(reason) = declared_support_reason(adapter) {
+        return Err(CoreError::UnsupportedOperation {
+            harness: adapter.id().to_string(),
+            operation: CONFIGURE_PROVIDER.to_owned(),
+            reason,
+        });
+    }
+    let record = crate::provider_writes::load(instance)?;
+    let writes: Vec<&ProviderWrite> = record
+        .writes
+        .iter()
+        .filter(|write| write.provider.eq_ignore_ascii_case(provider_id.as_str()))
+        .collect();
+    let Some(first) = writes.first() else {
+        return Err(CoreError::Validation {
+            field: "provider".to_owned(),
+            reason: format!(
+                "provider `{provider_id}` has no recorded write on this instance; nothing to put back"
+            ),
+        });
+    };
+    let surfaces = adapter.config_surfaces();
+    let surface = surfaces
+        .iter()
+        .find(|candidate| {
+            candidate.id == first.surface
+                && is_writable(candidate)
+                && !candidate.owned_selectors.is_empty()
+        })
+        .ok_or_else(|| CoreError::UnsupportedOperation {
+            harness: adapter.id().to_string(),
+            operation: "unwire_provider".to_owned(),
+            reason: format!(
+                "provider `{provider_id}` is recorded on `{}`, which the harness declares no writable selector for",
+                first.surface
+            ),
+        })?;
+    let path = instance.config_root.as_path().join(&surface.id);
+    let current =
+        load_surface_value(&path, surface.kind)?.unwrap_or(Value::Object(serde_json::Map::new()));
+    let mut plan = UnwirePlan {
+        ops: Vec::new(),
+        diff: EditLines::default(),
+        warnings: Vec::new(),
+        surface_id: surface.id.clone(),
+        kind: surface.kind,
+        path: path.clone(),
+        backups: Vec::new(),
+        restored: Vec::new(),
+    };
+    let mut sources: HashMap<ProviderWriteBackup, BackedUp> = HashMap::new();
+    let mut emptied: Vec<String> = Vec::new();
+    let mut restore = Restore {
+        path,
+        owned_keys: surface.owned_selectors.clone(),
+        working: current,
+        ops: Vec::new(),
+        diff: EditLines::default(),
+    };
+
+    for write in writes {
+        let selector = write.selector.as_str();
+        if write.surface != surface.id {
+            plan.warnings.push(format!(
+                "`{selector}`: recorded on `{}`, unwire reads `{}`; left as it is",
+                write.surface, surface.id
+            ));
+            continue;
+        }
+        let identity = write.identity();
+        let Some(recorded) = write.backup.as_ref() else {
+            plan.warnings.push(format!(
+                "`{selector}`: no backup holds `{}` as it was before superai wrote it; left as it is",
+                surface.id
+            ));
+            continue;
+        };
+        // Each backup is read and digest-checked once, whichever of its
+        // entries comes first.
+        let source = sources
+            .entry(recorded.clone())
+            .or_insert_with(|| read_backup(&restore.path, surface.kind, recorded));
+        let (entry, before) = match source {
+            BackedUp::Before { entry, document } => (&*entry, &**document),
+            BackedUp::Unusable(reason) => {
+                plan.warnings.push(format!(
+                    "`{selector}`: backup `{}` of `{}` {reason}; left as it is",
+                    recorded.id, surface.id
+                ));
+                continue;
+            }
+        };
+        let settled = match identity {
+            None => restore.leaf(selector, before)?,
+            Some((key, value)) => restore.item(selector, key, value, before)?,
+        };
+        if !settled {
+            let place = if identity.is_some() {
+                "holds no array to put it back into"
+            } else {
+                "holds nowhere to put it back into"
+            };
+            plan.warnings.push(format!(
+                "`{selector}`: `{}` {place}; left as it is",
+                surface.id
+            ));
+            continue;
+        }
+        plan.restored.push(write.clone());
+        emptied.extend(
+            ancestors(selector)
+                .filter(|ancestor| value_at(before, ancestor).is_none())
+                .map(str::to_owned),
+        );
+        if identity.is_some() && value_at(before, selector).is_none() {
+            emptied.push(selector.to_owned());
+        }
+        if !plan
+            .backups
+            .iter()
+            .any(|seen| seen.backup_id.as_str() == recorded.id)
+        {
+            plan.backups.push(crate::operation::BackupPlan {
+                backup_id: crate::ids::BackupId::new(recorded.id.as_str())?,
+                source_path: crate::paths::AbsolutePath::from_path(&entry.original_path)?,
+                backup_path: Some(crate::paths::AbsolutePath::from_path(&entry.backup_path)?),
+                reason: "holds the file before the provider change; unwire reads it".to_owned(),
+                digest_before: Some(recorded.digest.clone()),
+            });
+        }
+    }
+    restore.prune(&emptied)?;
+    if surface.kind == DocumentKind::Toml {
+        let mut doc = load_toml_document(&restore.path)?;
+        apply_ops_to_toml(&mut doc, &restore.ops)?;
+    }
+    plan.ops = restore.ops;
+    plan.diff = restore.diff;
+    Ok(plan)
+}
+
+/// Preview unwiring a provider (read-only): what its recorded writes would
+/// put back, redacted, and the backups that hold it.
+pub fn preview_unwire_provider(
+    instance: &Instance,
+    adapter: &dyn Adapter,
+    provider_id: &ProviderId,
+) -> ProviderChangePreview {
+    match plan_unwire(instance, adapter, provider_id) {
+        Ok(plan) => ProviderChangePreview {
+            surface_id: plan.surface_id,
+            path: plan.path,
+            edits: plan.diff.lines,
+            redacted_fields: plan.diff.redacted,
+            warnings: plan.warnings,
+            supported: true,
+            unsupported_reason: None,
+            backups: plan.backups,
+        },
+        Err(CoreError::UnsupportedOperation { reason, .. }) => ProviderChangePreview {
+            surface_id: "(none)".to_owned(),
+            path: PathBuf::new(),
+            edits: Vec::new(),
+            redacted_fields: Vec::new(),
+            warnings: Vec::new(),
+            supported: false,
+            unsupported_reason: Some(reason),
+            backups: Vec::new(),
+        },
+        Err(other) => ProviderChangePreview {
+            surface_id: "(none)".to_owned(),
+            path: PathBuf::new(),
+            edits: Vec::new(),
+            redacted_fields: Vec::new(),
+            warnings: vec![other.to_string()],
+            supported: true,
+            unsupported_reason: None,
+            backups: Vec::new(),
+        },
+    }
+}
+
+/// Unwire a provider: what its recorded writes replaced goes back, read
+/// from the backups now and written through the transaction boundary, which
+/// backs the file up first. The entries put back leave the record.
+pub fn commit_unwire_provider(
+    instance: &Instance,
+    adapter: &dyn Adapter,
+    provider_id: &ProviderId,
+    options: &ProviderChangeOptions,
+) -> Result<ProviderChangeOutcome> {
+    let plan = plan_unwire(instance, adapter, provider_id)?;
+    if plan.ops.is_empty() {
+        return Err(CoreError::Validation {
+            field: "unwire_provider".to_owned(),
+            reason: format!(
+                "nothing of provider `{provider_id}` was put back on `{}`: {}",
+                plan.surface_id,
+                plan.warnings.join("; ")
+            ),
+        });
+    }
+    let new_bytes = render_surface_bytes(&plan.path, plan.kind, &plan.ops, adapter.id().as_str())?;
+    let backups = write_surface(
+        "provider-unwire",
+        instance,
+        plan.path.clone(),
+        new_bytes,
+        plan.kind,
+        options,
+    )?;
+    crate::provider_writes::forget(instance, |write| plan.restored.contains(write)).map_err(
+        |error| CoreError::Commit {
+            path: plan.path.clone(),
+            reason: format!(
+                "provider `{provider_id}` is unwired on `{}`; the write record still lists what was put back ({error})",
+                plan.surface_id
+            ),
+        },
+    )?;
+    Ok(ProviderChangeOutcome {
+        applied: plan.diff.lines,
+        path: plan.path,
+        warnings: plan.warnings,
+        backups: backup_records(&backups)?,
     })
 }
 
@@ -6320,7 +6894,7 @@ wire_api = "chat"
         );
 
         // A fresh instance has no `settings/` yet; the provider goes where the
-        // wrapped Cline reads, and nothing lands at the root of the instance.
+        // wrapped Cline reads. At the root only superai's own write record.
         let fresh = instance_in(&dir, "cline", "fresh");
         let outcome = commit_add(&fresh, &cline, &provider);
         assert_eq!(outcome.path, cline_providers(&fresh));
@@ -6332,7 +6906,7 @@ wire_api = "chat"
                 "openAiModelId": "model-a",
             })
         );
-        assert_eq!(entries_under(&fresh), ["settings"]);
+        assert_eq!(entries_under(&fresh), [".superai", "settings"]);
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -6382,7 +6956,8 @@ wire_api = "chat"
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&sibling).unwrap(), seeded);
-        // Under `settings/` only the providers file and its backups; nothing at the root.
+        // Under `settings/` only the providers file and its backups; at the
+        // root only superai's own write record.
         let mut settings: Vec<String> = std::fs::read_dir(cline_settings(&instance))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -6394,7 +6969,7 @@ wire_api = "chat"
                 .all(|name| name == "global-settings.json" || name.starts_with("providers.json")),
             "{settings:?}"
         );
-        assert_eq!(entries_under(&instance), ["settings"]);
+        assert_eq!(entries_under(&instance), [".superai", "settings"]);
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -7167,11 +7742,788 @@ wire_api = "chat"
                 let preview = preview_provider_change(&instance, adapter.as_ref(), &change);
                 assert!(!preview.supported, "{}: {preview:?}", adapter.id());
             }
+            let unwire = preview_unwire_provider(&instance, adapter.as_ref(), &provider.id);
+            assert!(!unwire.supported, "{}: {unwire:?}", adapter.id());
         }
         assert!(
             blocked >= 3,
             "only {blocked} catalog adapters block the row"
         );
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    fn unwire_id(id: &str) -> ProviderId {
+        ProviderId::new(id).unwrap()
+    }
+
+    fn unwire(
+        instance: &Instance,
+        adapter: &dyn Adapter,
+        id: &str,
+    ) -> Result<ProviderChangeOutcome> {
+        commit_unwire_provider(
+            instance,
+            adapter,
+            &unwire_id(id),
+            &ProviderChangeOptions::default(),
+        )
+    }
+
+    fn preview_unwire(
+        instance: &Instance,
+        adapter: &dyn Adapter,
+        id: &str,
+    ) -> ProviderChangePreview {
+        preview_unwire_provider(instance, adapter, &unwire_id(id))
+    }
+
+    fn record_of(instance: &Instance) -> Value {
+        let text = std::fs::read_to_string(
+            instance
+                .config_root
+                .as_path()
+                .join(crate::provider_writes::PROVIDER_WRITES_FILE),
+        )
+        .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn write_record(instance: &Instance, record: &Value) {
+        std::fs::write(
+            instance
+                .config_root
+                .as_path()
+                .join(crate::provider_writes::PROVIDER_WRITES_FILE),
+            serde_json::to_vec_pretty(record).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn backup_count(file: &std::path::Path) -> usize {
+        superai_config::backup::list_backups(file).unwrap().len()
+    }
+
+    const SENTINEL: &str = "not-shaped-like-a-key-sentinel-12345";
+
+    /// An `OpenCode` config as a user left it: their theme, a provider of
+    /// their own, and the entry of the provider superai will apply, holding a
+    /// literal key, an endpoint and headers.
+    const SEEDED_ENTRY: &str = r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "theme": "tokyonight",
+  "provider": {
+    "openrouter": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {"baseURL": "https://openrouter.ai/api/v1"}
+    },
+    "pin-prov": {
+      "npm": "@ai-sdk/openai",
+      "name": "My gateway",
+      "options": {
+        "baseURL": "https://old.example.com/v1",
+        "apiKey": "not-shaped-like-a-key-sentinel-12345",
+        "headers": {"X-Trace": "on"}
+      }
+    }
+  },
+  "model": "pin-prov/user-model"
+}
+"#;
+
+    /// `SEEDED_ENTRY` as the instance's config, with `pin-prov` applied.
+    fn applied_entry(dir: &std::path::Path, name: &str) -> (Instance, PathBuf) {
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(dir, "opencode", name);
+        let config = instance.config_root.as_path().join("opencode.json");
+        std::fs::write(&config, SEEDED_ENTRY).unwrap();
+        commit_add(&instance, &oc, &universal_provider("pin-prov"));
+        (instance, config)
+    }
+
+    /// The entry selectors a render of `pin-prov` writes, in record order.
+    const ENTRY_WRITES: [&str; 4] = [
+        "provider.pin-prov.npm",
+        "provider.pin-prov.name",
+        "provider.pin-prov.options.baseURL",
+        "provider.pin-prov.options.apiKey",
+    ];
+
+    /// Every selector a render of `pin-prov` writes, the default model last.
+    fn every_write() -> Vec<&'static str> {
+        let mut every = ENTRY_WRITES.to_vec();
+        every.push("model");
+        every
+    }
+
+    /// The record after a commit carries its own keys only: the version, the
+    /// instance and the writes, each naming the provider, the surface, the
+    /// selector and its backup. Nothing from the file is in it. The id of the
+    /// backup the first write is recorded against comes back.
+    fn assert_record_shape(instance: &Instance) -> String {
+        let record = record_of(instance);
+        let text = format!("{record}");
+        assert!(!text.contains(SENTINEL), "{text}");
+        assert!(
+            !text.contains("old.example.com") && !text.contains("My gateway"),
+            "a value from the file reached the record: {text}"
+        );
+        assert_eq!(
+            record.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["schema_version", "instance", "writes"]
+        );
+        let selectors: Vec<&str> = record["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|write| write["selector"].as_str().unwrap())
+            .collect();
+        assert_eq!(selectors, every_write());
+        for write in record["writes"].as_array().unwrap() {
+            let mut keys: Vec<&str> = write
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "backup",
+                    "identity_key",
+                    "identity_value",
+                    "provider",
+                    "selector",
+                    "surface",
+                ]
+            );
+        }
+        record["writes"][0]["backup"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// What unwiring `pin-prov` reports over superai's entry, in record order.
+    fn unwire_entry_lines(model_now: &str) -> Vec<String> {
+        let key = format!(
+            "provider.pin-prov.options.apiKey: [REDACTED len={}] -> [REDACTED len={}]",
+            "{env:UNIVERSAL_API_KEY}".chars().count(),
+            SENTINEL.chars().count()
+        );
+        let model = format!("model: {model_now} -> pin-prov/user-model");
+        [
+            "provider.pin-prov.npm: @ai-sdk/openai-compatible -> @ai-sdk/openai",
+            "provider.pin-prov.name: Universal -> My gateway",
+            "provider.pin-prov.options.baseURL: https://api.example.com/v1 -> https://old.example.com/v1",
+            key.as_str(),
+            model.as_str(),
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    /// A commit replaces a literal key. The record, the outcome and the
+    /// preview name selectors and lengths only. Unwire puts the key back
+    /// through a transaction: the user's file returns with the edit they made
+    /// elsewhere since, a new backup holds the file before, and the record no
+    /// longer lists the provider.
+    #[test]
+    fn unwire_puts_a_replaced_key_back_and_no_output_carries_it() {
+        let dir = tmp_dir("unwire-key");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let (instance, config) = applied_entry(&dir, "unwire-key");
+        let taken = assert_record_shape(&instance);
+
+        // The user edits something else while the provider is applied.
+        let mut edited: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        edited["theme"] = Value::String("gruvbox".to_owned());
+        std::fs::write(&config, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+        let before = std::fs::read(&config).unwrap();
+        let backups_before = backup_count(&config);
+
+        let preview = preview_unwire(&instance, &oc, "pin-prov");
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.warnings, Vec::<String>::new(), "{preview:?}");
+        assert_eq!(preview.surface_id, "opencode.json");
+        assert_eq!(preview.path, config);
+        assert_eq!(
+            preview.redacted_fields,
+            ["provider.pin-prov.options.apiKey"]
+        );
+        assert_eq!(preview.edits, unwire_entry_lines("pin-prov/model-a"));
+        assert_eq!(preview.backups.len(), 1, "{:?}", preview.backups);
+        assert_eq!(preview.backups[0].backup_id.as_str(), taken);
+        assert!(
+            preview.backups[0]
+                .backup_path
+                .as_ref()
+                .is_some_and(|path| path.as_path().exists())
+        );
+        assert!(
+            !format!("{preview:?}").contains(SENTINEL),
+            "preview leaked the key: {preview:?}"
+        );
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            before,
+            "a preview writes nothing"
+        );
+
+        let outcome = unwire(&instance, &oc, "pin-prov").unwrap();
+        assert!(
+            !format!("{outcome:?}").contains(SENTINEL),
+            "outcome leaked the key: {outcome:?}"
+        );
+        assert_eq!(outcome.applied, preview.edits);
+        assert_eq!(outcome.warnings, Vec::<String>::new());
+        assert_eq!(outcome.backups.len(), 1, "{:?}", outcome.backups);
+        assert!(outcome.backups[0].created);
+        assert_eq!(
+            backup_count(&config),
+            backups_before + 1,
+            "unwire backs the file up before it writes"
+        );
+        let after: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        let mut expected: Value = serde_json::from_str(SEEDED_ENTRY).unwrap();
+        expected["theme"] = Value::String("gruvbox".to_owned());
+        assert_eq!(after, expected);
+        assert_eq!(
+            record_of(&instance)["writes"],
+            serde_json::json!([]),
+            "the entries are gone"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A first write that created the file took no backup, so unwire has
+    /// nothing to put back: it names each recorded selector, writes nothing
+    /// and leaves the record as it is.
+    #[test]
+    fn a_write_that_created_the_file_leaves_unwire_nothing_to_put_back() {
+        let dir = tmp_dir("unwire-created");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "unwire-created");
+        commit_add(&instance, &oc, &universal_provider("pin-prov"));
+        let config = instance.config_root.as_path().join("opencode.json");
+        let file = std::fs::read(&config).unwrap();
+        let record = record_of(&instance).to_string();
+
+        let preview = preview_unwire(&instance, &oc, "pin-prov");
+        assert!(preview.supported, "{preview:?}");
+        assert!(
+            preview.edits.is_empty() && preview.backups.is_empty(),
+            "{preview:?}"
+        );
+        let selectors = every_write();
+        assert_eq!(
+            preview.warnings.len(),
+            selectors.len(),
+            "{:?}",
+            preview.warnings
+        );
+        for (warning, selector) in preview.warnings.iter().zip(selectors) {
+            assert_eq!(
+                warning,
+                &format!(
+                    "`{selector}`: no backup holds `opencode.json` as it was before superai wrote it; left as it is"
+                )
+            );
+        }
+        match unwire(&instance, &oc, "pin-prov") {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "unwire_provider");
+                assert!(
+                    reason.starts_with(
+                        "nothing of provider `pin-prov` was put back on `opencode.json`: "
+                    ),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected the typed refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&config).unwrap(), file);
+        assert_eq!(record_of(&instance).to_string(), record);
+        assert_eq!(
+            backup_count(&config),
+            0,
+            "a commit that creates a file takes none"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A backup that no longer holds the bytes it was taken from, or is gone,
+    /// is named selector by selector and read from nothing: the file, its
+    /// backups and the record stay as they are.
+    #[test]
+    fn a_changed_or_missing_backup_is_reported_and_nothing_is_written() {
+        let dir = tmp_dir("unwire-backup");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let append = |path: &std::path::Path| {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(b"\n").unwrap();
+        };
+        let remove = |path: &std::path::Path| std::fs::remove_file(path).unwrap();
+        for (name, damage, reason) in [
+            (
+                "changed",
+                append as fn(&std::path::Path),
+                "no longer holds the bytes it was taken from",
+            ),
+            ("gone", remove as fn(&std::path::Path), "is gone"),
+        ] {
+            let (instance, config) = applied_entry(&dir, name);
+            let backups = superai_config::backup::list_backups(&config).unwrap();
+            assert_eq!(backups.len(), 1, "{name}");
+            let backup = &backups[0];
+            damage(&backup.backup_path);
+            let file = std::fs::read(&config).unwrap();
+            let record = record_of(&instance).to_string();
+            let backups_before = backup_count(&config);
+
+            let preview = preview_unwire(&instance, &oc, "pin-prov");
+            assert!(preview.supported, "{name}: {preview:?}");
+            assert!(
+                preview.edits.is_empty() && preview.backups.is_empty(),
+                "{name}: {preview:?}"
+            );
+            let selectors = every_write();
+            assert_eq!(preview.warnings.len(), selectors.len(), "{name}");
+            for (warning, selector) in preview.warnings.iter().zip(selectors) {
+                assert_eq!(
+                    warning,
+                    &format!(
+                        "`{selector}`: backup `{}` of `opencode.json` {reason}; left as it is",
+                        backup.id
+                    ),
+                    "{name}"
+                );
+            }
+            assert!(
+                unwire(&instance, &oc, "pin-prov").is_err(),
+                "{name}: a damaged backup was read"
+            );
+            assert_eq!(std::fs::read(&config).unwrap(), file, "{name}");
+            assert_eq!(record_of(&instance).to_string(), record, "{name}");
+            assert_eq!(backup_count(&config), backups_before, "{name}");
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Two commits: a selector both wrote goes back to what the first backup
+    /// held; one only the second wrote, absent in that backup, is removed.
+    #[test]
+    fn a_selector_written_by_two_changes_restores_from_the_first_backup() {
+        let dir = tmp_dir("unwire-twice");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let (instance, config) = applied_entry(&dir, "unwire-twice");
+        let provider = listed_provider("pin-prov");
+        commit_sync(&instance, &oc, &provider).unwrap();
+        commit_provider_change(
+            &instance,
+            &oc,
+            &ProviderChange::SwitchDefaultModel {
+                provider: &provider,
+                model: "glm-4",
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        let applied: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(applied["model"], "pin-prov/glm-4");
+        assert!(applied["provider"]["pin-prov"]["models"].is_object());
+
+        let preview = preview_unwire(&instance, &oc, "pin-prov");
+        assert_eq!(preview.warnings, Vec::<String>::new(), "{preview:?}");
+        let mut lines = unwire_entry_lines("pin-prov/glm-4");
+        lines.push("provider.pin-prov.models: [REDACTED] -> (removed)".to_owned());
+        assert_eq!(preview.edits, lines, "{preview:?}");
+        assert_eq!(
+            preview.backups.len(),
+            2,
+            "the first commit's backup and the sync's: {:?}",
+            preview.backups
+        );
+
+        unwire(&instance, &oc, "pin-prov").unwrap();
+        let after: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(after, serde_json::from_str::<Value>(SEEDED_ENTRY).unwrap());
+        assert_eq!(record_of(&instance)["writes"], serde_json::json!([]));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removing a provider drops its recorded writes. A default the removal
+    /// reassigned stays recorded under the next provider with its first
+    /// backup: unwiring the removed provider finds nothing, and unwiring the
+    /// next one puts the user's default back, not the removed provider's model.
+    #[test]
+    fn removing_a_provider_drops_its_writes_and_hands_the_default_on() {
+        let dir = tmp_dir("unwire-removed");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let (instance, config) = applied_entry(&dir, "unwire-removed");
+        let first = superai_config::backup::list_backups(&config)
+            .unwrap()
+            .remove(0);
+        let next = universal_provider("next-prov");
+        commit_provider_change(
+            &instance,
+            &oc,
+            &ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("pin-prov").unwrap(),
+                reassign_to: Some(&next),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+
+        let record = record_of(&instance);
+        assert_eq!(record["writes"].as_array().unwrap().len(), 1, "{record}");
+        assert_eq!(record["writes"][0]["provider"], "next-prov");
+        assert_eq!(record["writes"][0]["selector"], "model");
+        assert_eq!(record["writes"][0]["backup"]["id"], first.id.as_str());
+        match unwire(&instance, &oc, "pin-prov") {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "provider");
+                assert!(reason.contains("no recorded write"), "{reason}");
+            }
+            other => panic!("expected the typed refusal, got {other:?}"),
+        }
+
+        let outcome = unwire(&instance, &oc, "next-prov").unwrap();
+        assert_eq!(
+            outcome.applied,
+            ["model: next-prov/model-a -> pin-prov/user-model"]
+        );
+        let after: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(after["model"], "pin-prov/user-model");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// With nothing recorded, unwire is a typed error naming the provider;
+    /// the file is as it was, and no record or backup appears.
+    #[test]
+    fn unwire_without_a_record_names_the_provider_and_writes_nothing() {
+        let dir = tmp_dir("unwire-none");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "unwire-none");
+        let config = instance.config_root.as_path().join("opencode.json");
+        std::fs::write(&config, SEEDED_ENTRY).unwrap();
+
+        let preview = preview_unwire(&instance, &oc, "pin-prov");
+        assert!(preview.supported, "{preview:?}");
+        assert!(preview.edits.is_empty() && preview.backups.is_empty());
+        assert_eq!(preview.warnings.len(), 1, "{:?}", preview.warnings);
+        assert!(
+            preview.warnings[0]
+                .contains("provider `pin-prov` has no recorded write on this instance"),
+            "{:?}",
+            preview.warnings
+        );
+        match unwire(&instance, &oc, "pin-prov") {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "provider");
+                assert!(
+                    reason.contains("provider `pin-prov` has no recorded write on this instance"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected the typed refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), SEEDED_ENTRY);
+        assert_eq!(entries_under(&instance), ["opencode.json"]);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An entry the user took away whole after the commit is not rebuilt:
+    /// each of its selectors is reported and stays recorded, while a default
+    /// that still has a place goes back.
+    #[test]
+    fn unwire_does_not_rebuild_an_entry_the_user_took_away() {
+        let dir = tmp_dir("unwire-taken");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let (instance, config) = applied_entry(&dir, "unwire-taken");
+        let mut theirs: Value = serde_json::from_str(SEEDED_ENTRY).unwrap();
+        theirs["provider"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pin-prov");
+        theirs["model"] = Value::String("openrouter/gpt-5.2".to_owned());
+        std::fs::write(&config, serde_json::to_string_pretty(&theirs).unwrap()).unwrap();
+
+        let preview = preview_unwire(&instance, &oc, "pin-prov");
+        assert_eq!(
+            preview.warnings,
+            ENTRY_WRITES
+                .iter()
+                .map(|selector| format!(
+                    "`{selector}`: `opencode.json` holds nowhere to put it back into; left as it is"
+                ))
+                .collect::<Vec<_>>(),
+            "{preview:?}"
+        );
+        assert_eq!(
+            preview.edits,
+            ["model: openrouter/gpt-5.2 -> pin-prov/user-model"]
+        );
+        let outcome = unwire(&instance, &oc, "pin-prov").unwrap();
+        assert_eq!(outcome.applied, preview.edits);
+        let after: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(after["model"], "pin-prov/user-model");
+        assert!(
+            after["provider"].get("pin-prov").is_none(),
+            "the taken entry stays gone"
+        );
+        let record = record_of(&instance);
+        let left: Vec<&str> = record["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|write| write["selector"].as_str().unwrap())
+            .collect();
+        assert_eq!(left, ENTRY_WRITES.to_vec());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An entry recorded on a surface unwire does not read is reported and
+    /// stays recorded while the rest goes back. A record that names half an
+    /// identity is refused whole: nothing is put back and nothing is written.
+    #[test]
+    fn unwire_reports_an_entry_it_cannot_place() {
+        let dir = tmp_dir("unwire-odd");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let (instance, config) = applied_entry(&dir, "unwire-odd");
+        let mut record = record_of(&instance);
+        record["writes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "provider": "pin-prov", "surface": "tui.json", "selector": "theme",
+                "backup": null, "identity_key": null, "identity_value": null
+            }));
+        write_record(&instance, &record);
+
+        let preview = preview_unwire(&instance, &oc, "pin-prov");
+        assert_eq!(
+            preview.warnings,
+            ["`theme`: recorded on `tui.json`, unwire reads `opencode.json`; left as it is"]
+        );
+        assert_eq!(preview.edits, unwire_entry_lines("pin-prov/model-a"));
+        unwire(&instance, &oc, "pin-prov").unwrap();
+        let after: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(after["model"], "pin-prov/user-model");
+        let record = record_of(&instance);
+        let left: Vec<&str> = record["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|write| write["selector"].as_str().unwrap())
+            .collect();
+        assert_eq!(left, ["theme"]);
+
+        let mut record = record_of(&instance);
+        record["writes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "provider": "pin-prov", "surface": "opencode.json",
+                "selector": "provider.pin-prov.models",
+                "backup": null, "identity_key": "name", "identity_value": null
+            }));
+        write_record(&instance, &record);
+        let file = std::fs::read(&config).unwrap();
+        let preview = preview_unwire(&instance, &oc, "pin-prov");
+        assert!(preview.edits.is_empty(), "{preview:?}");
+        assert_eq!(
+            preview.warnings,
+            [
+                "validation failed for provider_writes: the entry for `provider.pin-prov.models` names an identity key or a value alone"
+            ]
+        );
+        match unwire(&instance, &oc, "pin-prov") {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "provider_writes");
+                assert!(
+                    reason.contains("names an identity key or a value alone"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected the typed refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&config).unwrap(), file);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Identity items go back one by one. Where the user had the entry, the
+    /// model returns in place with the keys it had and the user's own model
+    /// stays; where the render created the entry, the emptied array and every
+    /// table the render created go again.
+    #[test]
+    fn unwire_puts_each_listed_model_back_and_takes_an_emptied_entry_away() {
+        let dir = tmp_dir("unwire-zed");
+        let zed = zed();
+        let provider = zed_provider("list-prov");
+
+        let instance = instance_in(&dir, "zed-acp", "seeded");
+        let config = seed_zed(&instance, SEEDED_ZED);
+        commit_add(&instance, &zed, &provider);
+        let preview = preview_unwire(&instance, &zed, "list-prov");
+        assert_eq!(preview.warnings, Vec::<String>::new(), "{preview:?}");
+        assert_eq!(
+            preview.edits,
+            [
+                "language_models.openai_compatible.list-prov.api_url: https://api.example.com/v1 -> https://old.example.com/v1",
+                "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> (put back)",
+            ]
+        );
+        unwire(&instance, &zed, "list-prov").unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(after, serde_json::from_str::<Value>(SEEDED_ZED).unwrap());
+
+        let fresh = instance_in(&dir, "zed-acp", "created");
+        let config = seed_zed(&fresh, r#"{"unmodelledKey": "preserve-me"}"#);
+        commit_add(&fresh, &zed, &provider);
+        let preview = preview_unwire(&fresh, &zed, "list-prov");
+        assert_eq!(
+            preview.edits,
+            [
+                "language_models.openai_compatible.list-prov.api_url: https://api.example.com/v1 -> (removed)",
+                "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> (dropped)",
+                "language_models.openai_compatible.list-prov.available_models: (removed)",
+                "language_models.openai_compatible.list-prov: (removed)",
+                "language_models.openai_compatible: (removed)",
+                "language_models: (removed)",
+            ],
+            "{preview:?}"
+        );
+        unwire(&fresh, &zed, "list-prov").unwrap();
+        assert_eq!(
+            load_surface_value(&config, DocumentKind::Json)
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"unmodelledKey": "preserve-me"})
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A TOML entry goes back the same way: each leaf returns to what the
+    /// user had or goes, a table the commit created goes once it is empty,
+    /// and the user's comment and tables stay.
+    #[test]
+    fn unwire_returns_a_toml_entry_and_takes_the_created_table_away() {
+        let dir = tmp_dir("unwire-toml");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "unwire-toml");
+        let config = instance.config_root.as_path().join("config.toml");
+        let seed = "# user comment\nmodel = \"gpt-4o\"\n\n[model_providers.openai]\nname = \"OpenAI\"\n\
+                    base_url = \"https://api.openai.com/v1\"\n\n[foreign_root]\nkeep = true\n";
+        std::fs::write(&config, seed).unwrap();
+        commit_add(&instance, &cx, &universal_provider("glm-add"));
+        assert_ne!(std::fs::read_to_string(&config).unwrap(), seed);
+
+        let preview = preview_unwire(&instance, &cx, "glm-add");
+        assert_eq!(preview.warnings, Vec::<String>::new(), "{preview:?}");
+        assert_eq!(
+            preview.edits,
+            [
+                "model_providers.glm-add.name: Universal -> (removed)",
+                "model_providers.glm-add.base_url: https://api.example.com/v1 -> (removed)",
+                "model_providers.glm-add.env_key: UNIVERSAL_API_KEY -> (removed)",
+                "model_providers.glm-add.wire_api: chat -> (removed)",
+                "model_provider: glm-add -> (removed)",
+                "model: model-a -> gpt-4o",
+                "model_providers.glm-add: (removed)",
+            ],
+            "{preview:?}"
+        );
+        unwire(&instance, &cx, "glm-add").unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A harness whose declared support permits no provider change refuses
+    /// an unwire the same way, before it reads any record.
+    #[test]
+    fn unwire_is_refused_where_a_provider_change_is() {
+        let dir = tmp_dir("unwire-refused");
+        let instance = instance_in(&dir, "generic", "unwire-refused");
+        let generic = crate::adapter::GenericAdapter::new(
+            HarnessId::new("generic-harness").unwrap(),
+            "Generic",
+            crate::adapter::ProductStatus::Active,
+            "docs/harness-configs/generic.md",
+            "2026-08-25",
+            crate::state::AdapterSupport::ResearchBlocked,
+            "managed backend",
+            "docs/harness-configs/generic.md",
+        );
+        let preview = preview_unwire(&instance, &generic, "glm");
+        assert!(
+            !preview.supported && preview.edits.is_empty(),
+            "{preview:?}"
+        );
+        assert!(
+            preview.unsupported_reason.as_deref().is_some_and(|reason| reason
+                .contains("declares no `configure_provider` operation")),
+            "{preview:?}"
+        );
+        match commit_unwire_provider(
+            &instance,
+            &generic,
+            &ProviderId::new("glm").unwrap(),
+            &ProviderChangeOptions::default(),
+        ) {
+            Err(CoreError::UnsupportedOperation {
+                operation, reason, ..
+            }) => {
+                assert_eq!(operation, "configure_provider");
+                assert!(
+                    reason.contains("declares no `configure_provider` operation"),
+                    "{reason}"
+                );
+            }
+            Err(other) => panic!("expected UnsupportedOperation, got {other:?}"),
+            Ok(outcome) => panic!("the unwire went through: {:?}", outcome.applied),
+        }
+        assert_eq!(entries_under(&instance), Vec::<String>::new());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The TOML writer honours `expected_old` as the value engine does: an
+    /// operation planned against an earlier read refuses once the table
+    /// changed, prints neither value, and leaves the document as it is.
+    #[test]
+    fn the_toml_writer_refuses_a_write_planned_against_an_earlier_read() {
+        let seed = "model = \"gpt-4o\"\n\n[model_providers.glm]\nname = \"GLM\"\n";
+        let planned = set_op(
+            "model_providers.glm.name",
+            Value::String("Universal".to_owned()),
+            vec!["model_providers".to_owned()],
+        )
+        .with_expected_old(Some(Value::String("GLM".to_owned())))
+        .with_redaction_policy(RedactionPolicy::Full);
+
+        let mut doc = seed.parse::<toml_edit::DocumentMut>().unwrap();
+        apply_ops_to_toml(&mut doc, std::slice::from_ref(&planned)).unwrap();
+        assert_eq!(
+            doc.to_string(),
+            "model = \"gpt-4o\"\n\n[model_providers.glm]\nname = \"Universal\"\n"
+        );
+
+        let changed = "model = \"gpt-4o\"\n\n[model_providers.glm]\nname = \"Theirs\"\n";
+        let mut doc = changed.parse::<toml_edit::DocumentMut>().unwrap();
+        let err = apply_ops_to_toml(&mut doc, std::slice::from_ref(&planned)).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("`[REDACTED]` was [REDACTED] when the change was planned and is [REDACTED] now; refusing the write"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("GLM") && !text.contains("Theirs"),
+            "the refusal prints a value: {text}"
+        );
+        assert_eq!(doc.to_string(), changed);
     }
 }

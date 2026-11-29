@@ -23,10 +23,10 @@ use crate::error::{CoreError, Result};
 use crate::ids::{HarnessId, InstanceId, InstanceName, OperationId, ProviderId};
 use crate::instance::{Instance, TemplateRef, WrapperRef};
 use crate::operation::{
-    ActionKind, AuthStep, BackupPlan, CompletedAction, Conflict, Limitation, OperationKind,
-    OperationPreview, OperationResult, PlannedAction, Precondition, PreconditionKind, RedactedDiff,
-    RequestedTarget, ResolvedResource, RollbackPlan, RollbackStatus, RollbackStep,
-    VerificationKind, VerificationResult, Warning,
+    ActionKind, AuthStep, BackupPlan, BackupRecord, CompletedAction, Conflict, Limitation,
+    OperationKind, OperationPreview, OperationResult, PlannedAction, Precondition,
+    PreconditionKind, RedactedDiff, RequestedTarget, ResolvedResource, RollbackPlan,
+    RollbackStatus, RollbackStep, VerificationKind, VerificationResult, Warning,
 };
 use crate::paths::{AbsolutePath, WrapperPath};
 use crate::registry::{Registry, now_iso8601};
@@ -3350,6 +3350,12 @@ pub enum ReconfigureAction {
         /// Provider to reassign dangling defaults to, if any.
         reassign_to: Option<ProviderId>,
     },
+    /// Put back what a provider's recorded writes replaced, from the
+    /// backups that hold it; no provider definition is needed.
+    UnwireProvider {
+        /// Provider whose writes to undo.
+        provider: ProviderId,
+    },
     /// Re-apply a template's settings mutation to the instance target only
     /// (foreign keys preserved; JSONC content refused, never stripped).
     ReapplyTemplate {
@@ -3465,6 +3471,27 @@ fn provider_change_with<'a>(
             reason: "not a provider action".to_owned(),
         }),
     }
+}
+
+/// Commit a provider action. An unwire needs no provider definition, so it
+/// skips the catalog the other four resolve through.
+fn commit_provider_action(
+    instance: &Instance,
+    adapter: &dyn Adapter,
+    action: &ReconfigureAction,
+    journal_root: Option<&Path>,
+) -> Result<crate::provider_render::ProviderChangeOutcome> {
+    let options = crate::provider_render::ProviderChangeOptions {
+        journal_root: journal_root.map(PathBuf::from),
+    };
+    if let ReconfigureAction::UnwireProvider { provider } = action {
+        return crate::provider_render::commit_unwire_provider(
+            instance, adapter, provider, &options,
+        );
+    }
+    let (primary, reassign) = resolve_action_providers(action)?;
+    let change = provider_change_with(action, &primary, reassign.as_ref())?;
+    crate::provider_render::commit_provider_change(instance, adapter, &change, &options)
 }
 
 pub(crate) fn redacted_line_diff(old: &str, new: &str, max_lines: usize) -> String {
@@ -3590,6 +3617,7 @@ pub fn preview_reconfigure_with_home(
     }];
 
     let mut diffs: Vec<RedactedDiff> = Vec::new();
+    let mut backups: Vec<BackupPlan> = Vec::new();
     let mut preconditions: Vec<Precondition> = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut warnings: Vec<Warning> = Vec::new();
@@ -3623,13 +3651,23 @@ pub fn preview_reconfigure_with_home(
             ReconfigureAction::ApplyProvider { .. }
             | ReconfigureAction::SwitchDefaultModel { .. }
             | ReconfigureAction::SyncProviderModels { .. }
-            | ReconfigureAction::RemoveProvider { .. } => {
-                match resolve_action_providers(action).and_then(|(primary, reassign)| {
-                    let change = provider_change_with(action, &primary, reassign.as_ref())?;
-                    Ok(crate::provider_render::preview_provider_change(
-                        instance, adapter, &change,
-                    ))
-                }) {
+            | ReconfigureAction::RemoveProvider { .. }
+            | ReconfigureAction::UnwireProvider { .. } => {
+                let unwire = matches!(action, ReconfigureAction::UnwireProvider { .. });
+                let planned = match action {
+                    ReconfigureAction::UnwireProvider { provider } => {
+                        Ok(crate::provider_render::preview_unwire_provider(
+                            instance, adapter, provider,
+                        ))
+                    }
+                    _ => resolve_action_providers(action).and_then(|(primary, reassign)| {
+                        let change = provider_change_with(action, &primary, reassign.as_ref())?;
+                        Ok(crate::provider_render::preview_provider_change(
+                            instance, adapter, &change,
+                        ))
+                    }),
+                };
+                match planned {
                     Ok(preview) => {
                         if !preview.supported {
                             conflicts.push(Conflict {
@@ -3649,13 +3687,15 @@ pub fn preview_reconfigure_with_home(
                                 path: None,
                             });
                         }
+                        backups.extend(preview.backups.iter().cloned());
                         diffs.push(RedactedDiff {
                             path: AbsolutePath::from_path(&preview.path)
                                 .unwrap_or_else(|_| instance.config_root.clone()),
                             surface: preview.surface_id.clone(),
                             lexical_redacted: preview.edits.join("\n"),
                             semantic_redacted: format!(
-                                "provider mutation on {} (foreign keys preserved)",
+                                "provider {} on {} (foreign keys preserved)",
+                                if unwire { "unwire" } else { "mutation" },
                                 preview.surface_id
                             ),
                             redacted_fields: preview.redacted_fields,
@@ -3665,8 +3705,12 @@ pub fn preview_reconfigure_with_home(
                             kind: ActionKind::WriteFile,
                             target: AbsolutePath::from_path(&preview.path)
                                 .unwrap_or_else(|_| instance.config_root.clone()),
-                            description: "apply provider mutation via provider rendering"
-                                .to_owned(),
+                            description: if unwire {
+                                "put back what the provider change replaced"
+                            } else {
+                                "apply provider mutation via provider rendering"
+                            }
+                            .to_owned(),
                             requires_backup: true,
                         });
                     }
@@ -3956,7 +4000,7 @@ pub fn preview_reconfigure_with_home(
         preconditions,
         actions,
         diffs,
-        backups: Vec::new(),
+        backups,
         warnings,
         conflicts,
         limitations: Vec::new(),
@@ -4023,6 +4067,7 @@ pub fn reconfigure_with_home(
         .map(|a| (a.order, a.target.as_path().to_path_buf()))
         .collect();
     let mut reverts: Vec<AppliedRevert> = Vec::new();
+    let mut backups: Vec<BackupRecord> = Vec::new();
 
     for (order, action) in request.actions.iter().enumerate() {
         for target in write_targets
@@ -4031,7 +4076,7 @@ pub fn reconfigure_with_home(
         {
             capture_revert(&target.1, &mut reverts);
         }
-        if let Err(failure) = apply_reconfigure_action(
+        let committed = apply_reconfigure_action(
             &instance,
             adapter,
             action,
@@ -4040,26 +4085,32 @@ pub fn reconfigure_with_home(
             &mut applied,
             &mut diagnostics,
             &mut verification,
-        ) {
-            // First action failed: nothing applied, the typed error stands; a mid-list
-            // failure rolls the applied actions back.
-            if order == 0 {
-                return Err(failure);
+        );
+        let taken = match committed {
+            Ok(taken) => taken,
+            Err(failure) => {
+                // First action failed: nothing applied, the typed error stands; a mid-list
+                // failure rolls the applied actions back. A first provider change
+                // whose write record then failed stays applied, as its reason says.
+                if order == 0 {
+                    return Err(failure);
+                }
+                let (rollback_status, notes) = rollback_applied_reverts(&reverts);
+                diagnostics.push(format!("action {order} failed: {failure}"));
+                diagnostics.extend(notes);
+                return Ok(OperationResult {
+                    id: preview_id,
+                    kind: OperationKind::ReconfigureInstance,
+                    actions_completed: Vec::new(),
+                    backups: Vec::new(),
+                    verification,
+                    rollback_status,
+                    diagnostics_redacted: diagnostics,
+                    success: false,
+                });
             }
-            let (rollback_status, notes) = rollback_applied_reverts(&reverts);
-            diagnostics.push(format!("action {order} failed: {failure}"));
-            diagnostics.extend(notes);
-            return Ok(OperationResult {
-                id: preview_id,
-                kind: OperationKind::ReconfigureInstance,
-                actions_completed: Vec::new(),
-                backups: Vec::new(),
-                verification,
-                rollback_status,
-                diagnostics_redacted: diagnostics,
-                success: false,
-            });
-        }
+        };
+        backups.extend(taken);
     }
 
     // Registry changes only for superai-owned provenance/version facts,
@@ -4142,7 +4193,7 @@ pub fn reconfigure_with_home(
                 elapsed_ms: None,
             })
             .collect(),
-        backups: Vec::new(),
+        backups,
         verification,
         rollback_status: RollbackStatus::NotNeeded,
         diagnostics_redacted: diagnostics,
@@ -4151,7 +4202,7 @@ pub fn reconfigure_with_home(
 }
 
 /// Apply ONE reconfigure action; errors flow to the caller's compensator
-/// in [`reconfigure_with_home`].
+/// in [`reconfigure_with_home`]. The backups it took come back with `Ok`.
 #[expect(
     clippy::too_many_lines,
     reason = "one commit pass over every reconfigure action kind"
@@ -4169,20 +4220,14 @@ fn apply_reconfigure_action(
     applied: &mut Vec<String>,
     diagnostics: &mut Vec<String>,
     verification: &mut Vec<VerificationResult>,
-) -> Result<()> {
+) -> Result<Vec<BackupRecord>> {
     match action {
         ReconfigureAction::ApplyProvider { .. }
         | ReconfigureAction::SwitchDefaultModel { .. }
         | ReconfigureAction::SyncProviderModels { .. }
-        | ReconfigureAction::RemoveProvider { .. } => {
-            let (primary, reassign) = resolve_action_providers(action)?;
-            let change = provider_change_with(action, &primary, reassign.as_ref())?;
-            let options = crate::provider_render::ProviderChangeOptions {
-                journal_root: journal_root.map(PathBuf::from),
-            };
-            let outcome = crate::provider_render::commit_provider_change(
-                instance, adapter, &change, &options,
-            )?;
+        | ReconfigureAction::RemoveProvider { .. }
+        | ReconfigureAction::UnwireProvider { .. } => {
+            let outcome = commit_provider_action(instance, adapter, action, journal_root)?;
             applied.extend(outcome.applied.iter().cloned());
             for warning in &outcome.warnings {
                 diagnostics.push(format!("provider change warning: {warning}"));
@@ -4194,6 +4239,7 @@ fn apply_reconfigure_action(
                 passed: true,
                 message: "provider mutation committed (foreign entries preserved)".to_owned(),
             });
+            return Ok(outcome.backups);
         }
         ReconfigureAction::ReapplyTemplate { template } => {
             let settings_path = instance.config_root.as_path().join("settings.json");
@@ -4386,7 +4432,7 @@ fn apply_reconfigure_action(
             }
         }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 struct AppliedRevert {
@@ -7412,6 +7458,119 @@ mod tests {
         );
         assert_eq!(models["glm-4v"]["name"], "GLM-4V");
         assert_eq!(after["theme"], "tokyonight", "foreign keys survive");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// INS-06: `UnwireProvider` goes through the same preview and commit as
+    /// the other provider actions. The preview names the backup it reads and
+    /// the result the backup it took; the key the apply replaced returns to
+    /// the file and reaches neither.
+    #[test]
+    fn reconfigure_unwires_a_provider_from_its_recorded_writes() {
+        let tmp = unique_temp("reconfigure_unwire");
+        let home = tmp.join("home");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".opencode-work");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("opencode.json");
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        std::fs::write(
+            &config,
+            format!(r#"{{"provider": {{"glm": {{"options": {{"apiKey": "{sentinel}"}}}}}}}}"#),
+        )
+        .unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        let inst = Instance {
+            id: InstanceId::new("id-reconf-unwire").unwrap(),
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("opencode").unwrap(),
+            config_root: AbsolutePath::from_path(&root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: None,
+            created_at: now_iso8601(),
+            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+        };
+        registry.insert(inst).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let glm = ProviderId::new("glm").unwrap();
+        let apply = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: glm.clone(),
+        }]);
+        let applied =
+            reconfigure_with_home(&registry_path, "work", &adapter, &apply, Some(&home)).unwrap();
+        assert!(applied.success, "{:?}", applied.diagnostics_redacted);
+        assert_eq!(applied.backups.len(), 1, "{:?}", applied.backups);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["provider"]["glm"]["options"]["apiKey"],
+            "{env:ZHIPUAI_API_KEY}"
+        );
+
+        let unwire =
+            ReconfigureRequest::new(vec![ReconfigureAction::UnwireProvider { provider: glm }]);
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &unwire, Some(&home)).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        assert_eq!(preview.backups.len(), 1, "{:?}", preview.backups);
+        assert_eq!(
+            preview.backups[0].backup_id, applied.backups[0].backup_id,
+            "the backup the apply took is the one unwire reads"
+        );
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|diff| diff.surface == "opencode.json")
+            .expect("the unwire diff");
+        assert!(
+            diff.redacted_fields
+                .contains(&"provider.glm.options.apiKey".to_owned()),
+            "{diff:?}"
+        );
+        assert!(
+            diff.lexical_redacted
+                .contains("provider.glm.options.apiKey: [REDACTED"),
+            "{diff:?}"
+        );
+        assert!(
+            !format!("{preview:?}").contains(sentinel),
+            "preview leaked the key: {preview:?}"
+        );
+
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &unwire, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        assert_eq!(result.backups.len(), 1, "{:?}", result.backups);
+        assert!(result.backups[0].created);
+        assert_ne!(
+            result.backups[0].backup_id, applied.backups[0].backup_id,
+            "unwire takes a backup of its own"
+        );
+        assert!(
+            !format!("{result:?}").contains(sentinel),
+            "result leaked the key: {result:?}"
+        );
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(after["provider"]["glm"]["options"]["apiKey"], sentinel);
+
+        // Nothing is recorded now: a second unwire is the typed refusal.
+        let stable = std::fs::read(&config).unwrap();
+        match reconfigure_with_home(&registry_path, "work", &adapter, &unwire, Some(&home)) {
+            Err(CoreError::Validation { reason, .. }) => {
+                assert!(reason.contains("no recorded write"), "{reason}");
+            }
+            other => panic!("expected the refusal, got {:?}", other.is_ok()),
+        }
+        assert_eq!(std::fs::read(&config).unwrap(), stable);
         drop(std::fs::remove_dir_all(&tmp));
     }
 

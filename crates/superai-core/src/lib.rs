@@ -36,6 +36,8 @@ pub mod paths;
 pub mod provider;
 /// Provider-to-harness rendering, effective inspection, lifecycle (PRV-03/05/08).
 pub mod provider_render;
+/// What a provider change replaced, per selector, so unwire can put it back.
+mod provider_writes;
 /// Raw editor backend, harness-aware wrapper.
 pub mod raw_editor;
 mod registry;
