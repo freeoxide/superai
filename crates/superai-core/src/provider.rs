@@ -35,7 +35,7 @@ pub enum AuthStyle {
 }
 
 /// Wire protocol / API variant the provider speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     /// `OpenAI` chat/completions.
@@ -592,8 +592,9 @@ impl ProviderDefinition {
 
     fn validate_endpoints(&self) -> Result<()> {
         let mut seen_names: HashSet<String> = HashSet::new();
-        let mut seen_urls: HashSet<String> = HashSet::new();
-        seen_urls.insert(self.normalized_base_url());
+        // One URL may serve several protocols: a gateway serves two from one base.
+        let mut seen_urls: HashSet<(String, Protocol)> = HashSet::new();
+        seen_urls.insert((self.normalized_base_url(), self.protocol));
         for variant in &self.endpoints {
             if variant.name.trim().is_empty() {
                 return Err(CoreError::Validation {
@@ -622,11 +623,19 @@ impl ProviderDefinition {
                 });
             }
             let normalized = normalize_endpoint(&variant.base_url);
-            if !seen_urls.insert(normalized) {
+            // No protocols means the provider's own, so a bare repeat of the base URL still clashes.
+            let own_protocol = variant.protocols.is_empty();
+            let repeated = variant
+                .protocols
+                .iter()
+                .copied()
+                .chain(own_protocol.then_some(self.protocol))
+                .find(|protocol| !seen_urls.insert((normalized.clone(), *protocol)));
+            if let Some(protocol) = repeated {
                 return Err(CoreError::Validation {
                     field: "endpoints.base_url".to_owned(),
                     reason: format!(
-                        "provider `{}` duplicate normalized endpoint for variant `{}`",
+                        "provider `{}` duplicate normalized endpoint for variant `{}` under protocol `{protocol}`",
                         self.id, variant.name
                     ),
                 });
@@ -1795,7 +1804,8 @@ fn parse_yaml_providers(text: &str, path: &Path) -> Result<Vec<ProviderDefinitio
     }
 }
 
-fn validate_no_duplicates(providers: &[ProviderDefinition]) -> Result<()> {
+/// Refuse two definitions that share an id or a normalized base URL.
+pub(crate) fn validate_no_duplicates(providers: &[ProviderDefinition]) -> Result<()> {
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut seen_urls: HashMap<String, String> = HashMap::new();
     for p in providers {
@@ -1820,6 +1830,33 @@ fn validate_no_duplicates(providers: &[ProviderDefinition]) -> Result<()> {
         seen_urls.insert(norm_url, p.id.to_string());
     }
     Ok(())
+}
+
+/// Where definitions superai stores itself live, under the user's home.
+pub(crate) fn user_providers_dir(home: &Path) -> PathBuf {
+    home.join(".superai").join("providers")
+}
+
+/// The definitions stored under `<home>/.superai/providers`, read fresh on
+/// every call; none stored yet reads as empty.
+pub fn load_user_providers(home: &Path) -> Result<Vec<ProviderDefinition>> {
+    let dir = user_providers_dir(home);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        // Any other state goes through the loader, which names what it cannot read.
+        _ => load_provider_defs(&dir),
+    }
+}
+
+/// Every definition an id can name: the bundled ones and those under
+/// `<home>/.superai/providers`, with a duplicate across the two refused.
+pub(crate) fn load_all_providers(home: Option<&Path>) -> Result<Vec<ProviderDefinition>> {
+    let mut all = bundled_providers()?.to_vec();
+    if let Some(home) = home {
+        all.extend(load_user_providers(home)?);
+    }
+    validate_no_duplicates(&all)?;
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -2065,6 +2102,61 @@ status: active
         .unwrap();
         load_provider_defs(&dir).unwrap_err();
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn stored_definitions_load_beside_the_bundled_ones() {
+        let home = tmp_dir("user-home");
+        assert!(load_user_providers(&home).unwrap().is_empty());
+        let bundled = load_bundled_providers().unwrap().len();
+
+        std::fs::create_dir_all(user_providers_dir(&home)).unwrap();
+        std::fs::write(
+            user_providers_dir(&home).join("stored.json"),
+            single_provider_json("stored-prov", "http://127.0.0.1:9000/providers/x/v1"),
+        )
+        .unwrap();
+        let stored = load_user_providers(&home).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(load_all_providers(Some(&home)).unwrap().len(), bundled + 1);
+        assert_eq!(load_all_providers(None).unwrap().len(), bundled);
+
+        // A second read sees the disk, not the last one: a removed file is gone.
+        std::fs::remove_file(user_providers_dir(&home).join("stored.json")).unwrap();
+        assert_eq!(load_all_providers(Some(&home)).unwrap().len(), bundled);
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    #[test]
+    fn a_stored_file_that_repeats_a_bundled_provider_or_will_not_parse_refuses_the_catalog() {
+        let home = tmp_dir("user-dup");
+        std::fs::create_dir_all(user_providers_dir(&home)).unwrap();
+        let file = user_providers_dir(&home).join("again.json");
+        std::fs::write(
+            &file,
+            single_provider_json("anthropic", "https://else.example.com"),
+        )
+        .unwrap();
+        let err = load_all_providers(Some(&home)).unwrap_err();
+        assert!(err.to_string().contains("duplicate provider id"), "{err}");
+
+        std::fs::write(
+            &file,
+            single_provider_json("same-url", "https://api.anthropic.com/"),
+        )
+        .unwrap();
+        let err = load_all_providers(Some(&home)).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate normalized base_url"),
+            "{err}"
+        );
+
+        std::fs::write(&file, "not a definition").unwrap();
+        assert!(matches!(
+            load_user_providers(&home),
+            Err(CoreError::Parse { .. })
+        ));
+        drop(std::fs::remove_dir_all(&home));
     }
 
     #[test]
@@ -2689,6 +2781,49 @@ status: active
             base_url: "ftp://nope".to_owned(),
             protocols: vec![],
         }];
+        assert!(def.validate().is_err());
+    }
+
+    /// A gateway serves two protocols from one base: the URL may repeat under
+    /// another protocol, and never under one already served there.
+    #[test]
+    fn one_url_serves_each_protocol_once() {
+        let mut def = ProviderDefinition::new(
+            ProviderId::new("gateway").unwrap(),
+            "http://127.0.0.1:3456/providers/x/v1",
+        );
+        let at_base = |name: &str, protocols: Vec<Protocol>| EndpointVariant {
+            name: name.to_owned(),
+            base_url: "http://127.0.0.1:3456/providers/x/v1/".to_owned(),
+            protocols,
+        };
+        def.endpoints = vec![
+            at_base("responses", vec![Protocol::OpenAiResponses]),
+            at_base("gemini", vec![Protocol::Gemini]),
+        ];
+        def.validate().unwrap();
+        assert_eq!(
+            def.endpoint_for_protocol(Protocol::OpenAiChat),
+            Some("http://127.0.0.1:3456/providers/x/v1")
+        );
+        assert_eq!(
+            def.endpoint_for_protocol(Protocol::OpenAiResponses),
+            Some("http://127.0.0.1:3456/providers/x/v1/")
+        );
+
+        // The primary protocol is on the base URL already, bare or spelled out.
+        for repeat in [vec![], vec![Protocol::OpenAiChat]] {
+            def.endpoints.push(at_base("again", repeat));
+            let err = def.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("duplicate normalized endpoint for variant `again`"),
+                "{err}"
+            );
+            def.endpoints.pop();
+        }
+        // A second variant under a protocol another one took there clashes too.
+        def.endpoints
+            .push(at_base("responses-too", vec![Protocol::OpenAiResponses]));
         assert!(def.validate().is_err());
     }
 

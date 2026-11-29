@@ -1929,13 +1929,14 @@ fn preflight_create(
     }
 
     // Provider input validity (INS-02): a planned provider must exist in the
-    // bundled catalog; an unknown id blocks, never a silent pass.
+    // provider catalog; an unknown id blocks, never a silent pass.
     if let Some(provider_id) = &request.provider {
-        let known = crate::provider::load_bundled_providers().is_ok_and(|providers| {
-            providers
-                .iter()
-                .any(|p| p.id.as_str().eq_ignore_ascii_case(provider_id.as_str()))
-        });
+        let known =
+            crate::provider::load_all_providers(home_dir().as_deref()).is_ok_and(|providers| {
+                providers
+                    .iter()
+                    .any(|p| p.id.as_str().eq_ignore_ascii_case(provider_id.as_str()))
+            });
         if !known {
             conflicts.push(Conflict {
                 code: "provider_unknown".to_owned(),
@@ -3396,11 +3397,14 @@ impl ReconfigureRequest {
     }
 }
 
-fn resolve_bundled_provider(
+/// Resolve a provider id against the catalog: the bundled definitions and
+/// those stored under `home`, read fresh.
+fn resolve_catalog_provider(
     provider_id: &ProviderId,
+    home: Option<&Path>,
 ) -> Result<crate::provider::ProviderDefinition> {
     let providers =
-        crate::provider::load_bundled_providers().map_err(|e| CoreError::Validation {
+        crate::provider::load_all_providers(home).map_err(|e| CoreError::Validation {
             field: "provider".to_owned(),
             reason: format!("cannot load provider catalog: {e}"),
         })?;
@@ -3413,8 +3417,11 @@ fn resolve_bundled_provider(
         })
 }
 
+/// The definitions a provider action needs: the one it names, and the one a
+/// removal hands dangling defaults to. `home` scopes the stored definitions.
 fn resolve_action_providers(
     action: &ReconfigureAction,
+    home: Option<&Path>,
 ) -> Result<(
     crate::provider::ProviderDefinition,
     Option<crate::provider::ProviderDefinition>,
@@ -3423,15 +3430,15 @@ fn resolve_action_providers(
         ReconfigureAction::ApplyProvider { provider }
         | ReconfigureAction::SwitchDefaultModel { provider, .. }
         | ReconfigureAction::SyncProviderModels { provider } => {
-            Ok((resolve_bundled_provider(provider)?, None))
+            Ok((resolve_catalog_provider(provider, home)?, None))
         }
         ReconfigureAction::RemoveProvider {
             provider,
             reassign_to,
         } => Ok((
-            resolve_bundled_provider(provider)?,
+            resolve_catalog_provider(provider, home)?,
             match reassign_to {
-                Some(id) => Some(resolve_bundled_provider(id)?),
+                Some(id) => Some(resolve_catalog_provider(id, home)?),
                 None => None,
             },
         )),
@@ -3487,11 +3494,12 @@ fn is_provider_action(action: &ReconfigureAction) -> bool {
 }
 
 /// Commit a provider action. An unwire needs no provider definition, so it
-/// skips the catalog the other four resolve through.
+/// skips the catalog the other four resolve through, under `home`.
 fn commit_provider_action(
     instance: &Instance,
     adapter: &dyn Adapter,
     action: &ReconfigureAction,
+    home: Option<&Path>,
     journal_root: Option<&Path>,
 ) -> Result<crate::provider_render::ProviderChangeOutcome> {
     let options = crate::provider_render::ProviderChangeOptions {
@@ -3502,7 +3510,7 @@ fn commit_provider_action(
             instance, adapter, provider, &options,
         );
     }
-    let (primary, reassign) = resolve_action_providers(action)?;
+    let (primary, reassign) = resolve_action_providers(action, home)?;
     let change = provider_change_with(action, &primary, reassign.as_ref())?;
     crate::provider_render::commit_provider_change(instance, adapter, &change, &options)
 }
@@ -3673,7 +3681,7 @@ pub fn preview_reconfigure_with_home(
                             instance, adapter, provider,
                         ))
                     }
-                    _ => resolve_action_providers(action).and_then(|(primary, reassign)| {
+                    _ => resolve_action_providers(action, home).and_then(|(primary, reassign)| {
                         let change = provider_change_with(action, &primary, reassign.as_ref())?;
                         Ok(crate::provider_render::preview_provider_change(
                             instance, adapter, &change,
@@ -4168,10 +4176,13 @@ pub fn reconfigure_with_home(
 
     // Re-resolve capabilities and health without persisting mirrors (INS-06);
     // reconfigure never fires a live network probe.
-    let capability_sources = crate::capability_resolver::InstanceCapabilitySources::default();
+    let providers = crate::provider::load_all_providers(home).unwrap_or_default();
+    let capability_sources = crate::capability_resolver::InstanceCapabilitySources {
+        providers: &providers,
+        ..crate::capability_resolver::InstanceCapabilitySources::default()
+    };
     let resolved =
         crate::capability_resolver::resolve_for_instance(updated_instance, &capability_sources);
-    let providers = crate::provider::load_bundled_providers().unwrap_or_default();
     let effective =
         crate::provider_render::inspect_effective_provider(updated_instance, adapter, &providers);
     let capability_summary = if resolved.is_empty() {
@@ -4256,7 +4267,7 @@ fn apply_reconfigure_action(
         | ReconfigureAction::SyncProviderModels { .. }
         | ReconfigureAction::RemoveProvider { .. }
         | ReconfigureAction::UnwireProvider { .. } => {
-            let outcome = commit_provider_action(instance, adapter, action, journal_root)?;
+            let outcome = commit_provider_action(instance, adapter, action, home, journal_root)?;
             applied.extend(outcome.applied.iter().cloned());
             for warning in &outcome.warnings {
                 diagnostics.push(format!("provider change warning: {warning}"));
@@ -7307,6 +7318,75 @@ mod tests {
             0,
             "nothing reaches the instance root"
         );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// A definition stored under `<home>/.superai/providers` resolves like a
+    /// bundled one, and only under the home it is stored in.
+    #[test]
+    fn reconfigure_resolves_a_stored_provider_under_its_home() {
+        let tmp = unique_temp("reconfigure_stored_provider");
+        let home = tmp.join("home");
+        let root = tmp.join(".claude-stored");
+        std::fs::create_dir_all(&root).unwrap();
+        let providers = crate::provider::user_providers_dir(&home);
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(
+            providers.join("stored.json"),
+            r#"{
+  "id": "stored-prov",
+  "display_name": "Stored",
+  "base_url": "http://127.0.0.1:9000/providers/x/v1",
+  "auth_style": "bearer",
+  "protocol": "openai_chat",
+  "auth": {"env_var_names": ["STORED_KEY"]},
+  "model_list": [{"id": "model-a"}],
+  "defaults": {"default_model": "model-a"},
+  "endpoints": [{"name": "anthropic", "base_url": "http://127.0.0.1:9000/providers/x",
+                 "protocols": ["anthropic"]}]
+}"#,
+        )
+        .unwrap();
+
+        let registry_path = tmp.join("registry.json");
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "claude-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+        let claude = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: ProviderId::new("stored-prov").unwrap(),
+        }]);
+        let loaded = Registry::load(&registry_path).unwrap();
+
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &claude, &request, Some(&elsewhere))
+                .unwrap();
+        let conflict = preview
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.code == "provider_change_failed")
+            .expect("another home does not know the stored provider");
+        assert!(
+            conflict.message.contains("not in the catalog"),
+            "{}",
+            conflict.message
+        );
+
+        let result =
+            reconfigure_with_home(&registry_path, "work", &claude, &request, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            after["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:9000/providers/x"
+        );
+        assert_eq!(after["model"], "model-a");
         drop(std::fs::remove_dir_all(&tmp));
     }
 
