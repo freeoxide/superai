@@ -45,6 +45,7 @@ Data locations (all under your home directory, nothing in the cloud):
 | `~/.superai/quarantine/` | recoverable deletions: removed instance roots are moved here (digest-verified) before any final delete, and can be restored |
 | `~/.superai/journal/` | per-operation crash journal for the journaled multi-file arms (fixed-path profile activation, instance reconfigure, provider changes); written before the mutation and removed after verified success; skills/MCP/plugin/template-update transactions commit through the same atomic write boundary with side-by-side backups but are not journal-recovered yet. Leftover journals are detected at startup and recovered from |
 | `~/.superai/install_receipts/` | receipts for harness binaries superai installed |
+| `~/.superai/providers/` | provider definitions superai stored itself, today only ones imported from a running llmproxy; names and URLs, never a key, read fresh on every use |
 | `~/.superai/templates/`, `~/.superai/assets/`, `~/.superai/backups/` | fetched template files, shared assets, and superai-managed backup artifacts; uninstall never touches these without explicit intent |
 | `<config>.bak.<millis>.<rand>` | side-by-side backups of every foreign config file before each write; listing and verified restore work from them |
 | `<config_root>/.superai/provider-writes.json` | superai's own record of what a provider change replaced, selector by selector, naming the side-by-side backup that holds the old file; it carries no config value. Unwire reads it to put values back, and it takes its own `.bak` siblings |
@@ -56,11 +57,12 @@ half-written.
 
 ## Security posture
 
-superai is local only. No server, no accounts, and the only outbound traffic
-is an explicit, bounded HTTPS fetch of template files from the repository you
-configure. There is no secret vault and no OAuth: your API key is written
-where the harness already expects it, in the harness's own config, and
-superai adds no store on top (see [docs/goal.md](docs/goal.md#secrets)).
+superai is local only. No server, no accounts. Outbound traffic is bounded:
+an HTTPS fetch of template files from the repository you configure, health
+probes to providers, and, for a provider import, one plain-http GET to an
+llmproxy on `127.0.0.1`. There is no secret vault and no OAuth: your API key
+is written where the harness already expects it, in the harness's own config,
+and superai adds no store on top (see [docs/goal.md](docs/goal.md#secrets)).
 
 Secrets are never echoed. Keys are redacted from diffs, previews,
 diagnostics, records, and test output, and new files carrying secret-shaped

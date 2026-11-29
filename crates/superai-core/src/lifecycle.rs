@@ -1549,6 +1549,32 @@ fn parse_df_available_bytes(stdout: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
+/// The conflicts a planned provider raises against the catalog under `home`: one that will
+/// not load blocks every provider, so it is named apart from an id the catalog does not hold.
+fn provider_catalog_conflicts(provider_id: &ProviderId, home: Option<&Path>) -> Vec<Conflict> {
+    let catalog = crate::provider::load_all_providers(home);
+    let known = catalog.as_ref().is_ok_and(|providers| {
+        providers
+            .iter()
+            .any(|p| p.id.as_str().eq_ignore_ascii_case(provider_id.as_str()))
+    });
+    if let Err(e) = catalog {
+        return vec![Conflict {
+            code: "provider_catalog_unavailable".to_owned(),
+            message: format!("cannot load the provider catalog: {e}"),
+            paths: vec![],
+        }];
+    }
+    if known {
+        return Vec::new();
+    }
+    vec![Conflict {
+        code: "provider_unknown".to_owned(),
+        message: format!("planned provider {provider_id} is not in the provider catalog"),
+        paths: vec![],
+    }]
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single orchestration flow: plan, snapshot, execute, verify read linearly"
@@ -1931,19 +1957,10 @@ fn preflight_create(
     // Provider input validity (INS-02): a planned provider must exist in the
     // provider catalog; an unknown id blocks, never a silent pass.
     if let Some(provider_id) = &request.provider {
-        let known =
-            crate::provider::load_all_providers(home_dir().as_deref()).is_ok_and(|providers| {
-                providers
-                    .iter()
-                    .any(|p| p.id.as_str().eq_ignore_ascii_case(provider_id.as_str()))
-            });
-        if !known {
-            conflicts.push(Conflict {
-                code: "provider_unknown".to_owned(),
-                message: format!("planned provider {provider_id} is not in the provider catalog"),
-                paths: vec![],
-            });
-        }
+        conflicts.extend(provider_catalog_conflicts(
+            provider_id,
+            home_dir().as_deref(),
+        ));
     }
 
     // INS-02/WRP-07: an explicitly chosen daemon port must be free now; a
@@ -3602,7 +3619,7 @@ pub fn preview_reconfigure(
     preview_reconfigure_with_home(registry, name, adapter, request, home_dir().as_deref())
 }
 
-/// [`preview_reconfigure`] with an explicit home scope, so plugin/skills
+/// [`preview_reconfigure`] with an explicit home scope, so plugin, skills and stored provider
 /// resolution (and tests) stay hermetic. Read-only regardless.
 #[expect(
     clippy::too_many_lines,
@@ -4051,7 +4068,7 @@ pub fn reconfigure(
     reconfigure_with_home(registry_path, name, adapter, request, home_dir().as_deref())
 }
 
-/// [`reconfigure`] with an explicit home scope: journal, skills, and plugin
+/// [`reconfigure`] with an explicit home scope: journal, skills, plugin and stored provider
 /// roots resolve under the caller's home (tests stay hermetic).
 #[expect(
     clippy::too_many_lines,
@@ -7321,19 +7338,9 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
-    /// A definition stored under `<home>/.superai/providers` resolves like a
-    /// bundled one, and only under the home it is stored in.
-    #[test]
-    fn reconfigure_resolves_a_stored_provider_under_its_home() {
-        let tmp = unique_temp("reconfigure_stored_provider");
-        let home = tmp.join("home");
-        let root = tmp.join(".claude-stored");
-        std::fs::create_dir_all(&root).unwrap();
-        let providers = crate::provider::user_providers_dir(&home);
-        std::fs::create_dir_all(&providers).unwrap();
-        std::fs::write(
-            providers.join("stored.json"),
-            r#"{
+    /// A valid definition as a user might store one, with an anthropic variant for harnesses
+    /// that pin the messages base.
+    const STORED_PROVIDER: &str = r#"{
   "id": "stored-prov",
   "display_name": "Stored",
   "base_url": "http://127.0.0.1:9000/providers/x/v1",
@@ -7344,9 +7351,19 @@ mod tests {
   "defaults": {"default_model": "model-a"},
   "endpoints": [{"name": "anthropic", "base_url": "http://127.0.0.1:9000/providers/x",
                  "protocols": ["anthropic"]}]
-}"#,
-        )
-        .unwrap();
+}"#;
+
+    /// A definition stored under `<home>/.superai/providers` resolves like a
+    /// bundled one, and only under the home it is stored in.
+    #[test]
+    fn reconfigure_resolves_a_stored_provider_under_its_home() {
+        let tmp = unique_temp("reconfigure_stored_provider");
+        let home = tmp.join("home");
+        let root = tmp.join(".claude-stored");
+        std::fs::create_dir_all(&root).unwrap();
+        let providers = crate::provider::user_providers_dir(&home);
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(providers.join("stored.json"), STORED_PROVIDER).unwrap();
 
         let registry_path = tmp.join("registry.json");
         let mut registry = Registry::load(&registry_path).unwrap();
@@ -9328,6 +9345,41 @@ mod tests {
             "{:?}",
             preview_unknown.conflicts
         );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// A stored definition that will not load blocks preflight for every provider, and the
+    /// conflict names the catalog, not the planned provider; a sound one is known under its home.
+    #[test]
+    fn preflight_names_a_broken_catalog_apart_from_an_unknown_provider() {
+        let tmp = unique_temp("preflight_catalog");
+        let home = tmp.join("home");
+        let dir = crate::provider::user_providers_dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.json"), "{").unwrap();
+        let bundled = ProviderId::new("anthropic").unwrap();
+        let stored = ProviderId::new("stored-prov").unwrap();
+        let unknown = ProviderId::new("no-such-provider").unwrap();
+        // The one conflict a planned provider raises.
+        let only = |provider: &ProviderId, home: Option<&Path>| {
+            let conflicts = provider_catalog_conflicts(provider, home);
+            let [conflict] = conflicts.as_slice() else {
+                panic!("one conflict: {conflicts:?}");
+            };
+            (conflict.code.clone(), conflict.message.clone())
+        };
+
+        let (code, message) = only(&bundled, Some(&home));
+        assert_eq!(code, "provider_catalog_unavailable");
+        assert!(message.contains("broken.json"), "{message}");
+
+        std::fs::remove_file(dir.join("broken.json")).unwrap();
+        assert!(provider_catalog_conflicts(&bundled, Some(&home)).is_empty());
+        assert_eq!(only(&unknown, Some(&home)).0, "provider_unknown");
+
+        std::fs::write(dir.join("stored.json"), STORED_PROVIDER).unwrap();
+        assert!(provider_catalog_conflicts(&stored, Some(&home)).is_empty());
+        assert_eq!(only(&stored, None).0, "provider_unknown");
         drop(std::fs::remove_dir_all(&tmp));
     }
 

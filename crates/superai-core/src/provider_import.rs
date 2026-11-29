@@ -1,7 +1,5 @@
-//! Importing a provider definition from a running llmproxy: one bounded GET
-//! of a loopback gateway's model list, stored under `~/.superai/providers`.
-//! The import sends no credential and stores none; the definition names the
-//! variable a harness reads the client key from.
+//! Importing a provider definition from a running llmproxy into `~/.superai/providers`:
+//! one bounded GET of a loopback gateway's model list, carrying and storing no credential.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
@@ -31,8 +29,8 @@ const MAX_NAME_LEN: usize = 64;
 /// gateway address as given, or text from the body.
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
-    /// The address is not plain http on `127.0.0.1` or `[::1]`, or carries a
-    /// path, userinfo, query or fragment.
+    /// The address is not plain http on `127.0.0.1`, or carries a path,
+    /// userinfo, query or fragment.
     #[error("gateway refused: {reason}")]
     Gateway {
         /// What is wrong with it.
@@ -115,10 +113,8 @@ pub struct ImportedProvider {
     pub dropped: Vec<String>,
 }
 
-/// Import the provider `name` that the llmproxy on `gateway` serves, storing
-/// it as `llmproxy-<name>` under `<home>/.superai/providers`. `gateway` is a
-/// loopback origin such as `http://127.0.0.1:3456`; `env_var` is the name of
-/// the variable holding the gateway's client key. One request, no polling.
+/// Import the provider `name` that the llmproxy on loopback origin `gateway` serves, with one
+/// GET, as `llmproxy-<name>` under `<home>/.superai/providers`; `env_var` names the key variable.
 pub fn import_provider(
     gateway: &str,
     name: &str,
@@ -153,14 +149,12 @@ pub fn import_provider(
     })
 }
 
-/// The one URL an import reads: a loopback origin, then
-/// `/providers/<name>/v1/models`. It exists only through [`ModelsUrl::parse`],
-/// which refuses every other shape, so a request built from it goes nowhere else.
+/// The one URL an import reads: a loopback origin, then `/providers/<name>/v1/models`. It exists
+/// only through [`ModelsUrl::parse`], which refuses every other shape.
 #[derive(Debug)]
 struct ModelsUrl {
-    /// Plain http on `127.0.0.1` or `[::1]`, with no userinfo, query or
-    /// fragment. A host that merely starts with `127.0.0.1` is somebody's DNS
-    /// name, not loopback.
+    /// Plain http on `127.0.0.1`, with no userinfo, query or fragment; a host that merely
+    /// starts with `127.0.0.1` is a DNS name, not loopback.
     origin: String,
     /// The provider, as the gateway spells its route.
     name: String,
@@ -194,12 +188,13 @@ impl ModelsUrl {
     }
 }
 
-/// The loopback origin of `url`, and what follows it.
+/// The loopback origin of `url`, and what follows it. `127.0.0.1` only: the definition
+/// validators refuse a bracketed host, so `[::1]` could not be stored.
 fn split_loopback_url(url: &str) -> Result<(String, &str), ImportError> {
     let refused = |reason: &str| ImportError::Gateway {
         reason: reason.to_owned(),
     };
-    let not_loopback = || refused("must be plain http on 127.0.0.1 or [::1]");
+    let not_loopback = || refused("must be plain http on 127.0.0.1");
     if url
         .chars()
         .any(|c| char::is_control(c) || char::is_whitespace(c))
@@ -212,22 +207,11 @@ fn split_loopback_url(url: &str) -> Result<(String, &str), ImportError> {
         return Err(refused("must carry no userinfo, query or fragment"));
     }
     let bad_port = || refused("port must be 1..=65535");
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(bracketed) => {
-            let (host, after) = bracketed.split_once(']').ok_or_else(not_loopback)?;
-            let port = if after.is_empty() {
-                None
-            } else {
-                Some(after.strip_prefix(':').ok_or_else(bad_port)?)
-            };
-            (format!("[{host}]"), port)
-        }
-        None => match authority.split_once(':') {
-            Some((host, port)) => (host.to_owned(), Some(port)),
-            None => (authority.to_owned(), None),
-        },
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
     };
-    if host != "127.0.0.1" && host != "[::1]" {
+    if host != "127.0.0.1" {
         return Err(not_loopback());
     }
     if let Some(port) = port
@@ -442,9 +426,8 @@ fn catalog(cards: Vec<Card>) -> Result<Catalog, ImportError> {
     })
 }
 
-/// The definition for a catalog: chat on `/v1` is the primary protocol when
-/// the gateway has it, and every other shared route is a variant. Claude Code
-/// appends `/v1/messages` itself, so messages sit on the base without `/v1`.
+/// Chat on `/v1` is the primary protocol when shared, else responses, else messages on the
+/// base without `/v1` (Claude Code appends that itself); every other shared route is a variant.
 fn definition(
     url: &ModelsUrl,
     env_var: &str,
@@ -497,9 +480,8 @@ fn definition(
     Ok(provider)
 }
 
-/// The gateway's model list as a probe, with local intent: the probe gates
-/// refuse a loopback address without it. It carries the key when one is given
-/// for the probe, since the gateway asks for it when it has client keys.
+/// The gateway's model list as a probe, with local intent: the probe gates refuse a loopback
+/// address without it. It carries no key: the probe agent may follow an environment proxy.
 fn model_list_probe(protocol: Protocol) -> ProbeDefinition {
     ProbeDefinition {
         id: "model-list".to_owned(),
@@ -513,7 +495,7 @@ fn model_list_probe(protocol: Protocol) -> ProbeDefinition {
         method: Some("GET".to_owned()),
         headers: BTreeMap::new(),
         body_template: None,
-        uses_auth: true,
+        uses_auth: false,
         timeout_ms: None,
         max_response_bytes: None,
         accepted_status: vec![200],
@@ -530,9 +512,8 @@ fn import_day() -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Store the definition as `<home>/.superai/providers/<id>.json`, never over
-/// a file that is there, and never beside a definition it would duplicate:
-/// either would leave a catalog that refuses to load.
+/// Store the definition as `<home>/.superai/providers/<id>.json`, never over a file that is
+/// there and never beside one it would duplicate: either leaves a catalog that refuses to load.
 fn store(provider: &ProviderDefinition, home: &Path) -> Result<PathBuf, ImportError> {
     let path = user_providers_dir(home).join(format!("{}.json", provider.id.as_str()));
     let seen = snapshot(&path);
@@ -573,6 +554,7 @@ mod tests {
 
     use crate::adapters::claude_code::ClaudeCodeAdapter;
     use crate::adapters::opencode::OpenCodeAdapter;
+    use crate::error::RedactedString;
     use crate::health::{HealthConfig, execute_probe};
     use crate::ids::{HarnessId, InstanceId, InstanceName};
     use crate::instance::Instance;
@@ -788,11 +770,9 @@ mod tests {
             })
     }
 
-    /// A gateway lists models with ids worth dropping: they are named in the
-    /// report, and what is left is stored as data that loads back equal.
-    #[test]
-    fn an_import_stores_a_definition_that_loads_back() {
-        let home = temp_dir_unique("provider-import-store");
+    /// A gateway listing two sound models and two ids to drop, with the provider `alpha`
+    /// imported from it through an origin that carries a trailing slash.
+    fn imported_with_drops(home: &Path) -> (MockGateway, ImportedProvider) {
         let gateway = MockGateway::start(
             ok(&model_list(&json!([
                 card("claude-sonnet-4", ALL, Some(200_000)),
@@ -802,11 +782,21 @@ mod tests {
             ]))),
             1,
         );
-        let imported =
-            import_provider(&gateway.origin, "alpha", "LLMPROXY_ALPHA_KEY", &home).unwrap();
-        let provider = &imported.provider;
-        let base = format!("{}/providers/alpha", gateway.origin);
+        let imported = import_provider(
+            &format!("{}/", gateway.origin),
+            "alpha",
+            "LLMPROXY_ALPHA_KEY",
+            home,
+        )
+        .unwrap();
+        (gateway, imported)
+    }
 
+    /// The ids worth dropping are named in the report, and what is left becomes the catalog.
+    #[test]
+    fn an_import_names_the_ids_it_drops_and_keeps_the_rest() {
+        let home = temp_dir_unique("provider-import-drops");
+        let (_, imported) = imported_with_drops(&home);
         assert_eq!(
             imported.path,
             home.join(".superai")
@@ -820,6 +810,32 @@ mod tests {
                 "model \"bad\\u{7}id\" contains a control character",
             ]
         );
+        let ids: Vec<&str> = imported
+            .provider
+            .model_list
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["claude-sonnet-4", "gpt-5.1"]);
+        let windows: Vec<Option<u64>> = imported
+            .provider
+            .model_list
+            .iter()
+            .map(|model| model.limits.context_tokens)
+            .collect();
+        assert_eq!(windows, [Some(200_000), None]);
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    /// The stored definition serves the routes the models share and loads back equal; it came
+    /// from one request for the model list alone, which carried no credential.
+    #[test]
+    fn the_stored_definition_loads_back_and_serves_the_shared_routes() {
+        let home = temp_dir_unique("provider-import-store");
+        let (gateway, imported) = imported_with_drops(&home);
+        let provider = &imported.provider;
+        let base = format!("{}/providers/alpha", gateway.origin);
+
         assert_eq!(provider.id.as_str(), "llmproxy-alpha");
         assert_eq!(provider.display_name, "alpha");
         assert_eq!(provider.base_url, format!("{base}/v1"));
@@ -827,18 +843,6 @@ mod tests {
         assert_eq!(provider.auth_style, AuthStyle::Bearer);
         assert_eq!(provider.auth.env_var_names, ["LLMPROXY_ALPHA_KEY"]);
         assert_eq!(provider.verified_at.as_deref(), now_iso8601().get(..10));
-        let ids: Vec<&str> = provider
-            .model_list
-            .iter()
-            .map(|model| model.id.as_str())
-            .collect();
-        assert_eq!(ids, ["claude-sonnet-4", "gpt-5.1"]);
-        let windows: Vec<Option<u64>> = provider
-            .model_list
-            .iter()
-            .map(|model| model.limits.context_tokens)
-            .collect();
-        assert_eq!(windows, [Some(200_000), None]);
         let variants: Vec<(&str, &str)> = provider
             .endpoints
             .iter()
@@ -863,10 +867,9 @@ mod tests {
         let [probe] = provider.health_probes.as_slice() else {
             panic!("one probe: {:?}", provider.health_probes);
         };
-        assert!(probe.allow_private_network && probe.uses_auth);
+        assert!(probe.allow_private_network && !probe.uses_auth);
         assert_eq!(probe.path_suffix, "/models");
 
-        // One request, for the model list alone, carrying no credential.
         let head = &gateway.heads()[0];
         assert!(
             head.starts_with("GET /providers/alpha/v1/models HTTP/1.1"),
@@ -895,9 +898,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&home));
     }
 
-    /// Claude Code appends `/v1/messages` itself, so it takes the base without
-    /// `/v1`; `OpenCode` takes the `/v1` base and the variable's name. Neither
-    /// gets a default model, which the import does not pick.
+    /// Claude Code appends `/v1/messages` itself, so it takes the base without `/v1`; `OpenCode`
+    /// takes the `/v1` base and the variable's name. Neither gets a default model.
     #[test]
     fn the_stored_definition_renders_for_claude_code_and_opencode() {
         let home = temp_dir_unique("provider-import-render");
@@ -1004,8 +1006,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
-    /// The probe the definition carries is what lets plain http to loopback
-    /// through the probe gates, which allow no private network by default.
+    /// The probe the definition carries lets plain http to loopback through the probe gates,
+    /// which allow no private network by default, and carries no key even when one is given.
     #[test]
     fn the_imported_probe_reaches_the_loopback_gateway() {
         let home = temp_dir_unique("provider-import-probe");
@@ -1014,18 +1016,28 @@ mod tests {
             panic!("one probe: {:?}", imported.provider.health_probes);
         };
 
-        let result = execute_probe(&imported.provider, probe, &HealthConfig::default(), None);
+        let key = RedactedString::new("sentinel-key-9f3a");
+        let result = execute_probe(
+            &imported.provider,
+            probe,
+            &HealthConfig::default(),
+            Some(&key),
+        );
         assert!(result.base.valid, "{}", result.base.reason);
         assert!(result.base.allow_private_network);
         let heads = gateway.heads();
         assert_eq!(heads.len(), 2, "{heads:?}");
-        assert!(heads[1].starts_with("GET /providers/alpha/v1/models HTTP/1.1"));
+        assert!(
+            heads[1].starts_with("GET /providers/alpha/v1/models HTTP/1.1"),
+            "{heads:?}"
+        );
+        assert!(!heads[1].contains("authorization"), "{heads:?}");
+        assert!(!heads[1].contains("sentinel-key-9f3a"), "{heads:?}");
         drop(std::fs::remove_dir_all(&home));
     }
 
-    /// The gateway serves this one only as messages: the definition is the
-    /// messages base under the anthropic protocol, with no variant, and
-    /// `OpenCode` loads its anthropic package against that same base.
+    /// A catalog served only as messages gives the anthropic protocol on the base without
+    /// `/v1`, with no variant; `OpenCode` loads its anthropic package against that same base.
     #[test]
     fn a_catalog_served_only_as_messages_stays_on_the_messages_base() {
         let home = temp_dir_unique("provider-import-messages");
@@ -1149,8 +1161,8 @@ mod tests {
         }
     }
 
-    /// Only plain http on the numeric loopback host is read, and the address
-    /// as given, which may carry a password, never reaches the error.
+    /// Only plain http on `127.0.0.1` is read, before any request, and the address as given,
+    /// which may carry a password, never reaches the error.
     #[test]
     fn a_gateway_that_is_not_plain_http_on_loopback_is_refused_before_any_request() {
         let home = temp_dir_unique("provider-import-off-loopback");
@@ -1174,9 +1186,12 @@ mod tests {
             "http://127.0.0.2:3456",
             "http://127.1:3456",
             "http://2130706433:3456",
+            "http://[::1]:3456",
+            "http://[::1]",
             "http://[::ffff:127.0.0.1]:3456",
             "http://[0:0:0:0:0:0:0:1]:3456",
             "http://[::1:3456",
+            "http://127.0.0.1:3456/other",
             "http://127.0.0.1:3456/providers",
             "http://127.0.0.1:3456?x=1",
             "http://127.0.0.1:3456#f",
@@ -1195,33 +1210,6 @@ mod tests {
         }
         assert!(stored(&home).is_empty());
         drop(std::fs::remove_dir_all(&home));
-    }
-
-    /// The two loopback spellings are the whole of what the address may be,
-    /// and the request is always the gateway's model-list route under them.
-    #[test]
-    fn the_two_loopback_spellings_are_the_only_origins_accepted() {
-        for gateway in [
-            "http://127.0.0.1:3456",
-            "http://127.0.0.1:3456/",
-            "http://127.0.0.1",
-        ] {
-            let origin = gateway.trim_end_matches('/');
-            let url = ModelsUrl::parse(gateway, "alpha").unwrap();
-            assert_eq!(url.origin, origin);
-            assert_eq!(url.url(), format!("{origin}/providers/alpha/v1/models"));
-        }
-        let url = ModelsUrl::parse("http://[::1]:3456", "alpha").unwrap();
-        assert_eq!(url.url(), "http://[::1]:3456/providers/alpha/v1/models");
-
-        for (gateway, reason) in [
-            ("http://[::1]3456", "port must be"),
-            ("http://127.0.0.1:3456/other", "must be an origin"),
-            ("http://127.0.0.1:3456/providers/../..", "must be an origin"),
-        ] {
-            let err = ModelsUrl::parse(gateway, "alpha").unwrap_err();
-            assert!(err.to_string().contains(reason), "{gateway}: {err}");
-        }
     }
 
     /// A name that cannot be the route, the id and the file name, or a variable

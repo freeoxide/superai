@@ -99,7 +99,10 @@ fn bundled_provider(provider_id: &str) -> Result<ProviderDefinition, VpsError> {
         .ok_or_else(|| {
             crate::vps::validation(
                 "point",
-                format!("no bundled provider named `{provider_id}`"),
+                format!(
+                    "no bundled provider named `{provider_id}`; a stored definition cannot be \
+                     pointed at a deployment, since only its base URL would move"
+                ),
             )
         })
 }
