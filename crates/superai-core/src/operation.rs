@@ -196,14 +196,16 @@ pub struct RedactedDiff {
     pub redacted_fields: Vec<String>,
 }
 
-/// A backup that will be created before the first write to a foreign file.
+/// A backup an operation plans around: one it will create before its first
+/// write to a foreign file, or one already there that an unwire reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupPlan {
     /// Identifier for the backup artifact.
     pub backup_id: BackupId,
-    /// Original path to be backed up.
+    /// Path of the file the backup holds as it was before the write.
     pub source_path: AbsolutePath,
-    /// Where the backup will be written. `None` if the source does not yet exist.
+    /// Where the backup will be written, or already lies for one an unwire
+    /// reads. `None` if the source does not yet exist.
     pub backup_path: Option<AbsolutePath>,
     /// Reason for the backup.
     pub reason: String,

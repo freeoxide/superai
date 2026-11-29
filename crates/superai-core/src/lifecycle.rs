@@ -3473,6 +3473,19 @@ fn provider_change_with<'a>(
     }
 }
 
+/// Whether the action goes through the provider commit, and so rewrites the
+/// write record under the instance root.
+fn is_provider_action(action: &ReconfigureAction) -> bool {
+    matches!(
+        action,
+        ReconfigureAction::ApplyProvider { .. }
+            | ReconfigureAction::SwitchDefaultModel { .. }
+            | ReconfigureAction::SyncProviderModels { .. }
+            | ReconfigureAction::RemoveProvider { .. }
+            | ReconfigureAction::UnwireProvider { .. }
+    )
+}
+
 /// Commit a provider action. An unwire needs no provider definition, so it
 /// skips the catalog the other four resolve through.
 fn commit_provider_action(
@@ -3670,12 +3683,21 @@ pub fn preview_reconfigure_with_home(
                 match planned {
                     Ok(preview) => {
                         if !preview.supported {
+                            let reason = preview.unsupported_reason.unwrap_or_default();
+                            let (code, message) = if unwire {
+                                (
+                                    "provider_unwire_refused",
+                                    format!("provider unwire refused: {reason}"),
+                                )
+                            } else {
+                                (
+                                    "provider_unsupported",
+                                    format!("harness refuses the provider change: {reason}"),
+                                )
+                            };
                             conflicts.push(Conflict {
-                                code: "provider_unsupported".to_owned(),
-                                message: format!(
-                                    "harness refuses the provider change: {}",
-                                    preview.unsupported_reason.unwrap_or_default()
-                                ),
+                                code: code.to_owned(),
+                                message,
                                 paths: vec![],
                             });
                             continue;
@@ -4076,6 +4098,14 @@ pub fn reconfigure_with_home(
         {
             capture_revert(&target.1, &mut reverts);
         }
+        // A provider action rewrites the write record too; a rollback takes
+        // it back with the file, or the two disagree afterwards.
+        if is_provider_action(action) {
+            capture_revert(
+                &crate::provider_writes::record_path(&instance),
+                &mut reverts,
+            );
+        }
         let committed = apply_reconfigure_action(
             &instance,
             adapter,
@@ -4090,8 +4120,7 @@ pub fn reconfigure_with_home(
             Ok(taken) => taken,
             Err(failure) => {
                 // First action failed: nothing applied, the typed error stands; a mid-list
-                // failure rolls the applied actions back. A first provider change
-                // whose write record then failed stays applied, as its reason says.
+                // failure rolls the applied actions back.
                 if order == 0 {
                     return Err(failure);
                 }
@@ -4232,12 +4261,17 @@ fn apply_reconfigure_action(
             for warning in &outcome.warnings {
                 diagnostics.push(format!("provider change warning: {warning}"));
             }
+            let done = if matches!(action, ReconfigureAction::UnwireProvider { .. }) {
+                "unwired"
+            } else {
+                "mutated"
+            };
             verification.push(VerificationResult {
                 path: AbsolutePath::from_path(&outcome.path)
                     .unwrap_or_else(|_| instance.config_root.clone()),
                 kind: VerificationKind::Parse,
                 passed: true,
-                message: "provider mutation committed (foreign entries preserved)".to_owned(),
+                message: format!("provider {done} committed (foreign entries preserved)"),
             });
             return Ok(outcome.backups);
         }
@@ -7461,43 +7495,35 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
-    /// INS-06: `UnwireProvider` goes through the same preview and commit as
-    /// the other provider actions. The preview names the backup it reads and
-    /// the result the backup it took; the key the apply replaced returns to
-    /// the file and reaches neither.
-    #[test]
-    fn reconfigure_unwires_a_provider_from_its_recorded_writes() {
-        let tmp = unique_temp("reconfigure_unwire");
+    /// An `OpenCode` config with one entry whose key field holds `key`.
+    fn opencode_seed(key: &str) -> String {
+        format!(r#"{{"provider": {{"glm": {{"options": {{"apiKey": "{key}"}}}}}}}}"#)
+    }
+
+    /// An `OpenCode` instance named `work` with `seed` as its `opencode.json`:
+    /// the registry path, a home under the temp dir and the config path.
+    fn opencode_work(tmp: &Path, seed: &str) -> (PathBuf, PathBuf, PathBuf) {
         let home = tmp.join("home");
         let registry_path = tmp.join("registry.json");
         let root = tmp.join(".opencode-work");
         std::fs::create_dir_all(&root).unwrap();
         let config = root.join("opencode.json");
-        let sentinel = "not-shaped-like-a-key-sentinel-12345";
-        std::fs::write(
-            &config,
-            format!(r#"{{"provider": {{"glm": {{"options": {{"apiKey": "{sentinel}"}}}}}}}}"#),
-        )
-        .unwrap();
-
+        std::fs::write(&config, seed).unwrap();
         let mut registry = Registry::load(&registry_path).unwrap();
-        let inst = Instance {
-            id: InstanceId::new("id-reconf-unwire").unwrap(),
-            name: InstanceName::new("work").unwrap(),
-            harness: HarnessId::new("opencode").unwrap(),
-            config_root: AbsolutePath::from_path(&root).unwrap(),
-            binary: None,
-            wrapper: None,
-            isolation: Isolation::RelocatedRoot,
-            origin: InstanceOrigin::Created,
-            ownership: Ownership::SuperaiCreated,
-            template: None,
-            created_at: now_iso8601(),
-            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
-        };
-        registry.insert(inst).unwrap();
+        registry
+            .insert(make_instance("work", &root, "opencode"))
+            .unwrap();
         registry.store(&registry_path).unwrap();
+        (registry_path, home, config)
+    }
 
+    /// INS-06: `UnwireProvider` goes through the same preview and commit as the other
+    /// provider actions; the key the apply replaced returns and reaches no output.
+    #[test]
+    fn reconfigure_unwires_a_provider_from_its_recorded_writes() {
+        let tmp = unique_temp("reconfigure_unwire");
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        let (registry_path, home, config) = opencode_work(&tmp, &opencode_seed(sentinel));
         let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
         let glm = ProviderId::new("glm").unwrap();
         let apply = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
@@ -7558,19 +7584,132 @@ mod tests {
             !format!("{result:?}").contains(sentinel),
             "result leaked the key: {result:?}"
         );
+        assert!(
+            result.verification.iter().any(|checked| checked.message
+                == "provider unwired committed (foreign entries preserved)"),
+            "{:?}",
+            result.verification
+        );
         let after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!(after["provider"]["glm"]["options"]["apiKey"], sentinel);
+        drop(std::fs::remove_dir_all(&tmp));
+    }
 
-        // Nothing is recorded now: a second unwire is the typed refusal.
-        let stable = std::fs::read(&config).unwrap();
+    /// INS-06: an unwire with nothing recorded is refused at the preview as an unwire
+    /// refusal, plans no write, and the commit stops at that conflict.
+    #[test]
+    fn an_unwire_with_nothing_recorded_is_refused_at_the_preview() {
+        let tmp = unique_temp("reconfigure_unwire_refused");
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        let seed = opencode_seed(sentinel);
+        let (registry_path, home, config) = opencode_work(&tmp, &seed);
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let unwire = ReconfigureRequest::new(vec![ReconfigureAction::UnwireProvider {
+            provider: ProviderId::new("glm").unwrap(),
+        }]);
+
+        let loaded = Registry::load(&registry_path).unwrap();
+        let refused =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &unwire, Some(&home)).unwrap();
+        assert!(
+            refused.actions.is_empty() && refused.diffs.is_empty() && refused.backups.is_empty(),
+            "{refused:?}"
+        );
+        assert_eq!(refused.conflicts.len(), 1, "{:?}", refused.conflicts);
+        assert_eq!(refused.conflicts[0].code, "provider_unwire_refused");
+        assert_eq!(
+            refused.conflicts[0].message,
+            "provider unwire refused: provider `glm` has no recorded write on this instance; \
+             nothing to put back"
+        );
         match reconfigure_with_home(&registry_path, "work", &adapter, &unwire, Some(&home)) {
-            Err(CoreError::Validation { reason, .. }) => {
-                assert!(reason.contains("no recorded write"), "{reason}");
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "preview");
+                assert!(reason.contains("provider_unwire_refused"), "{reason}");
             }
             other => panic!("expected the refusal, got {:?}", other.is_ok()),
         }
-        assert_eq!(std::fs::read(&config).unwrap(), stable);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        assert_eq!(
+            std::fs::read_dir(config.parent().unwrap()).unwrap().count(),
+            1,
+            "no record, no backup"
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// INS-06: a provider action changes the write record with the file, so a rolled-back
+    /// request takes the record back too and the provider can still be unwired.
+    #[test]
+    fn a_rolled_back_request_takes_the_write_record_back_with_the_file() {
+        let tmp = unique_temp("reconfigure_rollback_record");
+        let home = tmp.join("home");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("settings.json");
+        let seed = r#"{"model":"sonnet","env":{"ANTHROPIC_BASE_URL":"https://user.example.com"}}"#;
+        std::fs::write(&settings, seed).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "claude-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let anthropic = ProviderId::new("anthropic").unwrap();
+        let apply = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: anthropic.clone(),
+        }]);
+        reconfigure_with_home(&registry_path, "work", &adapter, &apply, Some(&home)).unwrap();
+        let applied = std::fs::read(&settings).unwrap();
+        let record = root.join(crate::provider_writes::PROVIDER_WRITES_FILE);
+        let recorded = std::fs::read(&record).unwrap();
+        assert_ne!(std::fs::read_to_string(&settings).unwrap(), seed);
+
+        // The unwire lands; the relink after it needs a home, so it fails and
+        // the request rolls back.
+        let request = ReconfigureRequest::new(vec![
+            ReconfigureAction::UnwireProvider {
+                provider: anthropic.clone(),
+            },
+            ReconfigureAction::RelinkSkills,
+        ]);
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, None).unwrap();
+        assert!(!result.success, "{:?}", result.diagnostics_redacted);
+        assert_eq!(
+            result.rollback_status,
+            RollbackStatus::Succeeded,
+            "{:?}",
+            result.diagnostics_redacted
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            applied,
+            "the file is back"
+        );
+        assert_eq!(
+            std::fs::read(&record).unwrap(),
+            recorded,
+            "and so is the record"
+        );
+
+        // So the provider unwires afterwards as if nothing had happened.
+        let unwire = ReconfigureRequest::new(vec![ReconfigureAction::UnwireProvider {
+            provider: anthropic,
+        }]);
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &unwire, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            serde_json::from_str::<serde_json::Value>(seed).unwrap()
+        );
         drop(std::fs::remove_dir_all(&tmp));
     }
 

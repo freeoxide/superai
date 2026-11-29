@@ -47,6 +47,7 @@ Data locations (all under your home directory, nothing in the cloud):
 | `~/.superai/install_receipts/` | receipts for harness binaries superai installed |
 | `~/.superai/templates/`, `~/.superai/assets/`, `~/.superai/backups/` | fetched template files, shared assets, and superai-managed backup artifacts; uninstall never touches these without explicit intent |
 | `<config>.bak.<millis>.<rand>` | side-by-side backups of every foreign config file before each write; listing and verified restore work from them |
+| `<config_root>/.superai/provider-writes.json` | superai's own record of what a provider change replaced, selector by selector, naming the side-by-side backup that holds the old file; it carries no config value. Unwire reads it to put values back, and it takes its own `.bak` siblings |
 
 Recovery is always local and file-based: restore a backup, restore from
 quarantine, or let startup recovery replay or undo a journaled operation. A
