@@ -303,43 +303,6 @@ pub fn load_receipts(home: &Path) -> Result<Vec<InstallReceipt>, CoreError> {
     Ok(out)
 }
 
-/// The harness's receipt files in directory order, each read and validated
-/// on the way out; `method: None` admits every method's file.
-fn harness_receipts(
-    home: &Path,
-    harness: &HarnessId,
-    method: Option<&InstallMethodKind>,
-) -> Result<impl Iterator<Item = Result<(PathBuf, InstallReceipt), CoreError>>, CoreError> {
-    let prefix = format!("{}-", harness.as_str());
-    let wanted = method.map(|m| format!("{prefix}{}.json", method_id(m)));
-    let entries = read_receipts_dir(home)?.into_iter().flatten();
-    Ok(entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(move |path| {
-            let name = path
-                .file_name()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            name.starts_with(&prefix)
-                && name.to_ascii_lowercase().ends_with(".json")
-                && wanted.as_deref().is_none_or(|w| name == w)
-        })
-        .map(|path| Ok((path.clone(), read_receipt(&path)?))))
-}
-
-/// Find the persisted receipt for `(harness, method)` (PKG-08 ownership
-/// preflight). `method: None` matches any method's receipt for the harness.
-pub fn find_receipt(
-    home: &Path,
-    harness: &HarnessId,
-    method: Option<&InstallMethodKind>,
-) -> Result<Option<InstallReceipt>, CoreError> {
-    Ok(harness_receipts(home, harness, method)?
-        .next()
-        .transpose()?
-        .map(|(_, receipt)| receipt))
-}
-
 /// The receipt that names the binary at `path`; one for another copy of the
 /// harness proves nothing. Two naming it through different managers are an error.
 fn receipt_for_path(
@@ -347,9 +310,18 @@ fn receipt_for_path(
     harness: &HarnessId,
     path: &Path,
 ) -> Result<Option<InstallReceipt>, CoreError> {
+    let prefix = format!("{}-", harness.as_str());
+    let entries = read_receipts_dir(home)?.into_iter().flatten();
     let mut found: Option<(PathBuf, InstallReceipt)> = None;
-    for matched in harness_receipts(home, harness, None)? {
-        let (file, receipt) = matched?;
+    for entry in entries.flatten() {
+        let file = entry.path();
+        let name = file
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        if !name.starts_with(&prefix) || !name.to_ascii_lowercase().ends_with(".json") {
+            continue;
+        }
+        let receipt = read_receipt(&file)?;
         if !same_binary_path(&receipt.path, path) {
             continue;
         }
@@ -1139,8 +1111,8 @@ enum Provenance {
     None,
 }
 
-/// A live manager listing outranks the receipt, and the receipt outranks
-/// guessing.
+/// A manager listing outranks the receipt, the receipt outranks guessing;
+/// the listing counts whether it found the binary or was folded into the hit.
 fn resolve_provenance(
     home: &Path,
     harness: &HarnessId,
@@ -1148,7 +1120,10 @@ fn resolve_provenance(
 ) -> Result<Provenance, CoreError> {
     let receipt = receipt_for_path(home, harness, &detection.path)?;
     let by_receipt = receipt.as_ref().map(|r| r.method.clone());
-    let method = detection_source_to_method(&detection.source).or(by_receipt);
+    let by_listing = std::iter::once(&detection.source)
+        .chain(detection.also_found_by.iter())
+        .find_map(detection_source_to_method);
+    let method = by_listing.or(by_receipt);
     Ok(match method {
         Some(method) => Provenance::Method { method, receipt },
         None => Provenance::None,
@@ -1299,8 +1274,8 @@ pub fn execute_update_with_runner(
             reason: format!("harness `{harness_id}` not in install catalog"),
         })?;
     let from = detected_version(entry, detect_opts);
-    // A bare version is a caret requirement, so an install at or above the
-    // registry inside the same major is current too and is never downgraded.
+    // A bare version is a caret requirement, the same predicate install
+    // uses: an install it admits is already current.
     if let (Some(available), Some(current)) = (plan.available_version.as_deref(), from.as_deref())
         && version_satisfies(available, current)
     {
@@ -2489,7 +2464,7 @@ mod tests {
     }
 
     /// A binary found only through PATH, with no receipt naming it, is refused
-    /// before any plan exists; the explicit-allow flag this name recalls is gone.
+    /// before any plan exists and stays on disk untouched.
     #[cfg(unix)]
     #[test]
     fn uninstall_blocks_foreign_manual_file_without_explicit() {
@@ -2706,11 +2681,10 @@ mod tests {
         let loaded = load_receipts(&home).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].version, "1.2.3");
-        let found = find_receipt(&home, &harness, Some(&InstallMethodKind::Mise)).unwrap();
-        assert!(found.is_some());
+        let verified = receipt.expect("fresh install must be claimed");
         assert_eq!(
-            found.unwrap().path,
-            receipt.unwrap().path,
+            receipt_for_path(&home, &harness, &verified.path).unwrap(),
+            Some(verified),
             "persisted receipt must match the verified one"
         );
 
@@ -2909,7 +2883,6 @@ mod tests {
             path: home.join("bin/codex"),
         };
         let file = receipt_path(&home, "codex-cli", &InstallMethodKind::Npm);
-        let npm = Some(&InstallMethodKind::Npm);
 
         fs::set_permissions(&receipts, fs::Permissions::from_mode(0o777)).unwrap();
         let err = persist_receipt(&home, &harness, &receipt).unwrap_err();
@@ -2930,16 +2903,14 @@ mod tests {
 
         // A receipt someone planted there is no proof of ownership.
         fs::write(&file, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
-        let planted = find_receipt(&home, &harness, npm);
-        assert!(refused(&planted), "{planted:?}");
-        let provenance = receipt_for_path(&home, &harness, &receipt.path);
-        assert!(refused(&provenance), "{provenance:?}");
+        let for_path = receipt_for_path(&home, &harness, &receipt.path);
+        assert!(refused(&for_path), "{for_path:?}");
         let loaded = load_receipts(&home);
         assert!(refused(&loaded), "{loaded:?}");
 
         fs::set_permissions(&receipts, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            find_receipt(&home, &harness, npm).unwrap(),
+            receipt_for_path(&home, &harness, &receipt.path).unwrap(),
             Some(receipt.clone())
         );
         assert_eq!(load_receipts(&home).unwrap(), vec![receipt.clone()]);
@@ -3214,8 +3185,45 @@ mod tests {
             Err(CoreError::AmbiguousOwnership { .. })
         ));
 
-        drop(fs::remove_dir_all(&tmp));
-        drop(fs::remove_dir_all(&home));
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// A receipt that does not parse refuses both verbs outright. It never
+    /// reads as no receipt, whichever copy of the harness it would name.
+    #[cfg(unix)]
+    #[test]
+    fn an_unparseable_receipt_is_an_error_not_an_absent_one() {
+        fn unparseable<T>(result: &Result<T, CoreError>) -> bool {
+            matches!(
+                result,
+                Err(CoreError::Validation { field, .. }) if field == "install_receipt"
+            )
+        }
+        let tmp = make_temp_dir("receipt-unparseable");
+        let home = make_temp_dir("home-receipt-unparseable");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        write_version_exe(&tmp, "codex", "1.2.3");
+        fs::create_dir_all(receipts_root(&home)).unwrap();
+        fs::write(
+            receipt_path(&home, "codex-cli", &InstallMethodKind::Npm),
+            b"{",
+        )
+        .unwrap();
+        let opts = path_only_opts(&tmp, &home);
+
+        assert!(unparseable(&plan_update(
+            &harness,
+            &opts,
+            None,
+            false,
+            Some("2.0.0"),
+            &home
+        )));
+        assert!(unparseable(&plan_uninstall(&harness, &opts, None, &home)));
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
     }
 
     #[cfg(unix)]
@@ -3626,8 +3634,8 @@ mod tests {
         }
     }
 
-    /// An install at or ahead of the available version inside the same major
-    /// is current and runs nothing; a bare version is a caret requirement.
+    /// An install the caret requirement of the available version admits is
+    /// current and runs nothing: 2.0.0 and 2.1.0 with 2.0.0 available.
     #[cfg(unix)]
     #[test]
     fn update_runs_nothing_when_the_install_is_already_current() {
@@ -3863,6 +3871,19 @@ mod tests {
             ),
             Err(CoreError::InstallProvenanceUnknown { .. })
         ));
+        // A PATH hit the npm listing was folded into is npm's; a folded
+        // listing that names no method decides nothing.
+        let mut folded = seen_by("/opt/nowhere/codex", DetectionSource::Path);
+        folded.also_found_by.push(DetectionSource::Npm);
+        assert_eq!(
+            proven(&folded, "uninstall").unwrap(),
+            (InstallMethodKind::Npm, None)
+        );
+        folded.also_found_by = vec![DetectionSource::SystemPackage];
+        assert!(matches!(
+            proven(&folded, "uninstall"),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
 
         // A receipt through another manager for this binary does not outrank
         // the listing; found by PATH only, that receipt decides.
@@ -3884,6 +3905,110 @@ mod tests {
             .unwrap(),
             (InstallMethodKind::Cargo, Some(cargo))
         );
+
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// Fake package manager: a `#!/bin/sh` script with the given body.
+    #[cfg(unix)]
+    fn write_manager(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+
+    /// A binary on PATH that npm's own listing names too is npm's, with no
+    /// receipt anywhere or with one through another manager.
+    #[cfg(unix)]
+    #[test]
+    fn a_binary_on_path_that_npm_lists_plans_through_npm() {
+        let tmp = make_temp_dir("npm-listed");
+        let home = make_temp_dir("home-npm-listed");
+        let bin_dir = tmp.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let codex = write_version_exe(&bin_dir, "codex", "1.2.3");
+        // The listing names the package and `tmp` as the global prefix, so
+        // detection derives `tmp/bin/codex`, which is the PATH hit.
+        write_manager(
+            &tmp,
+            "npm",
+            &format!(
+                "if [ \"$1\" = \"prefix\" ]; then echo \"{}\"; else echo '{{\"dependencies\":{{\"@openai/codex\":{{\"version\":\"1.2.3\"}}}}}}'; fi",
+                tmp.display()
+            ),
+        );
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![bin_dir.clone(), tmp.clone()]),
+            probe_npm: true,
+            ..path_only_opts(&bin_dir, &home)
+        };
+
+        let update = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
+        assert_eq!(update.method, InstallMethodKind::Npm);
+        assert_eq!(update.current_path.as_deref(), Some(codex.as_path()));
+        assert_eq!(
+            update.command_preview.args,
+            ["update", "-g", "@openai/codex"]
+        );
+        let uninstall = plan_uninstall(&harness, &opts, None, &home).unwrap();
+        assert_eq!(uninstall.preflight.method, InstallMethodKind::Npm);
+        assert!(!uninstall.preflight.receipt_owned);
+
+        // Pinned as the configured binary too, it is hit twice; the PATH hit
+        // that wins still carries the listing.
+        let opts = DetectOptions {
+            configured_binary: Some(codex.clone()),
+            ..opts
+        };
+        let update = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
+        assert_eq!(update.method, InstallMethodKind::Npm);
+        assert_eq!(update.current_path.as_deref(), Some(codex.as_path()));
+
+        let cargo = receipt_of(InstallMethodKind::Cargo, "codex-cli", &codex);
+        persist_receipt(&home, &harness, &cargo).unwrap();
+        let update = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
+        assert_eq!(update.method, InstallMethodKind::Npm);
+        let uninstall = plan_uninstall(&harness, &opts, None, &home).unwrap();
+        assert_eq!(uninstall.preflight.method, InstallMethodKind::Npm);
+        assert_eq!(uninstall.preflight.receipt, Some(cargo));
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// A mise shim on PATH is mise's install: both verbs plan through mise
+    /// with no receipt anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_mise_shim_on_path_plans_through_mise() {
+        let home = make_temp_dir("home-mise-shim");
+        let shim_dir = home.join(".local/share/mise/shims");
+        fs::create_dir_all(&shim_dir).unwrap();
+        write_version_exe(&shim_dir, "codex", "1.2.3");
+        // A mise that is present but manages nothing, so the shim is all it
+        // reports; a fake, so no real one is asked.
+        write_manager(
+            &home,
+            "mise",
+            "if [ \"$1\" = \"--version\" ]; then echo \"2024.1.0\"; else exit 1; fi",
+        );
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![shim_dir.clone(), home.clone()]),
+            probe_mise: true,
+            ..path_only_opts(&shim_dir, &home)
+        };
+
+        let update = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
+        assert_eq!(update.method, InstallMethodKind::Mise);
+        assert_eq!(update.command_preview.executable, "mise");
+        assert_eq!(update.command_preview.args, ["upgrade", "codex"]);
+        let uninstall = plan_uninstall(&harness, &opts, None, &home).unwrap();
+        assert_eq!(uninstall.preflight.method, InstallMethodKind::Mise);
+        assert!(!uninstall.preflight.receipt_owned);
 
         drop(fs::remove_dir_all(home));
     }
@@ -4081,15 +4206,15 @@ mod tests {
             ["install", "-g", "@anthropic-ai/claude-code@1.2.3"]
         );
         assert!(specs[0].clear_env, "the bridge posture is forced");
-        assert!(
-            find_receipt(
+        assert_eq!(
+            receipt_for_path(
                 &home,
                 &HarnessId::new("claude-code").unwrap(),
-                Some(&InstallMethodKind::Npm)
+                &tmp.join("claude")
             )
-            .unwrap()
-            .is_some(),
-            "the receipt must persist after verification"
+            .unwrap(),
+            Some(receipt),
+            "the receipt must persist after verification and name the installed binary"
         );
         drop(fs::remove_dir_all(&tmp));
         drop(fs::remove_dir_all(&home));
