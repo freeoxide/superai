@@ -26,6 +26,7 @@ pub(crate) fn contains_shell_metachars(value: &str) -> bool {
     shell_metachar_in(value).is_some()
 }
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{PipeReader, Read};
@@ -36,7 +37,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::error::CoreError;
+use crate::error::{CoreError, RedactedString};
 
 /// Maximum combined stdout+stderr captured per command (1 MiB).
 pub const MAX_OUTPUT_BYTES: usize = 1_048_576;
@@ -70,6 +71,30 @@ pub const REDACT_FLAGS: &[&str] = &[
     "--password-command",
     "--email",
 ];
+
+// Fragments matched against the upper-cased name of an env var whose value
+// is then scrubbed like a flag value.
+const REDACT_ENV_KEYS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "APIKEY",
+    "PRIVATE_KEY",
+    "PASSPHRASE",
+    "PASSCOMMAND",
+    "AUTH",
+    "BEARER",
+    "GH_",
+    "CREDENTIAL",
+    "ACCESS_KEY",
+    "ACCESSKEY",
+];
+
+// A shorter value would take ordinary words out of the output far more
+// often than it hides a secret.
+const MIN_SCRUB_LEN: usize = 3;
 
 /// Captured output of a completed command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +144,8 @@ pub struct ExecuteOpts {
     /// Combined byte cap on captured stdout+stderr; a child that crosses it
     /// is killed.
     pub output_limit: Option<usize>,
-    /// Whether to redact sensitive args in error messages.
+    /// Whether sensitive flag and env values are redacted in error messages
+    /// and scrubbed from the captured output.
     pub redact: bool,
 }
 
@@ -189,20 +215,65 @@ pub fn display_command(executable: &str, args: &[String], redact: bool) -> Strin
     out
 }
 
-/// Scrub secret-bearing stderr, best-effort: any redact-flag keyword seen
-/// in the field replaces the whole field with `[REDACTED]`.
-pub fn scrub_stderr(stderr: &str, redact: bool) -> String {
-    if redact {
-        let lower = stderr.to_ascii_lowercase();
-        for flag in REDACT_FLAGS {
-            if lower.contains(flag.trim_start_matches('-')) {
-                return "[REDACTED]".to_owned();
-            }
+/// The flag values `redact_args` masks in `args` plus secret-named `env`
+/// values, blank and too-short ones left out, longest first.
+pub(crate) fn sensitive_values(args: &[String], env: &[(String, String)]) -> Vec<String> {
+    let mut found: Vec<&str> = Vec::new();
+    let mut takes_value = false;
+    for arg in args {
+        if takes_value {
+            found.push(arg);
+            takes_value = false;
+            continue;
         }
-        stderr.to_owned()
-    } else {
-        stderr.to_owned()
+        let inline = REDACT_FLAGS.iter().find_map(|flag| {
+            arg.strip_prefix(*flag)
+                .and_then(|rest| rest.strip_prefix('='))
+        });
+        match inline {
+            // `--flag=` leaves the value to the next argument.
+            Some("") => takes_value = true,
+            Some(value) => found.push(value),
+            None => takes_value = REDACT_FLAGS.contains(&arg.as_str()),
+        }
     }
+    for (name, value) in env {
+        let upper = name.to_uppercase();
+        if REDACT_ENV_KEYS.iter().any(|key| upper.contains(key)) {
+            found.push(value);
+        }
+    }
+    found.retain(|value| value.len() >= MIN_SCRUB_LEN && !value.trim().is_empty());
+    found.sort_unstable();
+    found.dedup();
+    found.sort_by_key(|value| Reverse(value.len()));
+    found.iter().map(|&value| value.to_owned()).collect()
+}
+
+/// Replace every `values` entry in `text` with the redaction placeholder.
+pub(crate) fn scrub(mut text: String, values: &[String]) -> String {
+    for value in values {
+        if text.contains(value.as_str()) {
+            text = text.replace(value.as_str(), RedactedString::placeholder());
+        }
+    }
+    text
+}
+
+/// Both captured streams with the sensitive values of `args` and `env`
+/// replaced; with `redact` off they are returned as captured.
+fn scrub_output(
+    stdout: String,
+    stderr: String,
+    args: &[String],
+    env: &[(String, String)],
+    redact: bool,
+) -> (String, String) {
+    if !redact {
+        return (stdout, stderr);
+    }
+    let values = sensitive_values(args, env);
+    (scrub(stdout, &values), scrub(stderr, &values))
 }
 
 /// Fold ASCII a-z to A-Z across UTF-16 units; every other unit (non-ASCII,
@@ -357,11 +428,17 @@ pub fn run_command(
             reason: "executable must not contain NUL".to_owned(),
         });
     }
-    for arg in args {
+    for (index, arg) in args.iter().enumerate() {
         if arg.contains('\0') {
+            // Under redaction the argument may be the secret itself.
+            let reason = if opts.redact {
+                format!("argument at index {index} must not contain NUL")
+            } else {
+                format!("arg must not contain NUL: `{arg}`")
+            };
             return Err(CoreError::Validation {
                 field: "arg".to_owned(),
-                reason: format!("arg must not contain NUL: `{arg}`"),
+                reason,
             });
         }
     }
@@ -391,9 +468,9 @@ pub fn run_command(
 
     let stdout = String::from_utf8_lossy(&stdout_raw).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_raw).into_owned();
-    let stderr_scrubbed = scrub_stderr(&stderr, opts.redact);
+    let (stdout, stderr) = scrub_output(stdout, stderr, args, &opts.env, opts.redact);
 
-    Ok(ProcessOutput::new(stdout, stderr_scrubbed, exit_code))
+    Ok(ProcessOutput::new(stdout, stderr, exit_code))
 }
 
 /// One byte tally for both output streams of a child. The reader that
@@ -1278,6 +1355,115 @@ mod tests {
         assert!(
             format!("{err}").contains("not found on PATH"),
             "expected the PATH-resolution error, got: {err}"
+        );
+    }
+
+    /// Run `echo` over `args` with redaction on; its stdout line.
+    fn redacted_echo(args: &[&str]) -> String {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let opts = ExecuteOpts {
+            redact: true,
+            ..Default::default()
+        };
+        run_command("echo", &args, &opts).unwrap().stdout
+    }
+
+    /// `sh -c` prints the value after `--token` (`$2`) on both streams.
+    #[cfg(unix)]
+    fn token_echo(redact: bool) -> ProcessOutput {
+        let args = [
+            "-c".to_owned(),
+            "echo auth failed for $2 >&2; echo issued $2".to_owned(),
+            "sh".to_owned(),
+            "--token".to_owned(),
+            "hunter2-secret".to_owned(),
+        ];
+        let opts = ExecuteOpts {
+            redact,
+            ..Default::default()
+        };
+        run_command("/bin/sh", &args, &opts).unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_redacts_sensitive_values_from_both_streams() {
+        let out = token_echo(true);
+        assert_eq!(out.stderr, "auth failed for [REDACTED]\n");
+        assert_eq!(out.stdout, "issued [REDACTED]\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_redact_off_returns_the_raw_streams() {
+        let out = token_echo(false);
+        assert_eq!(out.stderr, "auth failed for hunter2-secret\n");
+        assert_eq!(out.stdout, "issued hunter2-secret\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_redacts_secret_named_env_values_only() {
+        let opts = ExecuteOpts {
+            clear_env: true,
+            env: vec![
+                ("API_TOKEN".to_owned(), "env-secret-123".to_owned()),
+                ("HOME".to_owned(), "/home/superai-test".to_owned()),
+            ],
+            redact: true,
+            ..Default::default()
+        };
+        let script = "echo token=$API_TOKEN home=$HOME".to_owned();
+        let out = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap();
+        assert_eq!(out.stdout, "token=[REDACTED] home=/home/superai-test\n");
+    }
+
+    #[test]
+    fn run_command_leaves_short_and_blank_values_alone() {
+        let args = ["--token", "ab", "--secret", "   ", "ab cd abc"];
+        assert_eq!(redacted_echo(&args), format!("{}\n", args.join(" ")));
+    }
+
+    #[test]
+    fn run_command_scrubs_the_inline_forms() {
+        assert_eq!(
+            redacted_echo(&["--api-key=hunter3"]),
+            "--api-key=[REDACTED]\n"
+        );
+        assert_eq!(
+            redacted_echo(&["--token=", "hunter2-secret"]),
+            "--token= [REDACTED]\n"
+        );
+    }
+
+    /// `abcdef` holds `abc`: the longer value goes first, or its tail stays.
+    #[test]
+    fn run_command_scrubs_the_longest_value_first() {
+        assert_eq!(
+            redacted_echo(&["--token", "abcdef", "--secret", "abc"]),
+            "--token [REDACTED] --secret [REDACTED]\n"
+        );
+    }
+
+    #[test]
+    fn run_command_nul_argument_is_not_echoed_under_redaction() {
+        let args = ["--token".to_owned(), "hunter2\u{0}secret".to_owned()];
+        let opts = ExecuteOpts {
+            redact: true,
+            ..Default::default()
+        };
+        let err = run_command("echo", &args, &opts).unwrap_err();
+        let text = format!("{err}");
+        assert!(
+            text.contains("argument at index 1 must not contain NUL"),
+            "the refusal must name the position, got: {text}"
+        );
+        assert!(!text.contains("hunter2"), "{text}");
+
+        let err = run_command("echo", &args, &ExecuteOpts::default()).unwrap_err();
+        assert!(
+            format!("{err}").contains("arg must not contain NUL: `hunter2\u{0}secret`"),
+            "without redaction the argument is still named: {err}"
         );
     }
 }

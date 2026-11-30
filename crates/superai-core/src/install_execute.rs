@@ -756,11 +756,7 @@ fn run_install(
                     reason: format!(
                         "install command `{display}` failed with {:?}: {}",
                         out.exit_code,
-                        if redact {
-                            "[REDACTED]"
-                        } else {
-                            out.stderr.trim()
-                        }
+                        out.stderr.trim()
                     ),
                 });
             }
@@ -1103,7 +1099,7 @@ fn detection_source_to_method(source: &DetectionSource) -> Option<InstallMethodK
 /// package manager; tests inject a fake, never a real `npm`/`brew`/`cargo`.
 pub trait UpdateCommandRunner {
     /// Run the update command. `executable`/`args` mirror the plan's
-    /// `command_preview`; `redact` selects redacted output handling.
+    /// `command_preview`; under `redact` the output must come back scrubbed.
     fn run(
         &self,
         executable: &str,
@@ -1202,11 +1198,7 @@ pub fn execute_update_with_runner(
             reason: format!(
                 "update command `{display}` failed with {:?}: {}",
                 out.exit_code,
-                if redact {
-                    "[REDACTED]"
-                } else {
-                    out.stderr.trim()
-                }
+                out.stderr.trim()
             ),
         });
     }
@@ -1619,11 +1611,7 @@ fn execute_uninstall_with_bridge(
                     reason: format!(
                         "uninstall command `{display}` failed with {:?}: {}",
                         out.exit_code,
-                        if redact {
-                            "[REDACTED]"
-                        } else {
-                            out.stderr.trim()
-                        }
+                        out.stderr.trim()
                     ),
                 });
             }
@@ -1875,13 +1863,15 @@ mod tests {
         let (prog, prefix) = echo_program();
         let mut full_args = prefix;
         full_args.extend(args.iter().cloned());
-        // run with redact=true, verify output still succeeds but display would redact
+        // run with redact=true: the display masks the value, and so does the
+        // captured output.
         let out = run_command(prog, &full_args, &structured_opts(true))
             .expect("structured echo must succeed");
         assert!(out.success);
         let display = display_command(prog, &full_args, true);
         assert!(display.contains("***"));
         assert!(!display.contains("mysecret123"));
+        assert_eq!(out.stdout.trim(), "--token [REDACTED] other");
     }
 
     #[test]
@@ -2710,6 +2700,122 @@ mod tests {
         // No receipt was persisted for the failed install.
         assert!(load_receipts(&home).unwrap().is_empty());
         drop(fs::remove_file(&failing));
+        drop(fs::remove_dir_all(&tmp));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    /// A native command that fails, echoing its second argument on stderr:
+    /// what a package manager looks like when it repeats a token back.
+    #[cfg(unix)]
+    fn failing_token_command(dir: &Path) -> CommandTokens {
+        let path = dir.join("failing-cmd");
+        fs::write(
+            &path,
+            "#!/bin/sh\necho \"registry unreachable for $2\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        CommandTokens {
+            executable: path.display().to_string(),
+            args: vec!["--token".to_owned(), "hunter2-secret".to_owned()],
+        }
+    }
+
+    /// The reason of a `CoreError::Verification` of `kind`.
+    #[cfg(unix)]
+    fn exit_reason(err: CoreError, kind: &str) -> String {
+        match err {
+            CoreError::Verification {
+                kind: got, reason, ..
+            } => {
+                assert_eq!(got, kind, "reason: {reason}");
+                reason
+            }
+            other => panic!("expected a {kind} verification failure, got {other}"),
+        }
+    }
+
+    /// Each native failure message carries the command's stderr with the
+    /// token gone and the rest of the line standing.
+    #[cfg(unix)]
+    #[test]
+    fn failed_native_command_reasons_keep_stderr_and_lose_the_token() {
+        let tmp = make_temp_dir("exit-redact");
+        let home = make_temp_dir("home-exit-redact");
+        let command = failing_token_command(&tmp);
+        let opts = DetectOptions {
+            path_dirs: Some(vec![tmp.clone()]),
+            home_dir: Some(home.clone()),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+        let scrubbed = "registry unreachable for [REDACTED]";
+
+        let mut install = marker_plan(&tmp, &tmp.join("unused"));
+        install.command_preview = command.clone();
+        let err = execute_and_verify(&install, &opts, true, &home).unwrap_err();
+        let reason = exit_reason(err, "install_exit");
+        assert!(reason.ends_with(scrubbed), "{reason}");
+
+        let update = UpdatePlan {
+            harness: "claude-code".to_owned(),
+            method: InstallMethodKind::Mise,
+            package_name: "claude-code".to_owned(),
+            current_version: Some("1.2.3".to_owned()),
+            current_path: None,
+            available_version: Some("2.0.0".to_owned()),
+            command_preview: command.clone(),
+            requires_network: true,
+            requires_admin: false,
+            compat_impacts: Vec::new(),
+            blocked: false,
+            blocked_reason: None,
+            docs: "https://example.com".to_owned(),
+        };
+        let err = execute_update(&update, &opts, false, true).unwrap_err();
+        let reason = exit_reason(err, "update_exit");
+        assert!(reason.ends_with(scrubbed), "{reason}");
+        // The same command without redaction: its stderr reaches the reason raw.
+        let err = execute_update(&update, &opts, false, false).unwrap_err();
+        let reason = exit_reason(err, "update_exit");
+        assert!(
+            reason.ends_with("registry unreachable for hunter2-secret"),
+            "{reason}"
+        );
+
+        let uninstall = UninstallPlan {
+            preflight: UninstallPreflight {
+                harness: "claude-code".to_owned(),
+                package_id: "claude-code".to_owned(),
+                method: InstallMethodKind::Mise,
+                path: tmp.join("claude"),
+                all_paths: Vec::new(),
+                referencing_instances: Vec::new(),
+                referencing_wrappers: Vec::new(),
+                shared: false,
+                foreign: false,
+                receipt_owned: false,
+                receipt: None,
+                can_auto_delete: true,
+                preserved: Vec::new(),
+            },
+            command_preview: command,
+            requires_network: false,
+            requires_admin: false,
+            blocked: false,
+            blocked_reason: None,
+            docs: "https://example.com".to_owned(),
+        };
+        let err = execute_uninstall(&uninstall, false, true).unwrap_err();
+        let reason = exit_reason(err, "uninstall_exit");
+        assert!(reason.ends_with(scrubbed), "{reason}");
+
         drop(fs::remove_dir_all(&tmp));
         drop(fs::remove_dir_all(&home));
     }
