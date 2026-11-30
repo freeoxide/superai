@@ -144,8 +144,8 @@ pub struct ExecuteOpts {
     /// Combined byte cap on captured stdout+stderr; a child that crosses it
     /// is killed.
     pub output_limit: Option<usize>,
-    /// Whether sensitive flag and env values are redacted in error messages
-    /// and scrubbed from the captured output.
+    /// Redact sensitive flag values and secret-named `env` entries from error
+    /// messages and captured output; inherited variables add no values.
     pub redact: bool,
 }
 

@@ -2738,12 +2738,14 @@ mod tests {
     }
 
     /// Each native failure message carries the command's stderr with the
-    /// token gone and the rest of the line standing.
+    /// token gone from the whole reason and the rest of the line standing.
     #[cfg(unix)]
     #[test]
     fn failed_native_command_reasons_keep_stderr_and_lose_the_token() {
         let tmp = make_temp_dir("exit-redact");
         let home = make_temp_dir("home-exit-redact");
+        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
+        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let command = failing_token_command(&tmp);
         let opts = DetectOptions {
             path_dirs: Some(vec![tmp.clone()]),
@@ -2756,12 +2758,18 @@ mod tests {
             ..Default::default()
         };
         let scrubbed = "registry unreachable for [REDACTED]";
+        let keeps_text_and_loses_token = |err: CoreError, kind: &str| {
+            let reason = exit_reason(err, kind);
+            assert!(reason.ends_with(scrubbed), "{reason}");
+            assert!(!reason.contains("hunter2-secret"), "{reason}");
+        };
 
         let mut install = marker_plan(&tmp, &tmp.join("unused"));
         install.command_preview = command.clone();
-        let err = execute_and_verify(&install, &opts, true, &home).unwrap_err();
-        let reason = exit_reason(err, "install_exit");
-        assert!(reason.ends_with(scrubbed), "{reason}");
+        keeps_text_and_loses_token(
+            execute_and_verify(&install, &opts, true, &home).unwrap_err(),
+            "install_exit",
+        );
 
         let update = UpdatePlan {
             harness: "claude-code".to_owned(),
@@ -2778,12 +2786,14 @@ mod tests {
             blocked_reason: None,
             docs: "https://example.com".to_owned(),
         };
-        let err = execute_update(&update, &opts, false, true).unwrap_err();
-        let reason = exit_reason(err, "update_exit");
-        assert!(reason.ends_with(scrubbed), "{reason}");
-        // The same command without redaction: its stderr reaches the reason raw.
+        keeps_text_and_loses_token(
+            execute_update(&update, &opts, false, true).unwrap_err(),
+            "update_exit",
+        );
+        // The same command without redaction: display and stderr carry the token.
         let err = execute_update(&update, &opts, false, false).unwrap_err();
         let reason = exit_reason(err, "update_exit");
+        assert!(reason.contains("--token hunter2-secret"), "{reason}");
         assert!(
             reason.ends_with("registry unreachable for hunter2-secret"),
             "{reason}"
@@ -2812,12 +2822,10 @@ mod tests {
             blocked_reason: None,
             docs: "https://example.com".to_owned(),
         };
-        let err = execute_uninstall(&uninstall, false, true).unwrap_err();
-        let reason = exit_reason(err, "uninstall_exit");
-        assert!(reason.ends_with(scrubbed), "{reason}");
-
-        drop(fs::remove_dir_all(&tmp));
-        drop(fs::remove_dir_all(&home));
+        keeps_text_and_loses_token(
+            execute_uninstall(&uninstall, false, true).unwrap_err(),
+            "uninstall_exit",
+        );
     }
 
     /// A receipts directory other users can write to is refused on the write

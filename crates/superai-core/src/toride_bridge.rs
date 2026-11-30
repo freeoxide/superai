@@ -1289,10 +1289,10 @@ mod tests {
         assert_eq!(recorded[0].timeout, Some(EXEC_TIMEOUT));
     }
 
-    /// Under redaction a failed verb's reason keeps its non-secret stderr
-    /// in place of a blanked field.
+    /// A failed install maps to `install_exit` and under redaction still shows its stderr; the
+    /// scrub is pinned by `a_failed_verb_reason_keeps_its_text_and_loses_the_token`.
     #[test]
-    fn bridge_install_failure_maps_to_install_exit_with_redacted_stderr() {
+    fn bridge_install_failure_maps_to_install_exit_and_keeps_its_stderr() {
         let spy = SpyRunner::default();
         spy.enqueue(CommandOutput::from_stderr("registry unreachable", 1));
         let bridge = TorideBridge::with_runner(Arc::new(spy));
