@@ -659,8 +659,26 @@ pub fn verify_install(
     Ok(Some(receipt))
 }
 
-/// Execute an install plan and verify it (PKG-05 + PKG-06). External/Direct
-/// plans refuse typed (PKG-10); a satisfying binary on disk declines (PKG-07).
+/// An entry that needs administrator rights is refused here: superai never
+/// elevates and never prompts. This runs first, before detection can spawn a probe.
+fn refuse_elevation(
+    harness: &str,
+    operation: &'static str,
+    requires_admin: bool,
+    docs: &str,
+) -> Result<(), CoreError> {
+    if requires_admin {
+        return Err(CoreError::ElevationRequired {
+            harness: harness.to_owned(),
+            operation,
+            instructions: docs.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Execute an install plan and verify it (PKG-05 + PKG-06). External/Direct plans refuse
+/// typed (PKG-10), so does an entry needing admin; a satisfying binary on disk declines (PKG-07).
 pub fn execute_and_verify(
     plan: &InstallPlan,
     detect_opts: &DetectOptions,
@@ -679,6 +697,7 @@ fn execute_and_verify_with_bridge(
     home: &Path,
     bridge: &TorideBridge,
 ) -> Result<Option<InstallReceipt>, CoreError> {
+    refuse_elevation(&plan.harness, "install", plan.requires_admin, &plan.docs)?;
     let harness = HarnessId::new(&plan.harness).map_err(|e| CoreError::Validation {
         field: "harness".to_owned(),
         reason: format!("invalid harness in plan: {e}"),
@@ -1213,8 +1232,8 @@ fn detected_version(entry: &InstallCatalogEntry, detect_opts: &DetectOptions) ->
         .map(|raw| extract_version(raw).unwrap_or_else(|| raw.to_owned()))
 }
 
-/// Execute an update plan (PKG-07): refuse blocked unless accepted and
-/// external/direct typed (PKG-10); run nothing when already current; verify strictly.
+/// Execute an update plan (PKG-07): refuse blocked unless accepted, external/direct typed
+/// (PKG-10) and an entry needing admin; run nothing when already current; verify strictly.
 pub fn execute_update(
     plan: &UpdatePlan,
     detect_opts: &DetectOptions,
@@ -1239,6 +1258,7 @@ pub fn execute_update_with_runner(
     redact: bool,
     runner: &dyn UpdateCommandRunner,
 ) -> Result<UpdateOutcome, CoreError> {
+    refuse_elevation(&plan.harness, "update", plan.requires_admin, &plan.docs)?;
     if plan.blocked && !explicit_accept {
         return Err(CoreError::Validation {
             field: "update".to_owned(),
@@ -1579,8 +1599,8 @@ pub fn plan_uninstall(
     })
 }
 
-/// Execute an uninstall plan (PKG-08): binary-only via the proven method;
-/// config/instances/wrappers/backups/templates/assets are never deleted.
+/// Execute an uninstall plan (PKG-08): binary-only via the proven method; an entry needing
+/// admin refuses; config/instances/wrappers/backups/templates/assets are never deleted.
 pub fn execute_uninstall(plan: &UninstallPlan, redact: bool) -> Result<ProcessOutput, CoreError> {
     execute_uninstall_with_bridge(plan, redact, &TorideBridge::new())
 }
@@ -1592,6 +1612,12 @@ fn execute_uninstall_with_bridge(
     redact: bool,
     bridge: &TorideBridge,
 ) -> Result<ProcessOutput, CoreError> {
+    refuse_elevation(
+        &plan.preflight.harness,
+        "uninstall",
+        plan.requires_admin,
+        &plan.docs,
+    )?;
     uninstall_preflight_guards(plan)?;
     plan.command_preview.validate()?;
     match plan.preflight.method {
@@ -2650,6 +2676,47 @@ mod tests {
         path
     }
 
+    /// `#!/bin/sh` fake harness binary answering `version`; every run
+    /// appends a line to `probes.log` beside it, detection's probes included.
+    #[cfg(unix)]
+    fn write_probed_exe(dir: &Path, name: &str, version: &str) -> PathBuf {
+        let path = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\necho run >> \"{}/probes.log\"\n\
+             if [ \"$1\" = \"--help\" ]; then echo \"Usage: {name} --help\"; exit 0; fi\n\
+             echo \"{version}\"\n",
+            dir.display()
+        );
+        fs::write(&path, script).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    /// The typed elevation refusal out of `result`, checked against the
+    /// harness, the operation and the docs it must point the user at.
+    fn elevation_refusal<T: std::fmt::Debug>(
+        result: Result<T, CoreError>,
+        harness: &str,
+        operation: &'static str,
+        docs: &str,
+    ) -> CoreError {
+        let err = result.expect_err("an entry that needs elevation must be refused");
+        let CoreError::ElevationRequired {
+            harness: got_harness,
+            operation: got_operation,
+            instructions,
+        } = &err
+        else {
+            panic!("expected ElevationRequired for `{harness}` {operation}, got {err:?}");
+        };
+        assert_eq!(got_harness.as_str(), harness);
+        assert_eq!(*got_operation, operation);
+        assert_eq!(instructions.as_str(), docs);
+        err
+    }
+
     #[cfg(unix)]
     #[test]
     fn verified_new_install_persists_receipt_and_preexisting_writes_none() {
@@ -2970,6 +3037,48 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o022, 0, "receipts dir mode {mode:o}");
+    }
+
+    /// An entry that needs admin refuses the install before anything runs: no probe, no command,
+    /// no receipts directory. With the flag off and nothing installed, the plan installs.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_needing_elevation_runs_nothing() {
+        let tmp = make_temp_dir("install-elevation");
+        let home = make_temp_dir("home-install-elevation");
+        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
+        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
+        let marker = tmp.join("ran-marker");
+        let claude = write_probed_exe(&tmp, "claude", "0.1.0");
+        let probes = tmp.join("probes.log");
+        let opts = path_only_opts(&tmp, &home);
+        let mut plan = marker_plan(&tmp, &write_marker_prog(&tmp));
+        plan.requires_admin = true;
+        plan.docs = "https://example.com/admin".to_owned();
+
+        let err = elevation_refusal(
+            execute_and_verify(&plan, &opts, false, &home),
+            "claude-code",
+            "install",
+            &plan.docs,
+        );
+        assert!(
+            format!("{err}").contains("never elevates or prompts"),
+            "the refusal must say that superai will not elevate: {err}"
+        );
+        assert!(!probes.exists(), "no detection probe may run");
+        assert!(!marker.exists(), "no install command may run");
+        assert!(
+            !receipts_root(&home).exists(),
+            "nothing may be prepared for a receipt"
+        );
+
+        fs::remove_file(&claude).unwrap();
+        plan.requires_admin = false;
+        let receipt = execute_and_verify(&plan, &opts, false, &home).unwrap();
+        assert!(marker.exists(), "the install command must run");
+        assert_eq!(receipt.map(|r| r.version), Some("1.2.3".to_owned()));
+        assert_eq!(load_receipts(&home).unwrap().len(), 1);
     }
 
     #[test]
@@ -4111,6 +4220,85 @@ mod tests {
         drop(fs::remove_dir_all(home));
     }
 
+    /// An npm update plan for `codex-cli`, from `binary` at 2.0.0 to 2.1.0,
+    /// needing elevation or not.
+    #[cfg(unix)]
+    fn npm_update_plan(binary: PathBuf, requires_admin: bool) -> UpdatePlan {
+        UpdatePlan {
+            harness: "codex-cli".to_owned(),
+            method: InstallMethodKind::Npm,
+            package_name: "@openai/codex".to_owned(),
+            current_version: Some("2.0.0".to_owned()),
+            current_path: Some(binary),
+            available_version: Some("2.1.0".to_owned()),
+            command_preview: CommandTokens {
+                executable: "npm".to_owned(),
+                args: vec![
+                    "update".to_owned(),
+                    "-g".to_owned(),
+                    "@openai/codex".to_owned(),
+                ],
+            },
+            requires_network: true,
+            requires_admin,
+            compat_impacts: Vec::new(),
+            blocked: false,
+            blocked_reason: None,
+            docs: "https://example.com/admin".to_owned(),
+        }
+    }
+
+    /// An entry that needs admin refuses the update before anything runs: no probe, no package
+    /// manager. With the flag off the same plan updates through the backend once.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_needing_elevation_runs_nothing() {
+        let tmp = make_temp_dir("update-elevation");
+        let home = make_temp_dir("home-update-elevation");
+        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
+        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
+        let codex = write_probed_exe(&tmp, "codex", "2.0.0");
+        let probes = tmp.join("probes.log");
+        let opts = path_only_opts(&tmp, &home);
+        let mut plan = npm_update_plan(codex.clone(), true);
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let specs = || {
+            recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        let runner = SystemUpdateRunner {
+            bridge: TorideBridge::with_runner(std::sync::Arc::new(UpgradingSpyRunner {
+                specs: std::sync::Arc::clone(&recorded),
+                binary: codex,
+            })),
+        };
+
+        elevation_refusal(
+            execute_update_with_runner(&plan, &opts, false, false, &runner),
+            "codex-cli",
+            "update",
+            &plan.docs,
+        );
+        assert!(specs().is_empty(), "no update command may run");
+        assert!(!probes.exists(), "no detection probe may run");
+
+        plan.requires_admin = false;
+        assert_eq!(
+            execute_update_with_runner(&plan, &opts, false, false, &runner).unwrap(),
+            UpdateOutcome::Updated {
+                from: Some("2.0.0".to_owned()),
+                to: "2.1.0".to_owned()
+            }
+        );
+        assert!(probes.exists(), "detection probes as usual");
+        let specs = specs();
+        assert_eq!(specs.len(), 1, "npm update is one command");
+        assert_eq!(specs[0].program, "npm");
+        assert_eq!(specs[0].args, ["update", "-g", "@openai/codex"]);
+    }
+
     /// Toride runner standing in for `npm install`: records every spec and
     /// lands the fake `claude` binary the post-install detection needs.
     #[cfg(unix)]
@@ -4255,5 +4443,210 @@ mod tests {
             }
             other => panic!("expected ExternalInstallRequired, got {other:?}"),
         }
+    }
+
+    /// An uninstall plan for `codex-cli` through `method` that runs exactly
+    /// `command`, needing elevation or not.
+    fn uninstall_plan(
+        method: InstallMethodKind,
+        package_id: &str,
+        command: CommandTokens,
+        requires_admin: bool,
+    ) -> UninstallPlan {
+        UninstallPlan {
+            preflight: UninstallPreflight {
+                harness: "codex-cli".to_owned(),
+                package_id: package_id.to_owned(),
+                method,
+                path: PathBuf::from("/usr/local/bin/codex"),
+                all_paths: vec![PathBuf::from("/usr/local/bin/codex")],
+                referencing_instances: Vec::new(),
+                referencing_wrappers: Vec::new(),
+                shared: false,
+                receipt_owned: false,
+                receipt: None,
+                preserved: Vec::new(),
+            },
+            command_preview: command,
+            requires_network: false,
+            requires_admin,
+            docs: "https://example.com/admin".to_owned(),
+        }
+    }
+
+    /// An entry that needs admin refuses the uninstall before the package manager is asked.
+    /// With the flag off the same plan uninstalls through the backend.
+    #[test]
+    fn an_uninstall_needing_elevation_runs_nothing() {
+        let plan = |requires_admin| {
+            uninstall_plan(
+                InstallMethodKind::Npm,
+                "@openai/codex",
+                CommandTokens {
+                    executable: "npm".to_owned(),
+                    args: vec![
+                        "uninstall".to_owned(),
+                        "-g".to_owned(),
+                        "@openai/codex".to_owned(),
+                    ],
+                },
+                requires_admin,
+            )
+        };
+        let spy = crate::toride_bridge::test_support::SpyRunner::default();
+        let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
+
+        elevation_refusal(
+            execute_uninstall_with_bridge(&plan(true), false, &bridge),
+            "codex-cli",
+            "uninstall",
+            "https://example.com/admin",
+        );
+        assert!(spy.recorded().is_empty(), "no uninstall command may run");
+
+        let out = execute_uninstall_with_bridge(&plan(false), false, &bridge).unwrap();
+        assert!(out.success);
+        let recorded = spy.recorded();
+        assert_eq!(recorded.len(), 1, "npm uninstall is one command");
+        assert_eq!(recorded[0].program, "npm");
+        assert_eq!(recorded[0].args, ["uninstall", "-g", "@openai/codex"]);
+    }
+
+    /// The combined flow refuses an entry needing admin before the command runs, so no
+    /// instance is marked and the registry stays as written. With the flag off the pin clears.
+    #[cfg(unix)]
+    #[test]
+    fn an_uninstall_needing_elevation_leaves_the_registry_alone() {
+        let tmp = make_temp_dir("uninstall-elevation-mark");
+        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
+        // A mise plan runs its own tokens, here a script that leaves a marker
+        // instead of `mise uninstall codex`.
+        let marker = tmp.join("ran-marker");
+        write_manager(
+            &tmp,
+            "uninstall-cmd",
+            &format!("printf x >> \"{}\"", marker.display()),
+        );
+        let plan = |requires_admin| {
+            uninstall_plan(
+                InstallMethodKind::Mise,
+                "codex",
+                CommandTokens {
+                    executable: tmp.join("uninstall-cmd").display().to_string(),
+                    args: Vec::new(),
+                },
+                requires_admin,
+            )
+        };
+        let reg_path = tmp.join("registry.json");
+        // The pinned binary is absent, so a marking step would clear the pin.
+        let instance_json = serde_json::json!({
+            "schema_version": 1,
+            "instances": [{
+                "id": "elevation-id-1",
+                "name": "work",
+                "harness": "codex-cli",
+                "config_root": tmp.join("config-root").to_string_lossy(),
+                "isolation": "relocated_root",
+                "origin": "created",
+                "ownership": "superai_created",
+                "created_at": "2026-08-26T00:00:00Z",
+                "adapter_revision": "0.1.0",
+                "binary": tmp.join("codex").to_string_lossy(),
+            }]
+        });
+        let before = serde_json::to_string(&instance_json).unwrap();
+        fs::write(&reg_path, &before).unwrap();
+        let mut registry = Registry::load(&reg_path).unwrap();
+        let pin_of = |name: &str| {
+            Registry::load(&reg_path)
+                .unwrap()
+                .get(name)
+                .unwrap()
+                .binary
+                .clone()
+        };
+
+        elevation_refusal(
+            execute_uninstall_and_mark(&plan(true), false, Some((&mut registry, &reg_path))),
+            "codex-cli",
+            "uninstall",
+            "https://example.com/admin",
+        );
+        assert!(!marker.exists(), "no uninstall command may run");
+        assert_eq!(
+            fs::read_to_string(&reg_path).unwrap(),
+            before,
+            "the registry must not be rewritten"
+        );
+        assert!(
+            pin_of("work").is_some(),
+            "no instance may be marked binary-missing"
+        );
+
+        let (out, binary_missing) =
+            execute_uninstall_and_mark(&plan(false), false, Some((&mut registry, &reg_path)))
+                .unwrap();
+        assert!(out.success);
+        assert!(marker.exists(), "the uninstall command must run");
+        assert_eq!(binary_missing, vec!["work".to_owned()]);
+        assert!(
+            pin_of("work").is_none(),
+            "the stale pin is cleared once the uninstall ran"
+        );
+    }
+
+    /// A plan that needs elevation is refused as such even where another
+    /// guard would refuse it too: that order is part of what the executor promises.
+    #[cfg(unix)]
+    #[test]
+    fn elevation_is_refused_before_every_other_guard() {
+        let nowhere = Path::new("/opt/nowhere");
+        let opts = DetectOptions::default();
+
+        // Install: also an external plan, which refuses typed on its own.
+        let mut install = marker_plan(nowhere, nowhere);
+        install.requires_admin = true;
+        install.external_install = Some(crate::install_plan::ExternalInstall {
+            docs: "https://example.com/install".to_owned(),
+            reason: "external install".to_owned(),
+        });
+        elevation_refusal(
+            execute_and_verify(&install, &opts, false, nowhere),
+            "claude-code",
+            "install",
+            &install.docs,
+        );
+
+        // Update: also blocked, which refuses without an explicit accept.
+        let mut update = npm_update_plan(nowhere.join("codex"), true);
+        update.blocked = true;
+        update.blocked_reason = Some("major bump".to_owned());
+        elevation_refusal(
+            execute_update_with_runner(&update, &opts, false, false, &PanickingRunner),
+            "codex-cli",
+            "update",
+            &update.docs,
+        );
+
+        // Uninstall: also an `rm` preview, which the preflight guards refuse.
+        let uninstall = uninstall_plan(
+            InstallMethodKind::Npm,
+            "@openai/codex",
+            CommandTokens {
+                executable: "rm".to_owned(),
+                args: vec!["-rf".to_owned()],
+            },
+            true,
+        );
+        let spy = crate::toride_bridge::test_support::SpyRunner::default();
+        let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
+        elevation_refusal(
+            execute_uninstall_with_bridge(&uninstall, false, &bridge),
+            "codex-cli",
+            "uninstall",
+            &uninstall.docs,
+        );
+        assert!(spy.recorded().is_empty(), "no uninstall command may run");
     }
 }

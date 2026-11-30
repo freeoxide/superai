@@ -443,6 +443,21 @@ pub enum CoreError {
         /// How to do it by hand instead.
         instructions: String,
     },
+
+    /// An install, update or uninstall needs administrator rights. superai
+    /// never elevates and never prompts, so nothing runs.
+    #[error(
+        "elevation required for harness `{harness}` operation `{operation}`: superai never \
+         elevates or prompts; do it by hand, see {instructions}"
+    )]
+    ElevationRequired {
+        /// Harness identifier.
+        harness: String,
+        /// The refused operation: `install`, `update` or `uninstall`.
+        operation: &'static str,
+        /// Where the operation is documented, the catalog entry's `docs`.
+        instructions: String,
+    },
 }
 
 /// Result alias for core operations.
@@ -659,6 +674,11 @@ mod tests {
                 reason: "found by `path` and no install receipt names it".to_owned(),
                 instructions: "update it the way it was installed, see https://example.com"
                     .to_owned(),
+            },
+            CoreError::ElevationRequired {
+                harness: "warp".to_owned(),
+                operation: "install",
+                instructions: "https://example.com/docs/install".to_owned(),
             },
         ];
         for err in variants {
