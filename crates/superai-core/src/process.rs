@@ -280,6 +280,9 @@ const ECHOED_KEY_FRAGMENTS: &[&str] = &[
     "PRIVATE_KEY",
 ];
 
+/// Bound the key back-scan so a long line full of `:` or `=` stays linear.
+const MAX_ECHOED_KEY_LEN: usize = 128;
+
 fn token_end(bytes: &[u8], start: usize) -> usize {
     bytes
         .get(start..)
@@ -291,6 +294,25 @@ fn token_end(bytes: &[u8], start: usize) -> usize {
 
 fn is_space_or_quote(byte: u8) -> bool {
     byte.is_ascii_whitespace() || byte == b'"' || byte == b'\''
+}
+
+/// Skip horizontal whitespace and at most one opening quote, so `""` stops
+/// empty instead of running on into the next word.
+fn value_start(bytes: &[u8], mut at: usize) -> usize {
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    if matches!(bytes.get(at), Some(b'"' | b'\'')) {
+        at += 1;
+    }
+    at
+}
+
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn position_from(bytes: &[u8], from: usize, wanted: impl Fn(u8) -> bool) -> Option<usize> {
@@ -315,11 +337,25 @@ fn url_password(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
             matches!(b, b'/' | b'?' | b'#') || is_space_or_quote(b)
         })
         .unwrap_or(bytes.len());
-        let host = position_from(bytes, authority, |b| b == b'@').filter(|at| *at < end)?;
-        let start = position_from(bytes, authority, |b| b == b':')? + 1;
-        if start < host {
-            return Some((start, host));
+        let Some(auth) = bytes.get(authority..end) else {
+            at = end;
+            continue;
+        };
+        let Some(host_rel) = auth.iter().rposition(|&b| b == b'@') else {
+            at = end;
+            continue;
+        };
+        if let Some(sep_rel) = auth
+            .get(..host_rel)
+            .and_then(|userinfo| userinfo.iter().position(|&b| b == b':'))
+        {
+            let start = authority + sep_rel + 1;
+            let host = authority + host_rel;
+            if start < host {
+                return Some((start, host));
+            }
         }
+        at = end;
     }
     None
 }
@@ -335,11 +371,12 @@ fn scheme_token(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
                     .is_some_and(|head| head.eq_ignore_ascii_case(word))
             })?;
         let standalone = at == 0 || !bytes.get(at - 1).is_some_and(u8::is_ascii_alphanumeric);
-        standalone.then(|| {
-            let start = (at + word.len()..bytes.len())
-                .find(|&i| bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace()))?;
-            Some((start, token_end(bytes, start)))
-        })?
+        let after = at + word.len();
+        if !standalone || !matches!(bytes.get(after), Some(b' ' | b'\t')) {
+            return None;
+        }
+        let start = value_start(bytes, after);
+        Some((start, token_end(bytes, start)))
     })
 }
 
@@ -350,35 +387,28 @@ fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
         if !matches!(bytes.get(sep), Some(b'=' | b':')) {
             return None;
         }
-        let mut key_end = sep;
-        while bytes
-            .get(key_end.wrapping_sub(1))
-            .is_some_and(|b| matches!(b, b'"' | b'\''))
-        {
-            key_end -= 1;
-        }
-        let key_start = (0..key_end)
+        let key_end = if matches!(bytes.get(sep.wrapping_sub(1)), Some(b'"' | b'\'')) {
+            sep - 1
+        } else {
+            sep
+        };
+        let floor = key_end.saturating_sub(MAX_ECHOED_KEY_LEN);
+        let key_start = (floor..key_end)
             .rev()
             .take_while(|&i| {
                 bytes
                     .get(i)
-                    .is_some_and(|b| !is_space_or_quote(*b) && !b",{([".contains(b))
+                    .is_some_and(|b| !is_space_or_quote(*b) && !b",{([:=;})]&?".contains(b))
             })
             .last()?;
         let key = bytes.get(key_start..key_end)?;
-        let named = std::str::from_utf8(key).is_ok_and(|key| {
-            let upper = key.to_ascii_uppercase();
-            ECHOED_KEY_FRAGMENTS
-                .iter()
-                .any(|fragment| upper.contains(fragment))
-        });
+        let named = ECHOED_KEY_FRAGMENTS
+            .iter()
+            .any(|fragment| contains_ignore_ascii_case(key, fragment.as_bytes()));
         if !named {
             return None;
         }
-        let mut start = sep + 1;
-        while bytes.get(start).is_some_and(|b| is_space_or_quote(*b)) {
-            start += 1;
-        }
+        let mut start = value_start(bytes, sep + 1);
         let end = token_end(bytes, start);
         let is_scheme = |word: &[u8]| {
             bytes
@@ -386,10 +416,10 @@ fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
                 .is_some_and(|value| value.eq_ignore_ascii_case(word))
         };
         if is_scheme(b"bearer") || is_scheme(b"basic") {
-            start = (end..bytes.len())
-                .find(|&i| bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace()))?;
+            start = value_start(bytes, end);
+            return Some((start, token_end(bytes, start)));
         }
-        Some((start, token_end(bytes, start)))
+        Some((start, end))
     })
 }
 
@@ -797,8 +827,9 @@ fn take_stream(
 }
 
 /// Without `pipe2` a child spawned as a pipe opens could inherit a write end
-/// and hold off EOF for good. Every child this process starts is spawned
-/// under the lock, whichever thread starts it.
+/// and hold off EOF for good. Every child superai spawns directly takes this
+/// lock; package managers run through `toride_runner::DuctRunner`, which owns
+/// its own pipe-and-wait lifecycle.
 pub(crate) fn spawn_under_pipe_lock<T>(spawn: impl FnOnce() -> T) -> T {
     #[cfg(any(target_os = "macos", target_os = "aix", target_os = "haiku"))]
     {
@@ -1827,6 +1858,56 @@ mod tests {
         assert_eq!(run(true), masked);
         assert_eq!(run(false), raw);
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Quoted `Bearer`/`Basic` tokens and credential URLs placed after plain
+    /// URLs on the same line are masked; empty quotes and non-scheme words
+    /// like `basic_auth_mode` are left alone.
+    #[test]
+    fn scrub_echoed_handles_quoted_schemes_and_later_credential_urls() {
+        let raw = concat!(
+            "Authorization: Bearer \"abc.def.ghi\"\n",
+            "Authorization: Basic 'xyz.123'\n",
+            "Authorization: Bearer \"\" keepme\n",
+            "basically fine\n",
+            "basic_auth_mode=off\n",
+            "Looking in indexes: https://pypi.org/simple https://user:hunter2-secret@extra.example.com/simple\n",
+            "mirror https://user@plain.example.com/p https://u:pass-two@priv.example.com/p\n",
+        );
+        let expected = concat!(
+            "Authorization: Bearer \"[REDACTED]\"\n",
+            "Authorization: Basic '[REDACTED]'\n",
+            "Authorization: Bearer \"\" keepme\n",
+            "basically fine\n",
+            "basic_auth_mode=[REDACTED]\n",
+            "Looking in indexes: https://pypi.org/simple https://user:[REDACTED]@extra.example.com/simple\n",
+            "mirror https://user@plain.example.com/p https://u:[REDACTED]@priv.example.com/p\n",
+        );
+        assert_eq!(scrub_echoed(raw), expected);
+    }
+
+    /// A 510 KiB line dense with separators or plain URLs stays linear in
+    /// `scrub_echoed` instead of stalling the parent for minutes.
+    #[test]
+    fn scrub_echoed_stays_linear_on_separator_and_url_floods() {
+        let mut sep_flood = "ab:".repeat(170_000);
+        sep_flood.push_str("token=hunter2-tail\n");
+        let mut url_flood = "http://a ".repeat(56_000);
+        url_flood.push_str("https://u:hunter2-url@ex.com/p\n");
+
+        let started = std::time::Instant::now();
+        let scrubbed_sep = scrub_echoed(&sep_flood);
+        let scrubbed_url = scrub_echoed(&url_flood);
+        let elapsed = started.elapsed();
+
+        assert!(scrubbed_sep.ends_with("token=[REDACTED]\n"));
+        assert!(!scrubbed_sep.contains("hunter2-tail"));
+        assert!(scrubbed_url.ends_with("https://u:[REDACTED]@ex.com/p\n"));
+        assert!(!scrubbed_url.contains("hunter2-url"));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "510 KiB floods must stay linear, took {elapsed:?}"
+        );
     }
 
     #[test]

@@ -91,7 +91,7 @@ pub fn check_dir_not_world_writable(dir: &Path) -> Result<()> {
     if mode & 0o002 != 0 {
         return Err(ConfigError::world_writable_dir(dir, mode));
     }
-    for ancestor in dir.ancestors().skip(1) {
+    let check_ancestor = |ancestor: &Path| -> Result<()> {
         let mode = std::fs::metadata(ancestor)
             .map_err(|e| ConfigError::io(ancestor, e))?
             .permissions()
@@ -100,6 +100,22 @@ pub fn check_dir_not_world_writable(dir: &Path) -> Result<()> {
         // A sticky one, /tmp for instance, keeps them from renaming it.
         if mode & 0o002 != 0 && mode & 0o1000 == 0 {
             return Err(ConfigError::world_writable_dir(ancestor, mode));
+        }
+        Ok(())
+    };
+    for ancestor in dir
+        .ancestors()
+        .skip(1)
+        .take_while(|ancestor| !ancestor.as_os_str().is_empty())
+    {
+        check_ancestor(ancestor)?;
+    }
+    // Relative paths end at `""` lexically; canonicalize so the working
+    // directory and its parents are checked too.
+    if !dir.is_absolute() {
+        let canon = std::fs::canonicalize(dir).map_err(|e| ConfigError::io(dir, e))?;
+        for ancestor in canon.ancestors().skip(1) {
+            check_ancestor(ancestor)?;
         }
     }
     Ok(())
@@ -233,6 +249,45 @@ mod tests {
 
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
             check_dir_not_world_writable(&leaf).unwrap();
+        }
+
+        /// Relative paths (`Path::ancestors` ends at `""`) pass when safe and
+        /// still refuse a world-writable ancestor without touching `cwd`.
+        #[test]
+        fn relative_directories_pass_when_safe_and_refuse_open_ancestors() {
+            for safe in [Path::new("."), Path::new("./src"), Path::new("src")] {
+                check_dir_not_world_writable(safe).unwrap();
+            }
+
+            let dir = crate::test_util::temp_dir_unique("config-permissions-rel");
+            let open = dir.join("open");
+            std::fs::create_dir(&open).unwrap();
+            let leaf = open.join("leaf");
+            std::fs::create_dir(&leaf).unwrap();
+            std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Climb out of cwd to `/` so `rel` is a true relative path to `leaf`.
+            let cwd = std::env::current_dir().unwrap();
+            let depth = cwd
+                .components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                .count();
+            let mut rel = PathBuf::new();
+            for _ in 0..depth {
+                rel.push("..");
+            }
+            rel.push(leaf.strip_prefix("/").unwrap());
+            assert!(!rel.is_absolute(), "{rel:?}");
+
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let err = check_dir_not_world_writable(&rel).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::WorldWritableDir { mode: 0o777, .. }),
+                "{err:?}"
+            );
+
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            check_dir_not_world_writable(&rel).unwrap();
         }
 
         /// A world-writable file standing where the directory should be is a
