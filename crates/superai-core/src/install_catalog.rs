@@ -588,6 +588,139 @@ mod tests {
         }
     }
 
+    /// Answers available for every registry-backed kind and unavailable for
+    /// direct and external, which have no registry to ask.
+    struct OfflineProbe;
+
+    impl crate::install_plan::VersionProbe for OfflineProbe {
+        fn check_availability(
+            &self,
+            method: &InstallMethodKind,
+            _package: &str,
+            _requested: Option<&str>,
+        ) -> crate::install_plan::VersionAvailability {
+            if matches!(
+                method,
+                InstallMethodKind::Direct | InstallMethodKind::External
+            ) {
+                return crate::install_plan::VersionAvailability::Unavailable {
+                    reason: "external/direct installs have no registry probe (PKG-10)".to_owned(),
+                };
+            }
+            crate::install_plan::VersionAvailability::Available {
+                resolved: Some("1.2.3".to_owned()),
+            }
+        }
+    }
+
+    /// A platform `entry` supports where `kind` can plan: macOS for a cask,
+    /// macOS or Linux for a formula, any claimed OS for the rest. `None` when
+    /// the entry claims no platform the method can serve.
+    fn plannable_platform<'a>(
+        entry: &'a InstallCatalogEntry,
+        kind: &InstallMethodKind,
+    ) -> Option<(&'a str, &'a str)> {
+        let arch = entry
+            .constraints
+            .arch
+            .iter()
+            .find(|a| a.as_str() != "any")
+            .map_or("x86_64", String::as_str);
+        let on = |os: &'a str| entry.supports_platform(os, arch).then_some((os, arch));
+        match kind {
+            InstallMethodKind::HomebrewCask => on("macos"),
+            InstallMethodKind::Homebrew => on("macos").or_else(|| on("linux")),
+            _ => Some((
+                entry
+                    .constraints
+                    .os
+                    .iter()
+                    .find(|os| os.as_str() != "any")
+                    .map_or("linux", String::as_str),
+                arch,
+            )),
+        }
+    }
+
+    fn assert_method_plans(
+        entry: &InstallCatalogEntry,
+        harness: &HarnessId,
+        method: &InstallMethod,
+        probe: &dyn crate::install_plan::VersionProbe,
+    ) {
+        let kind = &method.kind;
+        let Some((os, arch)) = plannable_platform(entry, kind) else {
+            panic!(
+                "`{}` cannot plan `{kind}` on any platform it claims",
+                entry.harness
+            );
+        };
+        let request = crate::install_plan::InstallRequest::new(harness.clone(), kind.clone());
+        let plan = crate::install_plan::plan_install_for_entry_with_probe(
+            &request, entry, os, arch, probe,
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "planning `{}` via `{kind}` on {os}-{arch} failed: {e}",
+                entry.harness
+            )
+        });
+        plan.command_preview.validate().unwrap_or_else(|e| {
+            panic!(
+                "`{}` via `{kind}` plans argv that fails validation: {e}",
+                entry.harness
+            )
+        });
+        assert_eq!(plan.harness, entry.harness);
+        assert_eq!(plan.method, *kind);
+        assert!(
+            entry
+                .methods
+                .iter()
+                .any(|m| m.kind == *kind && m.package_name == plan.package_name),
+            "`{}`: planned package `{}` is not declared for `{kind}`",
+            entry.harness,
+            plan.package_name
+        );
+
+        if plan.package_name == method.package_name {
+            return;
+        }
+        let mut single = entry.clone();
+        single.methods = vec![method.clone()];
+        let solo = crate::install_plan::plan_install_for_entry_with_probe(
+            &request, &single, os, arch, probe,
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "planning `{}` secondary `{kind}` package `{}` on {os}-{arch} failed: {e}",
+                entry.harness, method.package_name
+            )
+        });
+        solo.command_preview.validate().unwrap_or_else(|e| {
+            panic!(
+                "`{}` secondary `{kind}` package `{}` plans invalid argv: {e}",
+                entry.harness, method.package_name
+            )
+        });
+        assert_eq!(solo.package_name, method.package_name);
+    }
+
+    /// Every method of every embedded entry plans on a platform the entry
+    /// supports, yielding validated argv. Secondary same-kind packages (such
+    /// as legacy npm names) are also checked individually.
+    #[test]
+    fn every_embedded_method_plans_on_a_platform_the_entry_supports() {
+        let catalog = InstallCatalog::embedded().unwrap();
+        let probe = OfflineProbe;
+        for entry in &catalog.entries {
+            let harness = HarnessId::new(&entry.harness).unwrap();
+            for method in &entry.methods {
+                assert_method_plans(entry, &harness, method, &probe);
+            }
+        }
+    }
+
     #[test]
     fn catalog_validation_catches_missing_package_ids() {
         let mut entry = minimal_entry("test-harness");

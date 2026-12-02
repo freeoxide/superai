@@ -33,7 +33,6 @@
     "methods": [
       {"kind": "npm", "package_name": "@openai/codex", "registry": "https://registry.npmjs.org"},
       {"kind": "homebrew", "package_name": "codex", "tap": null, "repo": null},
-      {"kind": "cargo", "package_name": "codex-cli", "registry": "https://crates.io"},
       {"kind": "mise", "package_name": "codex", "tap": null, "repo": null}
     ],
     "version_source": "codex --version",
@@ -82,9 +81,9 @@
     "bundle_ids": [],
     "apps": [],
     "methods": [
+      {"kind": "npm", "package_name": "@opencode/cli", "registry": "https://registry.npmjs.org"},
       {"kind": "npm", "package_name": "opencode-ai", "registry": "https://registry.npmjs.org"},
-      {"kind": "homebrew", "package_name": "opencode", "tap": null, "repo": null},
-      {"kind": "cargo", "package_name": "opencode", "registry": "https://crates.io"}
+      {"kind": "homebrew", "package_name": "opencode", "tap": null, "repo": null}
     ],
     "version_source": "opencode --version",
     "constraints": {
@@ -99,7 +98,7 @@
     "checksum": null,
     "conflicts": [],
     "docs": "https://opencode.ai/docs",
-    "last_verified": "2026-08-26"
+    "last_verified": "2026-12-02"
   },
   {
     "harness": "cline",
@@ -107,6 +106,7 @@
     "bundle_ids": ["saoudrizwan.claude-dev"],
     "apps": ["/Applications/Visual Studio Code.app", "/Applications/Cursor.app"],
     "methods": [
+      {"kind": "npm", "package_name": "cline", "registry": "https://registry.npmjs.org"},
       {"kind": "direct", "package_name": "cline-vscode-extension", "tap": null, "repo": "https://marketplace.visualstudio.com/items?itemName=saoudrizwan.claude-dev"}
     ],
     "version_source": "code --list-extensions | grep cline",
@@ -122,6 +122,170 @@
     "checksum": null,
     "conflicts": [],
     "docs": "https://docs.cline.bot",
-    "last_verified": "2026-08-26"
+    "last_verified": "2026-12-02"
+  },
+  {
+    "harness": "copilot-cli",
+    "executables": ["copilot"],
+    "bundle_ids": [],
+    "apps": [],
+    "methods": [
+      {"kind": "npm", "package_name": "@github/copilot", "registry": "https://registry.npmjs.org"},
+      {"kind": "homebrew_cask", "package_name": "copilot-cli", "tap": null, "repo": null}
+    ],
+    "version_source": "copilot --version",
+    "constraints": {
+      "os": ["linux", "macos", "windows"],
+      "arch": ["x86_64", "aarch64", "any"]
+    },
+    "detect": {
+      "commands": [{"executable": "copilot", "args": ["--version"]}],
+      "paths": ["/usr/local/bin/copilot", "/opt/homebrew/bin/copilot"]
+    },
+    "requires_admin": false,
+    "checksum": null,
+    "conflicts": [],
+    "docs": "https://github.com/github/copilot-cli",
+    "last_verified": "2026-12-02"
+  },
+  {
+    "harness": "crush",
+    "executables": ["crush"],
+    "bundle_ids": [],
+    "apps": [],
+    "methods": [
+      {"kind": "npm", "package_name": "@charmland/crush", "registry": "https://registry.npmjs.org"},
+      {"kind": "homebrew", "package_name": "charmbracelet/tap/crush", "tap": "charmbracelet/tap", "repo": null}
+    ],
+    "version_source": "crush --version",
+    "constraints": {
+      "os": ["linux", "macos", "windows"],
+      "arch": ["x86_64", "aarch64", "any"]
+    },
+    "detect": {
+      "commands": [{"executable": "crush", "args": ["--version"]}],
+      "paths": ["/usr/local/bin/crush", "/opt/homebrew/bin/crush", "/home/linuxbrew/.linuxbrew/bin/crush"]
+    },
+    "requires_admin": false,
+    "checksum": null,
+    "conflicts": [],
+    "docs": "https://github.com/charmbracelet/crush",
+    "last_verified": "2026-12-02"
+  },
+  {
+    "harness": "goose",
+    "executables": ["goose"],
+    "bundle_ids": [],
+    "apps": [],
+    "methods": [
+      {"kind": "homebrew", "package_name": "block-goose-cli", "tap": null, "repo": null}
+    ],
+    "version_source": "goose --version",
+    "constraints": {
+      "os": ["linux", "macos"],
+      "arch": ["x86_64", "aarch64", "any"]
+    },
+    "detect": {
+      "commands": [{"executable": "goose", "args": ["--version"]}],
+      "paths": ["/usr/local/bin/goose", "/opt/homebrew/bin/goose", "/home/linuxbrew/.linuxbrew/bin/goose"]
+    },
+    "requires_admin": false,
+    "checksum": null,
+    "conflicts": [],
+    "docs": "https://goose-docs.ai",
+    "last_verified": "2026-12-02"
+  },
+  {
+    "harness": "pi",
+    "executables": ["pi"],
+    "bundle_ids": [],
+    "apps": [],
+    "methods": [
+      {"kind": "npm", "package_name": "@earendil-works/pi-coding-agent", "registry": "https://registry.npmjs.org"},
+      {"kind": "homebrew", "package_name": "pi-coding-agent", "tap": null, "repo": null}
+    ],
+    "version_source": "pi --version",
+    "constraints": {
+      "os": ["linux", "macos", "windows"],
+      "arch": ["x86_64", "aarch64", "any"]
+    },
+    "detect": {
+      "commands": [{"executable": "pi", "args": ["--version"]}],
+      "paths": ["/usr/local/bin/pi", "/opt/homebrew/bin/pi", "/home/linuxbrew/.linuxbrew/bin/pi"]
+    },
+    "requires_admin": false,
+    "checksum": null,
+    "conflicts": [],
+    "docs": "https://pi.dev/docs/latest",
+    "last_verified": "2026-12-02"
+  },
+  {
+    "harness": "omp",
+    "executables": ["omp"],
+    "bundle_ids": [],
+    "apps": [],
+    "methods": [
+      {"kind": "homebrew", "package_name": "can1357/tap/omp", "tap": "can1357/tap", "repo": null}
+    ],
+    "version_source": "omp --version",
+    "constraints": {
+      "os": ["linux", "macos"],
+      "arch": ["x86_64", "aarch64", "any"]
+    },
+    "detect": {
+      "commands": [{"executable": "omp", "args": ["--version"]}],
+      "paths": ["/usr/local/bin/omp", "/opt/homebrew/bin/omp", "/home/linuxbrew/.linuxbrew/bin/omp"]
+    },
+    "requires_admin": false,
+    "checksum": null,
+    "conflicts": [],
+    "docs": "https://github.com/can1357/oh-my-pi",
+    "last_verified": "2026-12-02"
+  },
+  {
+    "harness": "deepseek-harness",
+    "executables": ["dsh"],
+    "bundle_ids": [],
+    "apps": [],
+    "methods": [
+      {"kind": "npm", "package_name": "@deepseek-ai/dsh", "registry": "https://registry.npmjs.org"}
+    ],
+    "version_source": "dsh --version",
+    "constraints": {
+      "os": ["linux", "macos", "windows"],
+      "arch": ["x86_64", "aarch64", "any"]
+    },
+    "detect": {
+      "commands": [{"executable": "dsh", "args": ["--version"]}],
+      "paths": ["/usr/local/bin/dsh"]
+    },
+    "requires_admin": false,
+    "checksum": null,
+    "conflicts": [],
+    "docs": "https://github.com/deepseek-ai/deepseek-harness",
+    "last_verified": "2026-12-02"
+  },
+  {
+    "harness": "grok-build",
+    "executables": ["grok"],
+    "bundle_ids": [],
+    "apps": [],
+    "methods": [
+      {"kind": "homebrew_cask", "package_name": "grok-build", "tap": null, "repo": null}
+    ],
+    "version_source": "grok --version",
+    "constraints": {
+      "os": ["macos"],
+      "arch": ["x86_64", "aarch64", "any"]
+    },
+    "detect": {
+      "commands": [{"executable": "grok", "args": ["--version"]}],
+      "paths": ["/opt/homebrew/bin/grok", "/usr/local/bin/grok"]
+    },
+    "requires_admin": false,
+    "checksum": null,
+    "conflicts": [],
+    "docs": "https://github.com/xai-org/grok-build",
+    "last_verified": "2026-12-02"
   }
 ]
