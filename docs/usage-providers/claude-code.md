@@ -79,11 +79,14 @@ merged with any loadable models.dev cache under
 `$HOME/.cache/superai/...`). Units are USD per 1M tokens, input, output,
 cache-read, and cache-write each priced where the catalog prices them. These
 are estimates, never a bill. Unpriced model ids surface as `missing_pricing`;
-skipped lines and unreadable artifacts make every total a floor. No
-long-context threshold tier is priced: the dossier records one upstream
-(CostUsagePricing.swift:763-794), but neither the bundled table nor the
-models.dev catalog publishes threshold rates, so such events estimate at the
-base rate until a rate source exists.
+skipped lines and unreadable artifacts make every total a floor.
+Context-length tiers from models.dev apply when a request's prompt tokens
+(input, cache-read, and cache-write combined) strictly exceed a tier's
+threshold, pricing the whole request at the highest matching tier and using
+the base rate for any omitted token class. Every tier rate follows the same
+six-decimal exact-scale rule as base rates, so a model with an over-precise
+tier rate is skipped and surfaces as `missing_pricing`. No peak-hour pricing
+is applied.
 
 ## Upstream links
 

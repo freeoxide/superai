@@ -1585,6 +1585,7 @@ mod tests {
                 output: Usd::parse_rate_per_mtok("5").unwrap_or_else(|e| panic!("rate: {e}")),
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         let cache = PricingCache::new(&cache_base.join("superai"));

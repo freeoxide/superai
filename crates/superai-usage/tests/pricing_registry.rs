@@ -108,6 +108,7 @@ mod tests {
                 output: Usd::parse_rate_per_mtok("99").unwrap(),
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         remote.insert(
@@ -118,6 +119,7 @@ mod tests {
                 output: Usd::parse_rate_per_mtok("2.5").unwrap(),
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         let merged = RateTable::bundled().unwrap().merge_additive(&remote);
@@ -214,6 +216,7 @@ mod tests {
                 output: Usd::parse_rate_per_mtok("99").unwrap(),
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         let merged = table.merge_additive(&remote);
@@ -232,5 +235,65 @@ mod tests {
                 "bundled `{provider}/{model}` must survive the merge unchanged"
             );
         }
+    }
+
+    #[test]
+    fn context_tiers_parse_sort_inherit_base_and_filter_non_context_or_zero_size() {
+        let catalog = r#"{
+          "anthropic": {
+            "id": "anthropic",
+            "models": {
+              "claude-tiered": {
+                "cost": {
+                  "input": 3,
+                  "output": 15,
+                  "cache_read": 0.3,
+                  "cache_write": 3.75,
+                  "tiers": [
+                    { "input": 10, "output": 30, "tier": { "type": "context", "size": 256000 } },
+                    { "input": 6, "output": 22.5, "cache_read": 0.6, "tier": { "type": "context", "size": 32000 } },
+                    { "input": 99, "output": 99, "tier": { "type": "time", "size": 1000 } },
+                    { "input": 88, "output": 88, "tier": { "type": "context", "size": 0 } },
+                    "not-an-object"
+                  ]
+                }
+              },
+              "claude-over-precise-tier": {
+                "cost": {
+                  "input": 3,
+                  "output": 15,
+                  "tiers": [
+                    { "input": 0.12345678, "output": 20, "tier": { "type": "context", "size": 200000 } }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let table = RateTable::from_models_dev_json(catalog.as_bytes()).unwrap();
+        let tiered = table
+            .lookup("anthropic", "claude-tiered")
+            .unwrap_or_else(|| panic!("claude-tiered missing"));
+        assert_eq!(tiered.tiers.len(), 2);
+        assert_eq!(tiered.tiers[0].above, 32_000);
+        assert_eq!(tiered.tiers[0].rates.input.to_string(), "6");
+        assert_eq!(
+            tiered.tiers[0].rates.cache_write.map(|r| r.to_string()),
+            Some("3.75".into()),
+            "omitted cache_write must inherit the base rate"
+        );
+        assert_eq!(tiered.tiers[1].above, 256_000);
+        assert_eq!(tiered.tiers[1].rates.input.to_string(), "10");
+        assert_eq!(
+            tiered.tiers[1].rates.cache_read.map(|r| r.to_string()),
+            Some("0.3".into()),
+            "omitted cache_read must inherit the base rate"
+        );
+        assert!(
+            table
+                .lookup("anthropic", "claude-over-precise-tier")
+                .is_none(),
+            "a tier rate past six fractional digits must skip the whole model"
+        );
     }
 }

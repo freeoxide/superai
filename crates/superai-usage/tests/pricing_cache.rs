@@ -47,7 +47,7 @@ mod tests {
     };
 
     const PLAUSIBLE_CATALOG: &str = r#"{
-  "anthropic": { "models": { "claude-sonnet-4-5": { "cost": { "input": 3, "output": 15 } } } },
+  "anthropic": { "models": { "claude-sonnet-4-5": { "cost": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75, "tiers": [{ "input": 6, "output": 22.5, "tier": { "type": "context", "size": 200000 } }] } } } },
   "openai": { "models": { "gpt-5.1": { "cost": { "input": 1.25, "output": 10 } } } }
 }"#;
 
@@ -137,6 +137,13 @@ mod tests {
             .unwrap_or_else(|| panic!("cache must load right after store"));
         assert_eq!(loaded.fetched_at, fetched_at);
         assert_eq!(loaded.rates, sample_table());
+        let sonnet = loaded
+            .rates
+            .lookup("anthropic", "claude-sonnet-4-5")
+            .unwrap_or_else(|| panic!("sonnet missing after reload"));
+        assert_eq!(sonnet.tiers.len(), 1);
+        assert_eq!(sonnet.tiers[0].above, 200_000);
+        assert_eq!(sonnet.tiers[0].rates.input.to_string(), "6");
         drop(fs::remove_dir_all(&dir));
     }
 
@@ -176,6 +183,16 @@ mod tests {
 
         fs::write(cache.path(), b"not json").unwrap();
         assert_eq!(cache.freshness(now()), Freshness::Missing);
+
+        fs::write(
+            cache.path(),
+            r#"{"schema_version": 1, "fetched_at": "2026-10-13T00:00:00Z", "rates": {}}"#,
+        )
+        .unwrap();
+        assert!(
+            cache.load().is_none(),
+            "schema 1 caches predate tiers and must read as missing"
+        );
 
         fs::write(
             cache.path(),

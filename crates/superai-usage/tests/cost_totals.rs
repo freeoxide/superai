@@ -167,6 +167,13 @@ mod tests {
                 event(ts_utc(2026, 10, 13, 2, 0), "xai", "grok-unknown", 500, 500),
                 event(ts_utc(2026, 10, 13, 3, 0), "xai", "grok-unknown", 5, 5),
                 event(ts_utc(2026, 10, 13, 4, 0), "zai", "glm-future", 1, 1),
+                event(
+                    ts_utc(2026, 10, 13, 5, 0),
+                    "zai",
+                    "glm-future",
+                    10_000_000,
+                    1_000,
+                ),
             ],
             unscanned_records: 0,
         };
@@ -209,6 +216,7 @@ mod tests {
                 output: Usd::parse_rate_per_mtok("2").unwrap(),
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         let mut usage_event = event(
@@ -352,6 +360,7 @@ mod tests {
                 output: Usd::parse_rate_per_mtok("1e18").unwrap(),
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         let usage = RecordedUsage {
@@ -381,6 +390,7 @@ mod tests {
                 output: Usd::ZERO,
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         let usage = RecordedUsage {
@@ -438,5 +448,273 @@ mod tests {
                 "openai/gpt-5.1"
             ]
         );
+    }
+
+    #[test]
+    fn context_tier_boundary_uses_strict_prompt_size_including_cache_tokens() {
+        let catalog = r#"{
+          "anthropic": {
+            "models": {
+              "claude-tiered": {
+                "cost": {
+                  "input": 3,
+                  "output": 15,
+                  "cache_read": 0.3,
+                  "cache_write": 3.75,
+                  "tiers": [
+                    {
+                      "input": 6,
+                      "output": 22.5,
+                      "cache_read": 0.6,
+                      "cache_write": 7.5,
+                      "tier": { "type": "context", "size": 200000 }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let engine = CostEngine::new(RateTable::from_models_dev_json(catalog.as_bytes()).unwrap());
+        let now = ts_utc(2026, 10, 13, 12, 0);
+
+        let mut at_boundary = event(
+            ts_utc(2026, 10, 13, 1, 0),
+            "anthropic",
+            "claude-tiered",
+            100_000,
+            100_000,
+        );
+        at_boundary.cache_read_tokens = Some(100_000);
+        let report_at = engine
+            .total(
+                &all_history(),
+                now,
+                "UTC",
+                &RecordedUsage {
+                    events: vec![at_boundary],
+                    unscanned_records: 0,
+                },
+            )
+            .unwrap();
+        match &report_at.total.spend {
+            Spend::Exact(sum) => assert_eq!(
+                sum.to_string(),
+                "1.83",
+                "prompt == 200000 bills at base: 0.3 + 0.03 + 1.5"
+            ),
+            other => panic!("expected Exact, got {other:?}"),
+        }
+
+        let mut above_boundary = event(
+            ts_utc(2026, 10, 13, 2, 0),
+            "anthropic",
+            "claude-tiered",
+            100_000,
+            100_000,
+        );
+        above_boundary.cache_read_tokens = Some(100_001);
+        let report_above = engine
+            .total(
+                &all_history(),
+                now,
+                "UTC",
+                &RecordedUsage {
+                    events: vec![above_boundary],
+                    unscanned_records: 0,
+                },
+            )
+            .unwrap();
+        match &report_above.total.spend {
+            Spend::Exact(sum) => assert_eq!(
+                sum.to_string(),
+                "2.9100006",
+                "prompt == 200001 bills whole request at tier: 0.6 + 0.0600006 + 2.25"
+            ),
+            other => panic!("expected Exact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multiple_context_tiers_pick_base_first_and_second_across_thresholds() {
+        let catalog = r#"{
+          "test": {
+            "models": {
+              "multi-tier": {
+                "cost": {
+                  "input": 1,
+                  "output": 2,
+                  "tiers": [
+                    { "input": 5, "output": 10, "tier": { "type": "context", "size": 256000 } },
+                    { "input": 2, "output": 4, "tier": { "type": "context", "size": 32000 } }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let engine = CostEngine::new(RateTable::from_models_dev_json(catalog.as_bytes()).unwrap());
+        let now = ts_utc(2026, 10, 13, 12, 0);
+
+        for (input, expected) in [(32_000, "0.034"), (100_000, "0.204"), (300_000, "1.51")] {
+            let report = engine
+                .total(
+                    &all_history(),
+                    now,
+                    "UTC",
+                    &RecordedUsage {
+                        events: vec![event(
+                            ts_utc(2026, 10, 13, 1, 0),
+                            "test",
+                            "multi-tier",
+                            input,
+                            1_000,
+                        )],
+                        unscanned_records: 0,
+                    },
+                )
+                .unwrap();
+            match &report.total.spend {
+                Spend::Exact(sum) => assert_eq!(sum.to_string(), expected, "input={input}"),
+                other => panic!("input={input}: expected Exact, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tier_omitting_cache_write_bills_cache_writes_at_base_rate() {
+        let catalog = r#"{
+          "anthropic": {
+            "models": {
+              "partial-tier": {
+                "cost": {
+                  "input": 3,
+                  "output": 15,
+                  "cache_read": 0.3,
+                  "cache_write": 3.75,
+                  "tiers": [
+                    {
+                      "input": 6,
+                      "output": 22.5,
+                      "cache_read": 0.6,
+                      "tier": { "type": "context", "size": 100000 }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let engine = CostEngine::new(RateTable::from_models_dev_json(catalog.as_bytes()).unwrap());
+        let mut usage_event = event(
+            ts_utc(2026, 10, 13, 1, 0),
+            "anthropic",
+            "partial-tier",
+            100_000,
+            0,
+        );
+        usage_event.cache_write_tokens = Some(100_000);
+        let report = engine
+            .total(
+                &all_history(),
+                ts_utc(2026, 10, 13, 12, 0),
+                "UTC",
+                &RecordedUsage {
+                    events: vec![usage_event],
+                    unscanned_records: 0,
+                },
+            )
+            .unwrap();
+        match &report.total.spend {
+            Spend::Exact(sum) => assert_eq!(
+                sum.to_string(),
+                "0.975",
+                "input at tier 6 (0.6) + cache_write at base 3.75 (0.375)"
+            ),
+            other => panic!("expected Exact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_context_and_zero_size_tiers_leave_model_at_base_rate() {
+        let catalog = r#"{
+          "test": {
+            "models": {
+              "ignored-tiers": {
+                "cost": {
+                  "input": 1,
+                  "output": 2,
+                  "tiers": [
+                    { "input": 10, "output": 20, "tier": { "type": "time", "size": 1000 } },
+                    { "input": 10, "output": 20, "tier": { "type": "context", "size": 0 } }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let engine = CostEngine::new(RateTable::from_models_dev_json(catalog.as_bytes()).unwrap());
+        let report = engine
+            .total(
+                &all_history(),
+                ts_utc(2026, 10, 13, 12, 0),
+                "UTC",
+                &RecordedUsage {
+                    events: vec![event(
+                        ts_utc(2026, 10, 13, 1, 0),
+                        "test",
+                        "ignored-tiers",
+                        1_000_000,
+                        0,
+                    )],
+                    unscanned_records: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.total.spend, Spend::Exact(Usd::parse("1").unwrap()));
+    }
+
+    #[test]
+    fn over_precise_tier_rate_marks_model_unavailable_in_period_report() {
+        let catalog = r#"{
+          "test": {
+            "models": {
+              "too-precise": {
+                "cost": {
+                  "input": 1,
+                  "output": 2,
+                  "tiers": [
+                    { "input": 0.12345678, "output": 4, "tier": { "type": "context", "size": 100000 } }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let table = RateTable::from_models_dev_json(catalog.as_bytes()).unwrap();
+        assert!(table.lookup("test", "too-precise").is_none());
+        let report = CostEngine::new(table)
+            .total(
+                &all_history(),
+                ts_utc(2026, 10, 13, 12, 0),
+                "UTC",
+                &RecordedUsage {
+                    events: vec![event(
+                        ts_utc(2026, 10, 13, 1, 0),
+                        "test",
+                        "too-precise",
+                        500,
+                        500,
+                    )],
+                    unscanned_records: 0,
+                },
+            )
+            .unwrap();
+        match &report.total.spend {
+            Spend::Unavailable { missing_pricing } => {
+                assert_eq!(missing_pricing, &["test/too-precise".to_owned()]);
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
     }
 }

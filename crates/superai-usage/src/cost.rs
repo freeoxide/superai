@@ -32,7 +32,7 @@ pub const MAX_CACHE_FILE_BYTES: usize = 32 * 1024 * 1024;
 /// models.dev's published catalog endpoint; no API key.
 pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
 
-const CACHE_SCHEMA_VERSION: u16 = 1;
+const CACHE_SCHEMA_VERSION: u16 = 2;
 const PICOS_PER_USD: i128 = 1_000_000_000_000;
 const TOKENS_PER_MILLION: i128 = 1_000_000;
 
@@ -284,8 +284,17 @@ impl<'de> Deserialize<'de> for Usd {
     }
 }
 
+/// Context-length tier: applies to the whole request once prompt tokens exceed `above`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceTier {
+    /// Strict lower bound on prompt tokens (input + cache-read + cache-write).
+    pub above: u64,
+    /// Replacement rates for requests above this threshold; `rates.tiers` is always empty.
+    pub rates: ModelRates,
+}
+
 /// Token rates for one model, all USD per 1M tokens (models.dev units).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelRates {
     /// Input tokens.
     pub input: Usd,
@@ -295,6 +304,20 @@ pub struct ModelRates {
     pub cache_read: Option<Usd>,
     /// Cache-creation tokens, when the provider prices them.
     pub cache_write: Option<Usd>,
+    /// Context-length price tiers, sorted ascending by `above`.
+    pub tiers: Vec<PriceTier>,
+}
+
+impl ModelRates {
+    /// Rates for a request with `prompt` total prompt tokens: the highest
+    /// tier whose `above` is strictly below `prompt`, else `self`.
+    pub fn at_prompt(&self, prompt: u128) -> &Self {
+        self.tiers
+            .iter()
+            .filter(|tier| prompt > u128::from(tier.above))
+            .max_by_key(|tier| tier.above)
+            .map_or(self, |tier| &tier.rates)
+    }
 }
 
 /// Provider- and model-scoped rates: two providers' same-named model never
@@ -389,6 +412,7 @@ impl RateTable {
                     output: Usd::parse_rate_per_mtok(rate.output)?,
                     cache_read: rate.cache_read.map(Usd::parse_rate_per_mtok).transpose()?,
                     cache_write: rate.cache_write.map(Usd::parse_rate_per_mtok).transpose()?,
+                    tiers: Vec::new(),
                 },
             );
         }
@@ -452,7 +476,7 @@ fn merge_missing_provider(
 ) {
     for (model, rates) in models {
         if merged.lookup(provider, model).is_none() {
-            merged.insert(provider, model, *rates);
+            merged.insert(provider, model, rates.clone());
         }
     }
 }
@@ -485,6 +509,30 @@ struct ApiCost<'a> {
     cache_read: Option<&'a RawValue>,
     #[serde(borrow)]
     cache_write: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tiers: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ApiTierMeta<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<&'a str>,
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ApiTier<'a> {
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    output: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cache_read: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cache_write: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tier: Option<ApiTierMeta<'a>>,
+    above: Option<u64>,
 }
 
 /// Top-level provider map: flat (models.dev today) or wrapped in a
@@ -504,22 +552,75 @@ fn api_rates(cost_json: &str) -> CostResult<ModelRates> {
         serde_json::from_str(cost_json).map_err(|e| CostError::CatalogMalformed {
             reason: echo(&format!("{e}")),
         })?;
-    let field = |raw: Option<&RawValue>| -> CostResult<Option<Usd>> {
-        match raw {
-            Some(value) => Usd::parse_rate_per_mtok(value.get()).map(Some),
-            None => Ok(None),
-        }
+    let input = parse_opt_rate(cost.input)?.ok_or(CostError::CatalogMalformed {
+        reason: "model without input rate".to_owned(),
+    })?;
+    let output = parse_opt_rate(cost.output)?.ok_or(CostError::CatalogMalformed {
+        reason: "model without output rate".to_owned(),
+    })?;
+    let cache_read = parse_opt_rate(cost.cache_read)?;
+    let cache_write = parse_opt_rate(cost.cache_write)?;
+    let base = ModelRates {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        tiers: Vec::new(),
     };
-    Ok(ModelRates {
-        input: field(cost.input)?.ok_or(CostError::CatalogMalformed {
-            reason: "model without input rate".to_owned(),
-        })?,
-        output: field(cost.output)?.ok_or(CostError::CatalogMalformed {
-            reason: "model without output rate".to_owned(),
-        })?,
-        cache_read: field(cost.cache_read)?,
-        cache_write: field(cost.cache_write)?,
-    })
+    let tiers = parse_api_tiers(cost.tiers, &base)?;
+    Ok(ModelRates { tiers, ..base })
+}
+
+fn parse_opt_rate(raw: Option<&RawValue>) -> CostResult<Option<Usd>> {
+    match raw {
+        Some(value) => Usd::parse_rate_per_mtok(value.get()).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn parse_api_tiers(raw: Option<&RawValue>, base: &ModelRates) -> CostResult<Vec<PriceTier>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<&RawValue>>(raw.get()) else {
+        return Ok(Vec::new());
+    };
+    let mut tiers = Vec::new();
+    for entry in entries {
+        if !entry.get().trim_start().starts_with('{') {
+            continue;
+        }
+        let Ok(api_tier) = serde_json::from_str::<ApiTier<'_>>(entry.get()) else {
+            continue;
+        };
+        if api_tier
+            .tier
+            .as_ref()
+            .and_then(|meta| meta.kind)
+            .is_some_and(|kind| kind != "context")
+        {
+            continue;
+        }
+        let above = api_tier
+            .tier
+            .as_ref()
+            .and_then(|meta| meta.size)
+            .or(api_tier.above)
+            .unwrap_or(0);
+        if above == 0 {
+            continue;
+        }
+        let rates = ModelRates {
+            input: parse_opt_rate(api_tier.input)?.unwrap_or(base.input),
+            output: parse_opt_rate(api_tier.output)?.unwrap_or(base.output),
+            cache_read: parse_opt_rate(api_tier.cache_read)?.or(base.cache_read),
+            cache_write: parse_opt_rate(api_tier.cache_write)?.or(base.cache_write),
+            tiers: Vec::new(),
+        };
+        tiers.push(PriceTier { above, rates });
+    }
+    tiers.sort_by_key(|tier| tier.above);
+    Ok(tiers)
 }
 
 /// One cost-reporting period. A period's total is spend superai recorded,
@@ -814,6 +915,10 @@ impl CostEngine {
 
 /// Exact event cost; `None` when a consumed token class has no rate.
 fn event_cost(rates: &ModelRates, event: &UsageEvent) -> CostResult<Option<Usd>> {
+    let prompt = u128::from(event.input_tokens)
+        + u128::from(event.cache_read_tokens.unwrap_or(0))
+        + u128::from(event.cache_write_tokens.unwrap_or(0));
+    let rates = rates.at_prompt(prompt);
     let class_cost = |rate: Option<Usd>, tokens: Option<u64>| -> CostResult<Option<Usd>> {
         let Some(tokens) = tokens else {
             return Ok(Some(Usd::ZERO));
