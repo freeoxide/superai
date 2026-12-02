@@ -126,6 +126,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("ts: {e:?}")),
             provider: "anthropic".to_owned(),
             model: "claude-sonnet-4-5".to_owned(),
+            session_id: None,
             input_tokens: 100,
             output_tokens: 40,
             cache_read_tokens: None,

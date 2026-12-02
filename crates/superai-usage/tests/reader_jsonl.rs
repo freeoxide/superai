@@ -909,4 +909,212 @@ mod tests {
         assert_eq!(outcome.counts.parsed, 2);
         assert_eq!(outcome.events.len(), 1);
     }
+
+    #[test]
+    fn claude_transcript_carries_multiple_session_ids_and_absent_or_oversized_as_none() {
+        let oversized = "s".repeat(1025);
+        let corpus = write_corpus(
+            "claude-sessions",
+            &[
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-10-13T09:00:01Z",
+                    "sessionId": "sess-one",
+                    "requestId": "req-1",
+                    "message": {
+                        "id": "msg-1",
+                        "model": "claude-sonnet-4-5",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 10, "output_tokens": 20},
+                    },
+                })
+                .to_string()
+                .into_bytes(),
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-10-13T09:00:02Z",
+                    "requestId": "req-2",
+                    "message": {
+                        "id": "msg-2",
+                        "model": "claude-sonnet-4-5",
+                        "stop_reason": "end_turn",
+                        "metadata": {"sessionId": "sess-two"},
+                        "usage": {"input_tokens": 30, "output_tokens": 40},
+                    },
+                })
+                .to_string()
+                .into_bytes(),
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-10-13T09:00:03Z",
+                    "message": {
+                        "id": "msg-3",
+                        "model": "claude-sonnet-4-5",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 50, "output_tokens": 60},
+                    },
+                })
+                .to_string()
+                .into_bytes(),
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-10-13T09:00:04Z",
+                    "sessionId": oversized,
+                    "message": {
+                        "id": "msg-4",
+                        "model": "claude-sonnet-4-5",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 70, "output_tokens": 80},
+                    },
+                })
+                .to_string()
+                .into_bytes(),
+            ],
+        );
+        let root = corpus.parent().unwrap_or_else(|| Path::new("."));
+        let outcome = scan_claude_transcripts(&[root.to_path_buf()]);
+        assert_eq!(outcome.events.len(), 4);
+
+        let by_input = |input: u64| {
+            outcome
+                .events
+                .iter()
+                .find(|ev| ev.input_tokens == input)
+                .unwrap_or_else(|| panic!("event with input {input} missing"))
+                .session_id
+                .as_deref()
+        };
+        assert_eq!(by_input(10), Some("sess-one"));
+        assert_eq!(by_input(30), Some("sess-two"));
+        assert_eq!(by_input(50), None);
+        assert_eq!(by_input(70), None);
+    }
+
+    #[test]
+    fn codex_session_meta_labels_file_events_and_absent_stays_none() {
+        let fixture_outcome = scan_codex_rollouts(&[
+            fixtures().join("codex/sessions"),
+            fixtures().join("codex/archived_sessions"),
+        ]);
+        assert_eq!(fixture_outcome.events.len(), 5);
+        assert_eq!(
+            fixture_outcome.events[0].session_id.as_deref(),
+            Some("rollout-old")
+        );
+        for event in &fixture_outcome.events[1..] {
+            assert_eq!(event.session_id.as_deref(), Some("rollout-abc"));
+        }
+
+        let dir = temp_dir("codex-sessions");
+        fs::write(
+            dir.join("with-meta.jsonl"),
+            [
+                json!({"timestamp": "2026-10-13T08:00:00Z", "type": "session_meta", "payload": {"id": "first-id"}})
+                    .to_string(),
+                json!({"timestamp": "2026-10-13T08:00:01Z", "type": "session_meta", "payload": {"id": "second-id"}})
+                    .to_string(),
+                json!({"timestamp": "2026-10-13T08:00:02Z", "type": "turn_context", "payload": {"model": "gpt-5.1"}})
+                    .to_string(),
+                json!({
+                    "timestamp": "2026-10-13T08:00:10Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"total_token_usage": {"input_tokens": 20, "cached_input_tokens": 0, "output_tokens": 10}},
+                    },
+                })
+                .to_string(),
+                json!({
+                    "timestamp": "2026-10-13T08:00:20Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "thread_token_usage": {"input_tokens": 35, "cached_input_tokens": 0, "output_tokens": 15},
+                    },
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap_or_else(|e| panic!("write with-meta: {e}"));
+        fs::write(
+            dir.join("no-meta-filename.jsonl"),
+            [
+                json!({"timestamp": "2026-10-13T08:00:02Z", "type": "turn_context", "payload": {"model": "gpt-5.1"}})
+                    .to_string(),
+                json!({
+                    "timestamp": "2026-10-13T08:00:10Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"last_token_usage": {"input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 3}},
+                    },
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap_or_else(|e| panic!("write no-meta: {e}"));
+
+        let outcome = scan_codex_rollouts(&[dir]);
+        assert_eq!(outcome.events.len(), 3);
+        let with_meta: Vec<_> = outcome
+            .events
+            .iter()
+            .filter(|ev| ev.input_tokens == 20 || ev.input_tokens == 15)
+            .collect();
+        assert_eq!(with_meta.len(), 2);
+        for ev in with_meta {
+            assert_eq!(ev.session_id.as_deref(), Some("first-id"));
+        }
+        let no_meta = outcome
+            .events
+            .iter()
+            .find(|ev| ev.input_tokens == 7)
+            .unwrap_or_else(|| panic!("no-meta event missing"));
+        assert_eq!(no_meta.session_id, None);
+    }
+
+    #[test]
+    fn pi_session_line_labels_file_events_and_absent_stays_none() {
+        let fixture_outcome = scan_pi_sessions(&default_pi_roots());
+        let omp = fixture_outcome
+            .events
+            .iter()
+            .find(|ev| ev.model == "gpt-5-mini")
+            .unwrap_or_else(|| panic!("omp event missing"));
+        assert_eq!(omp.session_id.as_deref(), Some("omp-s1"));
+        let pi_sonnet: Vec<_> = fixture_outcome
+            .events
+            .iter()
+            .filter(|ev| ev.model == "claude-sonnet-4-5")
+            .collect();
+        assert_eq!(pi_sonnet.len(), 2);
+        for ev in pi_sonnet {
+            assert_eq!(ev.session_id.as_deref(), Some("pi-s1"));
+        }
+
+        let corpus = write_corpus(
+            "pi-no-session",
+            &[
+                json!({"type": "model_change", "provider": "anthropic", "modelId": "claude-sonnet-4-5"})
+                    .to_string()
+                    .into_bytes(),
+                json!({
+                    "type": "message",
+                    "id": "e1",
+                    "message": {
+                        "role": "assistant",
+                        "timestamp": 1_760_000_000,
+                        "usage": {"input": 5, "output": 5},
+                    },
+                })
+                .to_string()
+                .into_bytes(),
+            ],
+        );
+        let root = corpus.parent().unwrap_or_else(|| Path::new("."));
+        let outcome = scan_pi_sessions(&[root.to_path_buf()]);
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].session_id, None);
+    }
 }

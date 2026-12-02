@@ -20,8 +20,11 @@ family is `codex = [codex-cli, oh-my-codex]` because oh-my-codex inherits
 
 ### Shape the reader parses
 
-Three line kinds matter:
+Four line kinds matter:
 
+- `session_meta`: sets the file-scoped session id from `payload.id` (first
+  valid id up to 1024 bytes wins; files without one leave the session id
+  unset).
 - `turn_context`: sets the file-scoped model from `payload.model`,
   `payload.model_name`, `payload.info.model`, or `payload.info.model_name`,
   in that order.

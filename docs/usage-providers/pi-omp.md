@@ -39,7 +39,9 @@ stores counts once.
 
 ### Shape the reader parses
 
-- `session` line: the session id (`id`, `sessionId`, or `session_id`).
+- `session` line: sets the file-scoped session id (`id`, `sessionId`, or
+  `session_id`, first valid id up to 1024 bytes wins), attached to every
+  emitted event and paired with entry `id` for deduplication.
 - `model_change` line: sets provider and model context (`provider` plus
   `modelId` or `model`).
 - `message` lines with `message.role == "assistant"`: usage records. Provider

@@ -36,9 +36,11 @@ the top level unless noted:
   `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`.
   An absent counter reads as 0; a present-but-unreadable one spoils the whole
   payload into the skipped count.
-- Dedup key: `message.id` plus `requestId` when present, else `sessionId`,
-  checked per source in order line then `message`, each source trying
-  `sessionId`, `session_id`, then `metadata.sessionId`.
+- Session id and dedup key: the reader resolves a session id per source in
+  order line then `message`, trying `sessionId`, `session_id`, and
+  `metadata.sessionId` (up to 1024 bytes), and attaches it to every usage
+  event. The dedup key pairs `message.id` with `requestId` when present,
+  otherwise with that session id.
 
 Streaming chunks repeat cumulative usage per message; per dedup key the
 reader keeps the most complete row, so a copied transcript under two roots

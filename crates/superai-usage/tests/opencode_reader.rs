@@ -53,6 +53,7 @@ mod tests {
             timestamp: ms(at_ms),
             provider: "anthropic".to_owned(),
             model: "claude-sonnet-4-5".to_owned(),
+            session_id: Some("s1".to_owned()),
             input_tokens: 120,
             output_tokens: 120,
             cache_read_tokens: Some(500),
@@ -132,6 +133,7 @@ mod tests {
             timestamp: ms(BASE_MS + 3_000),
             provider: "openai".to_owned(),
             model: "gpt-5.1".to_owned(),
+            session_id: Some("s1".to_owned()),
             input_tokens: 10,
             output_tokens: 5,
             cache_read_tokens: None,
@@ -228,6 +230,44 @@ mod tests {
             "forked copy of an ancestor message must not double-count"
         );
         assert_eq!(usage.events.len(), 2);
+        let forked = usage
+            .events
+            .iter()
+            .find(|e| e.timestamp == ms(BASE_MS + 150_000))
+            .unwrap_or_else(|| panic!("forked session message missing: {:?}", usage.events));
+        assert_eq!(forked.session_id.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn multiple_sessions_carry_their_own_session_ids() {
+        let fixture = Fixture::new("multi-session");
+        fixture.session("sess-a", None, BASE_MS);
+        fixture.session("sess-b", None, BASE_MS + 10_000);
+        fixture.message("m1", "sess-a", "assistant", BASE_MS + 1_000, FULL_USAGE);
+        fixture.message(
+            "m2",
+            "sess-b",
+            "assistant",
+            BASE_MS + 11_000,
+            NO_CACHE_USAGE,
+        );
+        let path = fixture.done();
+
+        let usage = scan_history(&path).unwrap_or_else(|e| panic!("scan: {e}"));
+
+        assert_eq!(usage.events.len(), 2);
+        let a = usage
+            .events
+            .iter()
+            .find(|e| e.model == "claude-sonnet-4-5")
+            .unwrap_or_else(|| panic!("sess-a event missing"));
+        assert_eq!(a.session_id.as_deref(), Some("sess-a"));
+        let b = usage
+            .events
+            .iter()
+            .find(|e| e.model == "gpt-5.1")
+            .unwrap_or_else(|| panic!("sess-b event missing"));
+        assert_eq!(b.session_id.as_deref(), Some("sess-b"));
     }
 
     #[test]

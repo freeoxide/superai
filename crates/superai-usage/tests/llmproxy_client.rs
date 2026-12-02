@@ -848,6 +848,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("event ts: {e:?}")),
                 provider: "anthropic".to_owned(),
                 model: "claude-sonnet-4-5".to_owned(),
+                session_id: None,
                 input_tokens: 1_000_000,
                 output_tokens: 0,
                 cache_read_tokens: None,

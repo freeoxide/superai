@@ -957,4 +957,90 @@ mod tests {
         assert!(text.contains("SUPERAI_LLMPROXY_URL"), "{text}");
         assert!(text.contains("llmproxy ledger"), "{text}");
     }
+
+    #[test]
+    fn cost_reports_sessions_newest_first_and_labels_missing_session_unknown() {
+        let home = temp_home("cost-sessions");
+        write_lines(
+            &home.join(".claude/projects/proj/sessions.jsonl"),
+            &[
+                r#"{"type":"assistant","timestamp":"2026-01-15T09:00:00Z","sessionId":"sess-old","requestId":"r1","message":{"id":"m1","model":"claude-sonnet-4-5","stop_reason":"end_turn","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+                r#"{"type":"assistant","timestamp":"2026-01-15T10:00:00Z","sessionId":"sess-new","requestId":"r2","message":{"id":"m2","model":"claude-sonnet-4-5","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":1000000}}}"#,
+                r#"{"type":"assistant","timestamp":"2026-01-15T08:00:00Z","message":{"id":"m3","model":"claude-sonnet-4-5","stop_reason":"end_turn","usage":{"input_tokens":100000,"output_tokens":0}}}"#,
+            ],
+        );
+
+        let json_out = run(
+            &home,
+            &[
+                "usage",
+                "cost",
+                "--harness",
+                "claude-code",
+                "--period",
+                "all",
+                "--json",
+            ],
+        );
+        assert!(json_out.status.success(), "{}", stderr(&json_out));
+        let report: serde_json::Value =
+            serde_json::from_str(&stdout(&json_out)).unwrap_or_else(|e| panic!("json: {e}"));
+        let source = &report["sources"][0];
+        assert_eq!(source["total"]["state"], "exact");
+        assert_eq!(source["total"]["usd"], "18.3");
+        let sessions = source["sessions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("sessions array missing: {source}"));
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(sessions[0]["session_id"], "sess-new");
+        assert_eq!(sessions[0]["input_tokens"], 0);
+        assert_eq!(sessions[0]["output_tokens"], 1_000_000);
+        assert_eq!(sessions[0]["events"], 1);
+        assert_eq!(sessions[0]["cost"], "15");
+        assert_eq!(sessions[0]["last_event_at"], "2026-01-15T10:00:00Z");
+
+        assert_eq!(sessions[1]["session_id"], "sess-old");
+        assert_eq!(sessions[1]["input_tokens"], 1_000_000);
+        assert_eq!(sessions[1]["output_tokens"], 0);
+        assert_eq!(sessions[1]["events"], 1);
+        assert_eq!(sessions[1]["cost"], "3");
+        assert_eq!(sessions[1]["last_event_at"], "2026-01-15T09:00:00Z");
+
+        assert_eq!(sessions[2]["session_id"], serde_json::Value::Null);
+        assert_eq!(sessions[2]["input_tokens"], 100_000);
+        assert_eq!(sessions[2]["output_tokens"], 0);
+        assert_eq!(sessions[2]["events"], 1);
+        assert_eq!(sessions[2]["cost"], "0.3");
+        assert_eq!(sessions[2]["last_event_at"], "2026-01-15T08:00:00Z");
+
+        let text_out = run(
+            &home,
+            &[
+                "usage",
+                "cost",
+                "--harness",
+                "claude-code",
+                "--period",
+                "all",
+            ],
+        );
+        assert!(text_out.status.success(), "{}", stderr(&text_out));
+        let text = stdout(&text_out);
+        let new_line =
+            "  session sess-new: in 0 out 1000000 events 1 cost 15 last 2026-01-15T10:00:00Z";
+        let old_line =
+            "  session sess-old: in 1000000 out 0 events 1 cost 3 last 2026-01-15T09:00:00Z";
+        let unknown_line =
+            "  session unknown: in 100000 out 0 events 1 cost 0.3 last 2026-01-15T08:00:00Z";
+        let new_pos = text
+            .find(new_line)
+            .unwrap_or_else(|| panic!("missing `{new_line}` in:\n{text}"));
+        let old_pos = text
+            .find(old_line)
+            .unwrap_or_else(|| panic!("missing `{old_line}` in:\n{text}"));
+        let unknown_pos = text
+            .find(unknown_line)
+            .unwrap_or_else(|| panic!("missing `{unknown_line}` in:\n{text}"));
+        assert!(new_pos < old_pos && old_pos < unknown_pos, "{text}");
+    }
 }

@@ -652,6 +652,7 @@ fn ledger_scan(env: &UsageEnv) -> SourceScan {
                 timestamp: at,
                 provider: provider.clone(),
                 model: model.clone(),
+                session_id: None,
                 input_tokens: row.input_tokens.unwrap_or(0),
                 output_tokens: row.output_tokens.unwrap_or(0),
                 cache_read_tokens: row.cache_read_tokens,
@@ -941,6 +942,8 @@ struct RangeView {
     end: String,
 }
 
+const TEXT_SESSION_LIMIT: usize = 10;
+
 #[derive(Debug, Serialize)]
 struct CostSourceRow {
     source: &'static str,
@@ -949,6 +952,7 @@ struct CostSourceRow {
     total: SpendView,
     coverage: CoverageView,
     models: Vec<ModelRow>,
+    sessions: Vec<SessionRow>,
     notes: Vec<String>,
 }
 
@@ -960,6 +964,16 @@ struct ModelRow {
     output_tokens: u64,
     events: u64,
     cost: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionRow {
+    session_id: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    events: u64,
+    cost: Option<String>,
+    last_event_at: String,
 }
 
 fn build_cost(
@@ -979,9 +993,9 @@ fn build_cost(
     let mut sources = Vec::new();
     for family in families {
         let scan = scan_family(*family, env);
-        let (total, models) = if *family == Family::Ledger {
+        let (total, models, sessions) = if *family == Family::Ledger {
             let (spend, models) = ledger_report(&scan.ledger_rows, &range)?;
-            (SpendView::of(&spend), models)
+            (SpendView::of(&spend), models, Vec::new())
         } else {
             let report = engine
                 .total(&period, now, zone_name(zone), &scan.recorded)
@@ -1000,7 +1014,19 @@ fn build_cost(
                     cost: row.cost.map(|amount| amount.to_string()),
                 })
                 .collect();
-            (SpendView::of(&report.total.spend), models)
+            let sessions = report
+                .sessions
+                .iter()
+                .map(|row| SessionRow {
+                    session_id: row.session_id.clone(),
+                    input_tokens: row.input_tokens,
+                    output_tokens: row.output_tokens,
+                    events: row.events,
+                    cost: row.cost.map(|amount| amount.to_string()),
+                    last_event_at: row.last_event_at.to_string(),
+                })
+                .collect();
+            (SpendView::of(&report.total.spend), models, sessions)
         };
         sources.push(CostSourceRow {
             source: family.id(),
@@ -1009,6 +1035,7 @@ fn build_cost(
             total,
             coverage: CoverageView::of(&scan.recorded),
             models,
+            sessions,
             notes: scan.notes,
         });
     }
@@ -1096,6 +1123,21 @@ fn render_cost(report: &CostReport) -> String {
                 model.events,
                 model.cost.as_deref().unwrap_or("unpriced")
             ));
+        }
+        for session in row.sessions.iter().take(TEXT_SESSION_LIMIT) {
+            lines.push(format!(
+                "  session {}: in {} out {} events {} cost {} last {}",
+                session.session_id.as_deref().unwrap_or("unknown"),
+                session.input_tokens,
+                session.output_tokens,
+                session.events,
+                session.cost.as_deref().unwrap_or("unpriced"),
+                session.last_event_at
+            ));
+        }
+        let omitted = row.sessions.len().saturating_sub(TEXT_SESSION_LIMIT);
+        if omitted > 0 {
+            lines.push(format!("  {omitted} more sessions"));
         }
         lines.extend(note_lines(&row.notes));
     }
@@ -1653,6 +1695,7 @@ mod tests {
             timestamp: ts("2026-10-13T12:00:00Z"),
             provider: "anthropic".to_owned(),
             model: "claude-sonnet-4-5".to_owned(),
+            session_id: None,
             input_tokens: u64::MAX,
             output_tokens: 1,
             cache_read_tokens: None,
@@ -1663,6 +1706,7 @@ mod tests {
             timestamp: ts("2026-10-13T12:00:01Z"),
             provider: "anthropic".to_owned(),
             model: "claude-sonnet-4-5".to_owned(),
+            session_id: None,
             input_tokens: 1,
             output_tokens: 1,
             cache_read_tokens: None,
@@ -1676,5 +1720,51 @@ mod tests {
         };
 
         assert!(err_text(token_totals(&usage, &range)).contains("overflow"));
+    }
+
+    #[test]
+    fn cost_text_caps_sessions_at_ten_while_json_keeps_all() {
+        let home = temp_home("cost-session-cap");
+        let corpus = home
+            .join(".claude")
+            .join("projects")
+            .join("p")
+            .join("many.jsonl");
+        fs::create_dir_all(corpus.parent().unwrap_or_else(|| panic!("parent")))
+            .unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let mut lines = Vec::new();
+        for idx in 1..=12u8 {
+            lines.push(format!(
+                r#"{{"type":"assistant","timestamp":"2026-10-13T09:{idx:02}:00Z","sessionId":"s-{idx:02}","requestId":"r-{idx:02}","message":{{"id":"m-{idx:02}","model":"claude-sonnet-4-5","stop_reason":"end_turn","usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#
+            ));
+        }
+        fs::write(&corpus, format!("{}\n", lines.join("\n")))
+            .unwrap_or_else(|e| panic!("corpus: {e}"));
+        let env = UsageEnv {
+            home,
+            ..UsageEnv::default()
+        };
+
+        let report = build_cost(
+            &env,
+            &[Family::Claude, Family::Ledger],
+            PeriodSel::All,
+            ts("2026-10-13T12:00:00Z"),
+            &TimeZone::UTC,
+        )
+        .unwrap_or_else(|e| panic!("build: {e}"));
+
+        let claude = &report.sources[0];
+        assert_eq!(claude.sessions.len(), 12);
+        assert_eq!(claude.sessions[0].session_id.as_deref(), Some("s-12"));
+        assert_eq!(claude.sessions[11].session_id.as_deref(), Some("s-01"));
+        assert!(report.sources[1].sessions.is_empty());
+
+        let text = render_cost(&report);
+        assert!(text.contains("  session s-12:"), "{text}");
+        assert!(text.contains("  session s-03:"), "{text}");
+        assert!(!text.contains("  session s-02:"), "{text}");
+        assert!(!text.contains("  session s-01:"), "{text}");
+        assert!(text.contains("  2 more sessions"), "{text}");
     }
 }

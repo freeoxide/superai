@@ -36,12 +36,26 @@ mod tests {
             timestamp,
             provider: provider.to_owned(),
             model: model.to_owned(),
+            session_id: None,
             input_tokens,
             output_tokens,
             cache_read_tokens: None,
             cache_write_tokens: None,
             cache_write_1h_tokens: None,
         }
+    }
+
+    fn session_event(
+        timestamp: Timestamp,
+        provider: &str,
+        model: &str,
+        session_id: Option<&str>,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> UsageEvent {
+        let mut ev = event(timestamp, provider, model, input_tokens, output_tokens);
+        ev.session_id = session_id.map(str::to_owned);
+        ev
     }
 
     fn bundled_engine() -> CostEngine {
@@ -716,5 +730,216 @@ mod tests {
             }
             other => panic!("expected Unavailable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sessions_group_tokens_and_exact_costs_most_recent_first_and_sum_to_total() {
+        let usage = RecordedUsage {
+            events: vec![
+                session_event(
+                    ts_utc(2026, 10, 13, 9, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    Some("sess-a"),
+                    1_000_000,
+                    0,
+                ),
+                session_event(
+                    ts_utc(2026, 10, 13, 11, 0),
+                    "openai",
+                    "gpt-5-mini",
+                    Some("sess-b"),
+                    100_000,
+                    100_000,
+                ),
+                session_event(
+                    ts_utc(2026, 10, 13, 10, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    Some("sess-a"),
+                    0,
+                    1_000_000,
+                ),
+            ],
+            unscanned_records: 0,
+        };
+        let report = total(&usage);
+        assert_eq!(report.sessions.len(), 2);
+
+        let first = &report.sessions[0];
+        assert_eq!(first.session_id.as_deref(), Some("sess-b"));
+        assert_eq!(first.last_event_at, ts_utc(2026, 10, 13, 11, 0));
+        assert_eq!(first.input_tokens, 100_000);
+        assert_eq!(first.output_tokens, 100_000);
+        assert_eq!(first.events, 1);
+        assert_eq!(first.cost, Some(Usd::parse("0.225").unwrap()));
+
+        let second = &report.sessions[1];
+        assert_eq!(second.session_id.as_deref(), Some("sess-a"));
+        assert_eq!(second.last_event_at, ts_utc(2026, 10, 13, 10, 0));
+        assert_eq!(second.input_tokens, 1_000_000);
+        assert_eq!(second.output_tokens, 1_000_000);
+        assert_eq!(second.events, 2);
+        assert_eq!(second.cost, Some(Usd::parse("18").unwrap()));
+
+        let summed = report
+            .sessions
+            .iter()
+            .try_fold(Usd::ZERO, |acc, row| acc.checked_add(row.cost?))
+            .unwrap_or_else(|| panic!("session costs must all be exact"));
+        assert_eq!(report.total.spend, Spend::Exact(summed));
+        assert_eq!(summed, Usd::parse("18.225").unwrap());
+    }
+
+    #[test]
+    fn absent_session_ids_group_under_none_and_stay_in_totals() {
+        let usage = RecordedUsage {
+            events: vec![
+                session_event(
+                    ts_utc(2026, 10, 13, 10, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    Some("sess-a"),
+                    1_000_000,
+                    0,
+                ),
+                session_event(
+                    ts_utc(2026, 10, 13, 9, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    None,
+                    100_000,
+                    0,
+                ),
+                session_event(
+                    ts_utc(2026, 10, 13, 11, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    None,
+                    200_000,
+                    100_000,
+                ),
+            ],
+            unscanned_records: 0,
+        };
+        let report = total(&usage);
+        assert_eq!(report.sessions.len(), 2);
+
+        let unknown = &report.sessions[0];
+        assert_eq!(unknown.session_id, None);
+        assert_eq!(unknown.last_event_at, ts_utc(2026, 10, 13, 11, 0));
+        assert_eq!(unknown.input_tokens, 300_000);
+        assert_eq!(unknown.output_tokens, 100_000);
+        assert_eq!(unknown.events, 2);
+        assert_eq!(unknown.cost, Some(Usd::parse("2.4").unwrap()));
+
+        assert_eq!(report.sessions[1].session_id.as_deref(), Some("sess-a"));
+        assert_eq!(report.total.spend, Spend::Exact(Usd::parse("5.4").unwrap()));
+    }
+
+    #[test]
+    fn unpriced_event_clears_only_its_own_session_cost() {
+        let usage = RecordedUsage {
+            events: vec![
+                session_event(
+                    ts_utc(2026, 10, 13, 10, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    Some("sess-priced"),
+                    1_000_000,
+                    0,
+                ),
+                session_event(
+                    ts_utc(2026, 10, 13, 11, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    Some("sess-mixed"),
+                    1_000_000,
+                    0,
+                ),
+                session_event(
+                    ts_utc(2026, 10, 13, 11, 5),
+                    "xai",
+                    "grok-unknown",
+                    Some("sess-mixed"),
+                    500,
+                    500,
+                ),
+            ],
+            unscanned_records: 0,
+        };
+        let report = total(&usage);
+        assert_eq!(report.sessions.len(), 2);
+        assert_eq!(report.sessions[0].session_id.as_deref(), Some("sess-mixed"));
+        assert_eq!(report.sessions[0].cost, None);
+        assert_eq!(report.sessions[0].input_tokens, 1_000_500);
+        assert_eq!(report.sessions[0].output_tokens, 500);
+        assert_eq!(report.sessions[0].events, 2);
+
+        assert_eq!(
+            report.sessions[1].session_id.as_deref(),
+            Some("sess-priced")
+        );
+        assert_eq!(report.sessions[1].cost, Some(Usd::parse("3").unwrap()));
+
+        match &report.total.spend {
+            Spend::Unavailable { missing_pricing } => {
+                assert_eq!(missing_pricing, &["xai/grok-unknown".to_owned()]);
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn out_of_period_events_stay_out_of_models_and_sessions_and_ties_sort_by_id() {
+        let usage = RecordedUsage {
+            events: vec![
+                session_event(
+                    ts_utc(2026, 10, 13, 10, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    Some("sess-b"),
+                    1_000_000,
+                    0,
+                ),
+                session_event(
+                    ts_utc(2026, 10, 13, 10, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    Some("sess-a"),
+                    1_000_000,
+                    0,
+                ),
+                session_event(
+                    ts_utc(2026, 10, 13, 10, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    None,
+                    1_000_000,
+                    0,
+                ),
+                session_event(
+                    ts_utc(2026, 10, 11, 23, 0),
+                    "openai",
+                    "gpt-5.1",
+                    Some("sess-old"),
+                    1_000_000,
+                    0,
+                ),
+            ],
+            unscanned_records: 0,
+        };
+        let now = ts_utc(2026, 10, 13, 12, 0);
+        let report = bundled_engine()
+            .total(&CostPeriod::rolling(1).unwrap(), now, "UTC", &usage)
+            .unwrap();
+        assert_eq!(report.models.len(), 1);
+        assert_eq!(report.models[0].provider, "anthropic");
+        let ids: Vec<Option<&str>> = report
+            .sessions
+            .iter()
+            .map(|row| row.session_id.as_deref())
+            .collect();
+        assert_eq!(ids, vec![None, Some("sess-a"), Some("sess-b")]);
     }
 }

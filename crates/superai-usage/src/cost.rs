@@ -727,6 +727,8 @@ pub struct UsageEvent {
     pub provider: String,
     /// Model id exactly as recorded.
     pub model: String,
+    /// Session id the harness recorded the event under, `None` when absent.
+    pub session_id: Option<String>,
     /// Input tokens.
     pub input_tokens: u64,
     /// Output tokens.
@@ -807,6 +809,23 @@ pub struct ModelCost {
     pub events: u64,
 }
 
+/// One session row of a period report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCost {
+    /// Session id as recorded, `None` for events with no session id.
+    pub session_id: Option<String>,
+    /// Timestamp of the latest in-period event in this session.
+    pub last_event_at: Timestamp,
+    /// Summed input tokens.
+    pub input_tokens: u64,
+    /// Summed output tokens.
+    pub output_tokens: u64,
+    /// Event count.
+    pub events: u64,
+    /// Exact recorded cost, `None` once any event in the session is unpriced.
+    pub cost: Option<Usd>,
+}
+
 /// A cost query's answer for one period.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeriodReport {
@@ -818,6 +837,8 @@ pub struct PeriodReport {
     pub total: CostTotal,
     /// Per provider/model rows, sorted by provider then model.
     pub models: Vec<ModelCost>,
+    /// Per session rows, ordered most recent first with ties by session id.
+    pub sessions: Vec<SessionCost>,
 }
 
 /// Sums recorded events into period totals using exact decimal arithmetic.
@@ -844,6 +865,7 @@ impl CostEngine {
     ) -> CostResult<PeriodReport> {
         let range = period.range(now, bucket_zone)?;
         let mut groups: BTreeMap<(&str, &str), ModelCost> = BTreeMap::new();
+        let mut session_groups: BTreeMap<Option<&str>, SessionCost> = BTreeMap::new();
         let mut missing: Vec<String> = Vec::new();
         let mut exact_total = Usd::ZERO;
         for event in &usage.events {
@@ -860,27 +882,46 @@ impl CostEngine {
                     cost: Some(Usd::ZERO),
                     events: 0,
                 });
-            entry.input_tokens = entry
-                .input_tokens
-                .checked_add(event.input_tokens)
-                .ok_or(CostError::CostOverflow)?;
-            entry.output_tokens = entry
-                .output_tokens
-                .checked_add(event.output_tokens)
-                .ok_or(CostError::CostOverflow)?;
-            entry.events = entry.events.checked_add(1).ok_or(CostError::CostOverflow)?;
-            let rates = self.rates.lookup(&event.provider, &event.model);
-            let Some(cost) = rates.and_then(|rates| event_cost(rates, event).transpose()) else {
-                entry.cost = None;
-                continue;
-            };
-            let cost = cost?;
-            if let Some(row_total) = entry.cost.as_mut() {
-                *row_total = row_total.checked_add(cost).ok_or(CostError::CostOverflow)?;
+            add_event_counts(
+                &mut entry.input_tokens,
+                &mut entry.output_tokens,
+                &mut entry.events,
+                event,
+            )?;
+
+            let session = session_groups
+                .entry(event.session_id.as_deref())
+                .or_insert_with(|| SessionCost {
+                    session_id: event.session_id.clone(),
+                    last_event_at: event.timestamp,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    events: 0,
+                    cost: Some(Usd::ZERO),
+                });
+            if event.timestamp > session.last_event_at {
+                session.last_event_at = event.timestamp;
             }
-            exact_total = exact_total
-                .checked_add(cost)
-                .ok_or(CostError::CostOverflow)?;
+            add_event_counts(
+                &mut session.input_tokens,
+                &mut session.output_tokens,
+                &mut session.events,
+                event,
+            )?;
+
+            let cost = self
+                .rates
+                .lookup(&event.provider, &event.model)
+                .map(|rates| event_cost(rates, event))
+                .transpose()?
+                .flatten();
+            fold_cost(&mut entry.cost, cost)?;
+            fold_cost(&mut session.cost, cost)?;
+            if let Some(cost) = cost {
+                exact_total = exact_total
+                    .checked_add(cost)
+                    .ok_or(CostError::CostOverflow)?;
+            }
         }
         let mut models: Vec<ModelCost> = groups.into_values().collect();
         for row in &mut models {
@@ -888,6 +929,12 @@ impl CostEngine {
                 missing.push(format!("{}/{}", row.provider, row.model));
             }
         }
+        let mut sessions: Vec<SessionCost> = session_groups.into_values().collect();
+        sessions.sort_by(|a, b| {
+            b.last_event_at
+                .cmp(&a.last_event_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
         let spend = if models.is_empty() {
             Spend::Zero
         } else if missing.is_empty() {
@@ -909,8 +956,36 @@ impl CostEngine {
             range,
             total: CostTotal { spend, coverage },
             models,
+            sessions,
         })
     }
+}
+
+fn add_event_counts(
+    input: &mut u64,
+    output: &mut u64,
+    events: &mut u64,
+    event: &UsageEvent,
+) -> CostResult<()> {
+    *input = input
+        .checked_add(event.input_tokens)
+        .ok_or(CostError::CostOverflow)?;
+    *output = output
+        .checked_add(event.output_tokens)
+        .ok_or(CostError::CostOverflow)?;
+    *events = events.checked_add(1).ok_or(CostError::CostOverflow)?;
+    Ok(())
+}
+
+fn fold_cost(slot: &mut Option<Usd>, cost: Option<Usd>) -> CostResult<()> {
+    match (slot.as_mut(), cost) {
+        (_, None) => *slot = None,
+        (Some(total), Some(add)) => {
+            *total = total.checked_add(add).ok_or(CostError::CostOverflow)?;
+        }
+        (None, Some(_)) => {}
+    }
+    Ok(())
 }
 
 /// Exact event cost; `None` when a consumed token class has no rate.

@@ -71,11 +71,14 @@ pub enum OpenDbFailure {
     Sqlite(#[from] rusqlite::Error),
 }
 
+const MAX_IDENTIFIER_BYTES: usize = 1024;
+
 // Mirrors opencode's own usage scan (packages/core/src/session/stats.ts at
 // v2.0.27); the CASE keeps malformed JSON a counted skip, not a query error.
 const HISTORY_QUERY: &str = "\
 SELECT
     parsed.time_created,
+    parsed.session_id,
     json_extract(parsed.data, '$.model.providerID') AS provider_id,
     json_extract(parsed.data, '$.model.id') AS model_id,
     json_extract(parsed.data, '$.tokens.input') AS tokens_input,
@@ -177,6 +180,10 @@ fn text_cell<'a>(row: &'a Row<'_>, column: &str) -> Option<&'a str> {
 fn row_event(row: &Row<'_>) -> Option<UsageEvent> {
     let provider = text_cell(row, "provider_id")?.to_owned();
     let model = text_cell(row, "model_id")?.to_owned();
+    let session_id = text_cell(row, "session_id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_IDENTIFIER_BYTES)
+        .map(str::to_owned);
     let input_tokens = zero_when_absent(token_cell(row, "tokens_input")?)?;
     let output = zero_when_absent(token_cell(row, "tokens_output")?)?;
     let reasoning = zero_when_absent(token_cell(row, "tokens_reasoning")?)?;
@@ -197,6 +204,7 @@ fn row_event(row: &Row<'_>) -> Option<UsageEvent> {
         timestamp: Timestamp::from_millisecond(created_ms).ok()?,
         provider,
         model,
+        session_id,
         input_tokens,
         output_tokens: output.checked_add(reasoning)?,
         cache_read_tokens,
