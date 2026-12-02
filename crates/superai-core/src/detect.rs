@@ -271,8 +271,16 @@ pub fn detect_all_with_options(harness: &HarnessId, opts: &DetectOptions) -> Vec
     detect_all_for_entry(entry, opts)
 }
 
-/// Core detection for a catalog entry with injected options.
+/// Core detection for a catalog entry with injected options. An entry the
+/// catalog does not support on this platform finds nothing: a file of that
+/// name here is some other tool, `grok` on Linux for one.
 pub fn detect_all_for_entry(entry: &InstallCatalogEntry, opts: &DetectOptions) -> Vec<Detection> {
+    if !entry.supports_platform(
+        &crate::install_plan::current_os(),
+        &crate::install_plan::current_arch(),
+    ) {
+        return Vec::new();
+    }
     let path_dirs = opts.resolve_path_dirs();
     let home = opts.resolve_home();
 
@@ -1660,6 +1668,40 @@ mod tests {
         assert!(shim_hit.unwrap().broken_shim || shim_hit.unwrap().version.is_none());
 
         drop(fs::remove_dir_all(&tmp_path));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    /// A harness the catalog does not support on this platform is not what a
+    /// file of its name is: one file is found under an entry for this OS and
+    /// ignored under an entry for another.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_for_another_platform_finds_nothing_here() {
+        let tmp = make_temp_dir("platform-gate");
+        let home = make_temp_dir("home-platform-gate");
+        write_fake_exe(&tmp, "my-exe", "my-exe 1.1.1");
+        let opts = DetectOptions {
+            path_dirs: Some(vec![tmp.clone()]),
+            home_dir: Some(home.clone()),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+        let here = crate::install_plan::current_os();
+        let elsewhere = if here == "linux" { "macos" } else { "linux" };
+        for (os, found) in [(here.as_str(), true), (elsewhere, false)] {
+            let mut entry = pythonish_entry();
+            entry.constraints.os = vec![os.to_owned()];
+            let detections = detect_all_for_entry(&entry, &opts);
+            assert_eq!(!detections.is_empty(), found, "{os}: {detections:?}");
+        }
+        drop(fs::remove_dir_all(&tmp));
         drop(fs::remove_dir_all(&home));
     }
 

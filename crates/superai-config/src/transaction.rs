@@ -428,6 +428,16 @@ pub fn stage_temp_file(
     content: &[u8],
     injector: Option<&dyn Injector>,
 ) -> Result<PathBuf> {
+    stage_temp_file_audited(target, content, injector).map(|(temp, _)| temp)
+}
+
+/// [`stage_temp_file`], and the warning the staged bytes owe when they hold a
+/// secret their mode lets other users at; the target carries that mode after the rename.
+pub(crate) fn stage_temp_file_audited(
+    target: &Path,
+    content: &[u8],
+    injector: Option<&dyn Injector>,
+) -> Result<(PathBuf, Option<String>)> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -491,8 +501,13 @@ pub fn stage_temp_file(
             return Err(e);
         }
     }
+    let audit = crate::permissions::audit(&f, &final_temp);
     drop(f);
-    Ok(final_temp)
+    let warning = match audit {
+        Ok(audit) => crate::permissions::exposure_warning(&audit, target, content),
+        Err(e) => Some(format!("permissions check skipped: {e}")),
+    };
+    Ok((final_temp, warning))
 }
 
 /// Commit a staged temp over `target`; with `expected`, the target is re-read
@@ -578,13 +593,17 @@ pub fn commit_staged_file(
     Ok(())
 }
 
-/// Report from a single-file commit through the mutation boundary.
+/// Outcome of a single-file commit: previous backup (if any), verified hex
+/// digest on disk, and non-fatal warnings from the boundary.
 #[derive(Debug, Clone)]
 pub struct FileCommitReport {
     /// Backup of the previous contents; `None` for a creation.
     pub backup: Option<BackupEntry>,
     /// Hex digest of the committed bytes (read back and verified on disk).
     pub digest: String,
+    /// Non-fatal warnings the transaction recorded, among them a committed
+    /// file that holds a secret other users can read or write.
+    pub warnings: Vec<String>,
 }
 
 /// Detect a case-insensitive sibling (QAL-09): on such filesystems the write
@@ -735,6 +754,7 @@ pub fn commit_file_expecting_with_roots(
     Ok(FileCommitReport {
         backup,
         digest: compute_digest(content),
+        warnings: transaction.warnings().to_vec(),
     })
 }
 
@@ -1593,6 +1613,7 @@ impl Transaction {
     fn stage_all_writes(&mut self) -> Result<Vec<(PathBuf, PathBuf)>> {
         let mut staged: Vec<PathBuf> = Vec::new();
         let mut staged_map: Vec<(PathBuf, PathBuf)> = Vec::new(); // (target, temp)
+        let mut warnings: Vec<String> = Vec::new();
         let result = (|| {
             for step in &self.steps {
                 let FileAction::Write {
@@ -1605,7 +1626,8 @@ impl Transaction {
                 };
                 self.inject(Point::ParseStaged)?;
                 validate_bytes_for_kind(content, *kind, path)?;
-                let temp_path = self.stage_write(path, content)?;
+                let (temp_path, warning) = self.stage_write(path, content)?;
+                warnings.extend(warning);
                 staged.push(temp_path.clone());
                 staged_map.push((path.clone(), temp_path));
             }
@@ -1614,6 +1636,7 @@ impl Transaction {
         match result {
             Ok(()) => {
                 self.staged_temps = staged;
+                self.warnings.extend(warnings);
                 Ok(staged_map)
             }
             Err(e) => {
@@ -1627,8 +1650,8 @@ impl Transaction {
         }
     }
 
-    fn stage_write(&self, target: &Path, content: &[u8]) -> Result<PathBuf> {
-        stage_temp_file(target, content, self.injector.as_deref())
+    fn stage_write(&self, target: &Path, content: &[u8]) -> Result<(PathBuf, Option<String>)> {
+        stage_temp_file_audited(target, content, self.injector.as_deref())
     }
 
     /// Retarget `Write` steps on allowed symlinks to their referents (MUT-02)
@@ -4667,6 +4690,81 @@ mod tests {
         let mode3 = std::fs::metadata(&temp3).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode3, 0o600, "a zero mode must be hardened to 0o600");
         std::fs::set_permissions(&dark, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// A write that leaves a secret in a file other users can read is
+    /// reported by the single-file boundary and by a transaction alike. A
+    /// private file, a file without a secret and a fresh file report nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_committed_secret_in_a_readable_file_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_root();
+        let loose = root.join("loose.env");
+        std::fs::write(&loose, b"MODEL=opus\n").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let report = commit_file(
+            "secret-audit",
+            &loose,
+            b"API_KEY=sk-not-a-key\n",
+            DocumentKind::Env,
+        )
+        .unwrap();
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        let warning = &report.warnings[0];
+        assert!(
+            warning.contains(&loose.display().to_string()) && warning.contains("644"),
+            "{warning}"
+        );
+        assert!(!warning.contains("sk-not-a-key"), "{warning}");
+
+        let quiet =
+            commit_file("secret-audit", &loose, b"MODEL=sonnet\n", DocumentKind::Env).unwrap();
+        assert!(quiet.warnings.is_empty(), "{:?}", quiet.warnings);
+
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private = commit_file(
+            "secret-audit",
+            &loose,
+            b"API_KEY=sk-rotated\n",
+            DocumentKind::Env,
+        )
+        .unwrap();
+        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
+
+        // A file the boundary creates is owner-only, so it is silent too.
+        let fresh = root.join("fresh.env");
+        let report = commit_file(
+            "secret-audit",
+            &fresh,
+            b"API_KEY=sk-fresh\n",
+            DocumentKind::Env,
+        )
+        .unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        let id = OperationId::new("secret-audit-tx").unwrap();
+        let mut txn = Transaction::new(
+            id,
+            vec![FileAction::Write {
+                path: loose.clone(),
+                content: b"API_KEY=sk-again\n".to_vec(),
+                kind: DocumentKind::Env,
+            }],
+        );
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let outcome = txn.execute().unwrap();
+        assert!(outcome.success);
+        let names_it =
+            |warning: &String| warning.contains("loose.env") && warning.contains("read or write");
+        assert!(
+            outcome.diagnostics_redacted.iter().any(names_it),
+            "{:?}",
+            outcome.diagnostics_redacted
+        );
+        assert!(txn.warnings().iter().any(names_it));
         drop(std::fs::remove_dir_all(&root));
     }
 

@@ -20,17 +20,17 @@ pub fn load(path: &Path) -> Result<DocumentMut> {
         })
 }
 
-/// Back up, then write through the one mutation boundary; no typed struct
-/// is ever serialized over the source document (DOC-04).
-pub fn store(path: &Path, doc: &DocumentMut) -> Result<()> {
+/// Back up, then write through the mutation boundary, returning its
+/// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
+/// and warnings); no typed struct is ever serialized over the source document (DOC-04).
+pub fn store(path: &Path, doc: &DocumentMut) -> Result<crate::transaction::FileCommitReport> {
     let text = doc.to_string();
     crate::transaction::commit_file(
         "toml-store",
         path,
         text.as_bytes(),
         crate::document::DocumentKind::Toml,
-    )?;
-    Ok(())
+    )
 }
 
 /// Read fresh, apply `edit`, write back only if changed; no-ops keep the
@@ -46,7 +46,7 @@ where
     if before == after {
         return Ok(());
     }
-    store(path, &doc)
+    store(path, &doc).map(|_| ())
 }
 
 /// DOC-10 disclosure: changing writes normalize CRLF to LF and may not

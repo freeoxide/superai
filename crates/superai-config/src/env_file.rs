@@ -469,8 +469,13 @@ pub fn load(path: &Path) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
-/// Back up, then write `vars` as normalized `KEY=value` lines with a trailing newline.
-pub fn store(path: &Path, vars: &BTreeMap<String, String>) -> Result<()> {
+/// Back up, then write `vars` as normalized `KEY=value` lines with a trailing
+/// newline; returns the boundary's [`FileCommitReport`](crate::transaction::FileCommitReport)
+/// (backup, verified digest and warnings).
+pub fn store(
+    path: &Path,
+    vars: &BTreeMap<String, String>,
+) -> Result<crate::transaction::FileCommitReport> {
     let mut text = String::new();
     for (k, v) in vars {
         let formatted = format_value_normalized(v);
@@ -485,8 +490,7 @@ pub fn store(path: &Path, vars: &BTreeMap<String, String>) -> Result<()> {
         path,
         text.as_bytes(),
         crate::document::DocumentKind::Env,
-    )?;
-    Ok(())
+    )
 }
 
 #[derive(Debug)]
@@ -545,7 +549,7 @@ pub(crate) fn commit_delta(
     path: &Path,
     fresh: FreshEnvFile,
     final_map: &BTreeMap<String, String>,
-) -> Result<()> {
+) -> Result<Option<crate::transaction::FileCommitReport>> {
     let FreshEnvFile {
         mut lines,
         map,
@@ -553,12 +557,12 @@ pub(crate) fn commit_delta(
         lexical,
     } = fresh;
     if map == *final_map {
-        return Ok(());
+        return Ok(None);
     }
     if !lexical {
-        return store(path, final_map);
+        return store(path, final_map).map(Some);
     }
-    apply_lexical(path, &mut lines, &map, final_map, newline)
+    apply_lexical(path, &mut lines, &map, final_map, newline).map(Some)
 }
 
 fn apply_lexical(
@@ -567,7 +571,7 @@ fn apply_lexical(
     original_map: &BTreeMap<String, String>,
     final_map: &BTreeMap<String, String>,
     newline: &str,
-) -> Result<()> {
+) -> Result<crate::transaction::FileCommitReport> {
     let removed_keys: HashSet<&str> = original_map
         .keys()
         .filter(|k| !final_map.contains_key(*k))
@@ -639,8 +643,7 @@ fn apply_lexical(
         path,
         out.as_bytes(),
         crate::document::DocumentKind::Env,
-    )?;
-    Ok(())
+    )
 }
 
 /// Read fresh, apply `edit`, write back only if the effective map changed;
@@ -656,11 +659,11 @@ where
         if map.is_empty() {
             return Ok(());
         }
-        return store(path, &map);
+        return store(path, &map).map(|_| ());
     }
     let mut final_map = fresh.map.clone();
     edit_fn(&mut final_map);
-    commit_delta(path, fresh, &final_map)
+    commit_delta(path, fresh, &final_map).map(|_| ())
 }
 
 /// A normalized `KEY=value` line for a key the file did not carry before.

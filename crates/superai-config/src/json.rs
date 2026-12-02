@@ -197,9 +197,10 @@ pub fn store(path: &Path, config: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-/// Back up, then write any root through the one mutation boundary; unlike
-/// [`store`] a non-object root survives for raw-editor use.
-pub fn store_value(path: &Path, value: &Value) -> Result<()> {
+/// Back up, then write any root through the mutation boundary, returning its
+/// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
+/// and warnings); unlike [`store`] a non-object root survives for raw-editor use.
+pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::FileCommitReport> {
     let mut text = serde_json::to_string_pretty(value).map_err(|source| ConfigError::Json {
         path: path.to_path_buf(),
         source,
@@ -211,8 +212,7 @@ pub fn store_value(path: &Path, value: &Value) -> Result<()> {
         path,
         text.as_bytes(),
         crate::document::DocumentKind::StrictJson,
-    )?;
-    Ok(())
+    )
 }
 
 /// Read fresh, apply `edit`, write back only if the value changed: no-op
@@ -241,7 +241,7 @@ where
     if value == original {
         return Ok(());
     }
-    store_value(path, &value)
+    store_value(path, &value).map(|_| ())
 }
 
 /// DOC-10 disclosure when a changing write must reformat surrounding

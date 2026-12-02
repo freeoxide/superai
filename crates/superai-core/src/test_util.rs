@@ -46,6 +46,38 @@ pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
     dir
 }
 
+/// Set in the child [`also_under_loose_umask`] spawns, so the child runs the
+/// test body instead of spawning again.
+const LOOSE_UMASK_CHILD: &str = "SUPERAI_TEST_LOOSE_UMASK_CHILD";
+
+/// Run the test named `test`, this caller by full name, once more in a child
+/// whose umask is `000` and hold that run to passing: only there is a
+/// directory the code creates closed told from one the umask closed. The
+/// umask belongs to the whole process, so it is never changed here.
+#[cfg(unix)]
+pub(crate) fn also_under_loose_umask(test: &'static str) {
+    if std::env::var_os(LOOSE_UMASK_CHILD).is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current exe: {e}"));
+    let child = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 000 && exec \"$1\" --exact \"$2\"",
+            "umask-child",
+        ])
+        .arg(&exe)
+        .arg(test)
+        .env(LOOSE_UMASK_CHILD, "1")
+        .output()
+        .unwrap_or_else(|e| panic!("spawn the loose-umask child: {e}"));
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "the loose-umask child failed or ran no test: {stdout}"
+    );
+}
+
 /// Cross-platform replacement for unix-only `/tmp/...` literals: a unique,
 /// created absolute dir (`/tmp` has no drive on Windows).
 pub(crate) fn tmp_abs(prefix: &str) -> PathBuf {

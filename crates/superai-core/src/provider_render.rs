@@ -2696,6 +2696,12 @@ impl Written {
         &self.transaction.backups
     }
 
+    /// What the transaction noted about the write, a secret left where other
+    /// users can reach it among them.
+    fn warnings(&self) -> &[String] {
+        self.transaction.warnings()
+    }
+
     fn take_back(&mut self) -> TakenBack {
         let Some(step) = self.transaction.steps.first() else {
             return TakenBack::All;
@@ -2833,7 +2839,7 @@ pub fn commit_provider_change(
     let ChangePlan {
         ops,
         diff,
-        warnings,
+        mut warnings,
         kind,
         surface,
     } = plan_change(instance, adapter, change, &adapter.config_surfaces())?;
@@ -2878,6 +2884,7 @@ pub fn commit_provider_change(
         };
         return Err(written.unrecorded(&path, &what, error));
     }
+    warnings.extend_from_slice(written.warnings());
     Ok(ProviderChangeOutcome {
         applied: diff.lines,
         path,
@@ -3331,10 +3338,12 @@ pub(crate) fn commit_unwire_provider(
         );
         return Err(written.unrecorded(&plan.path, &what, error));
     }
+    let mut warnings = plan.warnings;
+    warnings.extend_from_slice(written.warnings());
     Ok(ProviderChangeOutcome {
         applied: plan.diff.lines,
         path: plan.path,
-        warnings: plan.warnings,
+        warnings,
         backups: backup_records(written.backups())?,
     })
 }
@@ -8539,6 +8548,41 @@ wire_api = "chat"
         superai_config::backup::list_backups(file).unwrap().len()
     }
 
+    #[cfg(unix)]
+    fn set_mode(file: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// An unwire into a config other users can read warns about the file by
+    /// path and mode. The warning carries no key, and the write changes no mode.
+    #[cfg(unix)]
+    #[test]
+    fn an_unwire_into_a_readable_config_warns_about_the_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tmp_dir("unwire-readable");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let (instance, config) = applied_entry(&dir, "unwire-readable");
+        set_mode(&config, 0o644);
+
+        let outcome = unwire(&instance, &oc, "pin-prov").unwrap();
+
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        let warning = outcome.warnings[0].as_str();
+        assert!(
+            warning.contains(&config.display().to_string())
+                && warning.contains("read")
+                && warning.contains("644"),
+            "{warning}"
+        );
+        assert!(!warning.contains(SENTINEL), "{warning}");
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
     /// How many backups of the write record sit beside it: one per write to it.
     fn record_backups(instance: &Instance) -> usize {
         std::fs::read_dir(
@@ -8702,6 +8746,9 @@ wire_api = "chat"
             serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         edited["theme"] = Value::String("gruvbox".to_owned());
         std::fs::write(&config, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+        // A private file: the mode audit stays out of this test's way.
+        #[cfg(unix)]
+        set_mode(&config, 0o600);
         let before = std::fs::read(&config).unwrap();
         let backups_before = backup_count(&config);
 

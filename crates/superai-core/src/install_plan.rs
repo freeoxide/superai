@@ -304,8 +304,19 @@ pub struct ExternalInstall {
     pub reason: String,
 }
 
-/// Preview of a planned install; no mutation has occurred. Display it to
-/// the user for confirmation before executing.
+/// Whether a plan is still the preview a planner built or was confirmed after
+/// the user saw it. Every executor refuses a preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlanState {
+    /// Built for display.
+    #[default]
+    Preview,
+    /// Accepted after display.
+    Confirmed,
+}
+
+/// Preview of a planned install; no mutation has occurred. Display it to the
+/// user, then [`confirm`](Self::confirm) it: an executor refuses it until then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallPlan {
     /// Harness being installed.
@@ -341,9 +352,21 @@ pub struct InstallPlan {
     pub external_install: Option<ExternalInstall>,
     /// Whether the destination is writable (true if no destination or check passed).
     pub destination_writable: bool,
+    /// Moved to `Confirmed` by [`confirm`](Self::confirm) alone. It travels
+    /// in no serialized plan, so a plan read back from data must be confirmed
+    /// again before an executor runs it.
+    #[serde(skip)]
+    pub state: PlanState,
 }
 
 impl InstallPlan {
+    /// Mark the plan as accepted after its preview was shown to the user.
+    #[must_use]
+    pub fn confirm(mut self) -> Self {
+        self.state = PlanState::Confirmed;
+        self
+    }
+
     /// Return the command preview as a display string.
     pub fn command_display(&self) -> String {
         self.command_preview.display()
@@ -525,6 +548,7 @@ pub fn plan_install_for_entry_with_probe(
         version_availability,
         external_install,
         destination_writable,
+        state: PlanState::Preview,
     })
 }
 
@@ -583,6 +607,13 @@ fn check_destination_writable(dest: Option<&Path>) -> Result<bool, CoreError> {
             reason: "must not contain NUL".to_owned(),
         });
     }
+    // A destination other users can write to lets one of them plant the
+    // binary that then runs as this user.
+    let writable = |dir: &Path, meta: &std::fs::Metadata| -> Result<bool, CoreError> {
+        superai_config::permissions::check_dir_not_world_writable(dir)
+            .map_err(CoreError::Config)?;
+        Ok(dir_is_writable(dir, meta))
+    };
     match std::fs::metadata(path) {
         Ok(meta) => {
             if !meta.is_dir() {
@@ -594,7 +625,7 @@ fn check_destination_writable(dest: Option<&Path>) -> Result<bool, CoreError> {
                     ),
                 });
             }
-            Ok(dir_is_writable(path, &meta))
+            writable(path, &meta)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
@@ -606,7 +637,7 @@ fn check_destination_writable(dest: Option<&Path>) -> Result<bool, CoreError> {
                         if !meta.is_dir() {
                             return Ok(false);
                         }
-                        Ok(dir_is_writable(parent, &meta))
+                        writable(parent, &meta)
                     }
                     Err(_) => Ok(false),
                 }
@@ -910,6 +941,46 @@ mod tests {
         drop(fs::set_permissions(&ro_dir, perms));
         drop(fs::remove_dir_all(&tmp));
         drop(fs::remove_dir_all(&ro_dir));
+    }
+
+    /// A destination other users can write to is refused before anything is
+    /// planned against it, by path and mode; a group-writable one passes.
+    #[cfg(unix)]
+    #[test]
+    fn plan_refuses_a_world_writable_destination() {
+        let tmp = crate::test_util::temp_dir_unique("plan-world-writable");
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&tmp).unwrap();
+        let entry = minimal_entry("test-harness", &["any"], &["any"]);
+        let harness = HarnessId::new("test-harness").unwrap();
+        let probe = available_probe();
+        let dest = tmp.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let request = |dest: &Path| {
+            InstallRequest::new(harness.clone(), InstallMethodKind::Mise).with_destination(dest)
+        };
+
+        for mode in [0o777, 0o1777] {
+            fs::set_permissions(&dest, fs::Permissions::from_mode(mode)).unwrap();
+            let err = plan(&request(&dest), &entry, &probe).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    CoreError::Config(superai_config::ConfigError::WorldWritableDir {
+                        path,
+                        mode: found,
+                    }) if *path == dest && *found == mode
+                ),
+                "{err:?}"
+            );
+        }
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(
+            plan(&request(&dest), &entry, &probe)
+                .unwrap()
+                .destination_writable
+        );
+        drop(fs::remove_dir_all(&tmp));
     }
 
     #[test]

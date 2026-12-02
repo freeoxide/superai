@@ -16,6 +16,12 @@ or else a receipt for the exact binary. The `foreign` flag, the explicit
 allow and the method fallbacks that the sections below describe are gone, so
 those passages read as history too.
 
+73af196 added one update route on top of that. Where the install catalog
+names the vendor's own updater for a harness and the binary sits where the
+vendor's installer puts it, the installed binary updates itself and no
+receipt is written. An uninstall still needs a package manager proven by a
+listing or a receipt.
+
 This report compares superai's crates against toride's to decide which components superai could replace with a toride piece, where it should copy a design instead, and where its own code is the better fit. The repos are /home/axent/fo/superai and /home/axent/fo/toride. Written 2026-10-08. Each section records its own crates.io publish checks from that day.
 
 ## TL;DR

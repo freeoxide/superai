@@ -1030,6 +1030,23 @@ pub fn create_file(path: &Path, new_content: &[u8]) -> Result<CommitReport> {
     create_file_with_injector(path, new_content, None)
 }
 
+/// The ancestors of `path` that do not exist yet, parents first.
+fn missing_ancestors(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut probe = path.parent();
+    while let Some(dir) = probe
+        && !dir.as_os_str().is_empty()
+    {
+        if dir.exists() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        probe = dir.parent();
+    }
+    missing.reverse();
+    missing
+}
+
 /// [`create_file`] with a fault injector driving real creation-path failures.
 pub fn create_file_with_injector(
     path: &Path,
@@ -1064,18 +1081,7 @@ pub fn create_file_with_injector(
     // Each missing ancestor is its own owned CreateDir step, parents-first,
     // so rollback removes exactly the created file and empty owned parents.
     let mut steps: Vec<crate::transaction::FileAction> = Vec::new();
-    let mut missing_ancestors: Vec<PathBuf> = Vec::new();
-    let mut probe = path.parent();
-    while let Some(dir) = probe
-        && !dir.as_os_str().is_empty()
-    {
-        if dir.exists() {
-            break;
-        }
-        missing_ancestors.push(dir.to_path_buf());
-        probe = dir.parent();
-    }
-    missing_ancestors.reverse();
+    let missing_ancestors = missing_ancestors(path);
     let owned_ancestors = missing_ancestors.clone();
     for dir in missing_ancestors {
         steps.push(crate::transaction::FileAction::CreateDir { path: dir });
@@ -1142,10 +1148,12 @@ pub fn create_file_with_injector(
         new_digest,
         new_snapshot: snapshot_with_bytes(path, &read_back),
         is_noop: false,
+        warnings: tx.warnings().to_vec(),
     })
 }
 
-/// Report after a successful commit.
+/// Outcome of a raw-editor commit: previous backup (if any), verified digest,
+/// fresh snapshot, no-op flag, and non-fatal warnings from the boundary.
 #[derive(Debug, Clone)]
 pub struct CommitReport {
     /// Backup of the previous file, if it existed.
@@ -1156,6 +1164,9 @@ pub struct CommitReport {
     pub new_snapshot: Snapshot,
     /// Whether the commit was a no-op (content already equal).
     pub is_noop: bool,
+    /// Non-fatal warnings the write recorded, among them a file that holds a
+    /// secret other users can read or write.
+    pub warnings: Vec<String>,
 }
 
 /// `Some(expected_digest)` must match the on-disk digest or the commit
@@ -1387,6 +1398,7 @@ fn commit_inner(
             new_digest,
             new_snapshot: current_snapshot,
             is_noop: true,
+            warnings: Vec::new(),
         });
     }
 
@@ -1406,7 +1418,7 @@ fn commit_inner(
     // The conflict token is the caller's expected snapshot when supplied;
     // the fresh snapshot's pre-rename recheck covers the no-token case.
     let token = expected_snapshot.unwrap_or(&current_snapshot);
-    let staged = crate::transaction::stage_temp_file(path, new_content, None)?;
+    let (staged, warning) = crate::transaction::stage_temp_file_audited(path, new_content, None)?;
     if let Err(e) = crate::transaction::commit_staged_file(path, &staged, Some(token), None) {
         if let Err(cleanup) = std::fs::remove_file(&staged) {
             crate::atomic::warn_io("staged cleanup", &staged, &cleanup);
@@ -1425,6 +1437,7 @@ fn commit_inner(
         new_digest,
         new_snapshot,
         is_noop: false,
+        warnings: warning.into_iter().collect(),
     })
 }
 
@@ -1454,6 +1467,30 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert_eq!(format!("{secret}"), "[REDACTED]");
         assert_eq!(secret.expose(), b"my-secret-api-key-123");
+    }
+
+    /// A raw-editor commit into a file other users can reach reports it when
+    /// the file holds a secret; the same commit into a private file is silent.
+    #[cfg(unix)]
+    #[test]
+    fn commit_reports_a_secret_left_where_others_can_reach_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, path) = unique_scratch("raw-audit", ".env");
+        std::fs::write(&path, b"MODEL=opus\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        let report = commit(&path, b"API_KEY=sk-not-a-key\n", None).unwrap();
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].contains("read or write"),
+            "{:?}",
+            report.warnings
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let report = commit(&path, b"API_KEY=sk-rotated\n", None).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        drop(std::fs::remove_file(&path));
     }
 
     #[test]

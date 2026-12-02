@@ -458,6 +458,16 @@ pub enum CoreError {
         /// Where the operation is documented, the catalog entry's `docs`.
         instructions: String,
     },
+
+    /// A plan reached an executor as the preview it was built as. Nothing
+    /// runs until the plan is confirmed after the user has seen it.
+    #[error("harness `{harness}` {operation} plan is still a preview: confirm it before executing")]
+    PlanNotConfirmed {
+        /// Harness identifier.
+        harness: String,
+        /// The refused operation: `install`, `update` or `uninstall`.
+        operation: &'static str,
+    },
 }
 
 /// Result alias for core operations.
@@ -679,6 +689,10 @@ mod tests {
                 harness: "warp".to_owned(),
                 operation: "install",
                 instructions: "https://example.com/docs/install".to_owned(),
+            },
+            CoreError::PlanNotConfirmed {
+                harness: "warp".to_owned(),
+                operation: "uninstall",
             },
         ];
         for err in variants {

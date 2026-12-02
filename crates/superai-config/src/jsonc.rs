@@ -286,14 +286,13 @@ fn jsonc_text(path: &Path, value: impl serde::Serialize) -> Result<String> {
     Ok(text)
 }
 
-fn commit_jsonc(path: &Path, text: &str) -> Result<()> {
+fn commit_jsonc(path: &Path, text: &str) -> Result<crate::transaction::FileCommitReport> {
     crate::transaction::commit_file(
         "jsonc-store",
         path,
         text.as_bytes(),
         crate::document::DocumentKind::JsonC,
-    )?;
-    Ok(())
+    )
 }
 
 /// Back up, then write normalized JSON; refused with `LossyWrite` when the
@@ -301,11 +300,13 @@ fn commit_jsonc(path: &Path, text: &str) -> Result<()> {
 pub fn store(path: &Path, config: &Map<String, Value>) -> Result<()> {
     ensure_lossless_write(path)?;
     let text = jsonc_text(path, config)?;
-    commit_jsonc(path, &text)
+    commit_jsonc(path, &text).map(|_| ())
 }
 
-/// [`store`] for any root; same lossless-write gate.
-pub fn store_value(path: &Path, value: &Value) -> Result<()> {
+/// [`store`] for any root, returning the boundary's
+/// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
+/// and warnings); same lossless-write gate.
+pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::FileCommitReport> {
     ensure_lossless_write(path)?;
     let text = jsonc_text(path, value)?;
     commit_jsonc(path, &text)
@@ -337,7 +338,7 @@ where
     if value == original {
         return Ok(());
     }
-    store_value(path, &value)
+    store_value(path, &value).map(|_| ())
 }
 
 /// DOC-10 disclosure; files carrying JSONC material never reformat (their

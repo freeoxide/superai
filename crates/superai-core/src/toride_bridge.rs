@@ -27,7 +27,9 @@ use crate::install_catalog::{
     CommandTokens, InstallCatalogEntry, InstallMethod, InstallMethodKind,
 };
 use crate::install_execute::{EXEC_TIMEOUT, OUTPUT_LIMIT, minimal_env_vars};
-use crate::process::{ProcessOutput, display_command, scrub, sensitive_values, shell_metachar_in};
+use crate::process::{
+    ProcessOutput, display_command, scrub_stream, sensitive_values, shell_metachar_in,
+};
 
 /// `(spec, output)` pairs retained per bridge so verb callers can recover
 /// the child's real output; backends swallow it inside their sync verbs.
@@ -437,7 +439,7 @@ fn map_runner_error(
             kind: format!("{verb}_exit"),
             reason: format!(
                 "{verb} command `{display}` failed with {exit_code:?}: {}",
-                scrub(stderr, &scrub_values(args, redact)).trim()
+                scrub_stream(stderr, &scrub_values(args, redact), redact).trim()
             ),
         },
         RunnerError::CommandTimeout { timeout, .. } => CoreError::BinaryDetection {
@@ -523,8 +525,8 @@ fn map_run_error(
 fn to_process_output(output: &CommandOutput, args: &[String], redact: bool) -> ProcessOutput {
     let values = scrub_values(args, redact);
     ProcessOutput::new(
-        scrub(output.stdout.clone(), &values),
-        scrub(output.stderr.clone(), &values),
+        scrub_stream(output.stdout.clone(), &values, redact),
+        scrub_stream(output.stderr.clone(), &values, redact),
         output.exit_code,
     )
 }
@@ -1638,6 +1640,37 @@ mod tests {
         let out = to_process_output(&output, &args, false);
         assert_eq!(out.stdout, "issued hunter2-secret");
         assert_eq!(out.stderr, "for hunter2-secret");
+    }
+
+    /// The planned argv of the six kinds carries no sensitive flag, so a
+    /// token the package manager echoes from its own config is masked by
+    /// shape alone; with `redact` off it comes back as is.
+    #[test]
+    fn a_token_the_manager_echoes_from_its_config_is_masked_under_redact() {
+        let args = [
+            "install".to_owned(),
+            "-g".to_owned(),
+            "@openai/codex".to_owned(),
+        ];
+        let output = CommandOutput::new(
+            "Looking in indexes: https://user:hunter2-secret@registry.example.com/\n".to_owned(),
+            "npm error //registry.example.com/:_authToken=npm_hunter2-secret invalid\n".to_owned(),
+            Some(1),
+        );
+
+        let out = to_process_output(&output, &args, true);
+        assert_eq!(
+            out.stdout,
+            "Looking in indexes: https://user:[REDACTED]@registry.example.com/\n"
+        );
+        assert_eq!(
+            out.stderr,
+            "npm error //registry.example.com/:_authToken=[REDACTED] invalid\n"
+        );
+
+        let out = to_process_output(&output, &args, false);
+        assert_eq!(out.stdout, output.stdout);
+        assert_eq!(out.stderr, output.stderr);
     }
 
     #[test]

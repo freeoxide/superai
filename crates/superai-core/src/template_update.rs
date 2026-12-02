@@ -978,6 +978,7 @@ pub fn apply_update_with_catalog_digests(
 
     let mut all_warnings = preview.warnings.clone();
     all_warnings.extend(capability_warnings);
+    all_warnings.extend_from_slice(transaction.warnings());
 
     // The registry record is written last, only after verification.
     let fresh_registry = Registry::load(registry_path)?;
@@ -1585,6 +1586,9 @@ mod tests {
     #[test]
     fn apply_refuses_an_open_launcher_directory_and_recreates_a_closed_one() {
         use std::os::unix::fs::PermissionsExt;
+        crate::test_util::also_under_loose_umask(
+            "template_update::tests::apply_refuses_an_open_launcher_directory_and_recreates_a_closed_one",
+        );
         let tmp = crate::test_util::temp_dir_unique("tpl-update-open-bin");
         let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
         let registry_path = tmp.join("instances.json");

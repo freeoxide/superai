@@ -202,14 +202,13 @@ fn yaml_text(path: &Path, value: impl serde::Serialize) -> Result<String> {
     Ok(text)
 }
 
-fn commit_yaml(path: &Path, text: &str) -> Result<()> {
+fn commit_yaml(path: &Path, text: &str) -> Result<crate::transaction::FileCommitReport> {
     crate::transaction::commit_file(
         "yaml-store",
         path,
         text.as_bytes(),
         crate::document::DocumentKind::Yaml,
-    )?;
-    Ok(())
+    )
 }
 
 /// Write normalized YAML; every changing write to an existing file is
@@ -217,11 +216,13 @@ fn commit_yaml(path: &Path, text: &str) -> Result<()> {
 pub fn store(path: &Path, config: &Map<String, Value>) -> Result<()> {
     ensure_lossless_write(path)?;
     let text = yaml_text(path, config)?;
-    commit_yaml(path, &text)
+    commit_yaml(path, &text).map(|_| ())
 }
 
-/// [`store`] for any root; same gate and boundary.
-pub fn store_value(path: &Path, value: &Value) -> Result<()> {
+/// [`store`] for any root, returning the boundary's
+/// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
+/// and warnings); same gate.
+pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::FileCommitReport> {
     ensure_lossless_write(path)?;
     let text = yaml_text(path, value)?;
     commit_yaml(path, &text)
@@ -253,7 +254,7 @@ where
     if value == original {
         return Ok(());
     }
-    store_value(path, &value)
+    store_value(path, &value).map(|_| ())
 }
 
 #[cfg(test)]

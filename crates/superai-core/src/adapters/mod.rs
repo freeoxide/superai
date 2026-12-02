@@ -298,12 +298,14 @@ fn reclaim_pipe(
 }
 
 fn run_probe(binary: &Path, args: &[String], budget: Duration) -> Option<String> {
-    let spawned = Command::new(binary)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let spawned = crate::process::spawn_under_pipe_lock(|| {
+        Command::new(binary)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    });
     let mut child: Child = match spawned {
         Ok(child) => child,
         Err(err) => {

@@ -230,6 +230,7 @@
     "bundle_ids": [],
     "apps": [],
     "methods": [
+      {"kind": "npm", "package_name": "@oh-my-pi/pi-coding-agent", "registry": "https://registry.npmjs.org"},
       {"kind": "homebrew", "package_name": "can1357/tap/omp", "tap": "can1357/tap", "repo": null}
     ],
     "version_source": "omp --version",

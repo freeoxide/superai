@@ -61,15 +61,20 @@ pub const REDACT_FLAGS: &[&str] = &[
     "--passwd",
     "--token",
     "--access-token",
+    "--api-token",
+    "--auth-token",
+    "--refresh-token",
     "--api-key",
     "--apikey",
     "--secret",
+    "--client-secret",
     "--key",
     "--private-key",
     "--ssh-key",
     "--passphrase",
     "--password-command",
     "--email",
+    "--otp",
 ];
 
 // Fragments matched against the upper-cased name of an env var whose value
@@ -144,8 +149,9 @@ pub struct ExecuteOpts {
     /// Combined byte cap on captured stdout+stderr; a child that crosses it
     /// is killed.
     pub output_limit: Option<usize>,
-    /// Redact sensitive flag values and secret-named `env` entries from error
-    /// messages and captured output; inherited variables add no values.
+    /// Redact sensitive flag values, secret-named `env` entries and the
+    /// credentials a child echoes from its own files from error messages and
+    /// captured output; inherited variables add no values.
     pub redact: bool,
 }
 
@@ -260,8 +266,174 @@ pub(crate) fn scrub(mut text: String, values: &[String]) -> String {
     text
 }
 
+/// Key fragments whose `=` or `:` value in child output is masked under
+/// `redact`: what a package manager echoes from its own configuration.
+const ECHOED_KEY_FRAGMENTS: &[&str] = &[
+    "PASSWORD",
+    "PASSWD",
+    "TOKEN",
+    "SECRET",
+    "API_KEY",
+    "APIKEY",
+    "AUTH",
+    "PASSPHRASE",
+    "PRIVATE_KEY",
+];
+
+fn token_end(bytes: &[u8], start: usize) -> usize {
+    bytes
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .position(|b| b.is_ascii_whitespace() || b"\"',;".contains(b))
+        .map_or(bytes.len(), |at| start + at)
+}
+
+fn is_space_or_quote(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == b'"' || byte == b'\''
+}
+
+fn position_from(bytes: &[u8], from: usize, wanted: impl Fn(u8) -> bool) -> Option<usize> {
+    bytes
+        .get(from..)
+        .unwrap_or_default()
+        .iter()
+        .position(|b| wanted(*b))
+        .map(|at| from + at)
+}
+
+/// The password of the next URL userinfo, `scheme://user:pass@`, from `from`.
+fn url_password(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut at = from;
+    while let Some(colon) = position_from(bytes, at, |b| b == b':') {
+        at = colon + 1;
+        if bytes.get(at..at + 2) != Some(b"//") {
+            continue;
+        }
+        let authority = at + 2;
+        let end = position_from(bytes, authority, |b| {
+            matches!(b, b'/' | b'?' | b'#') || is_space_or_quote(b)
+        })
+        .unwrap_or(bytes.len());
+        let host = position_from(bytes, authority, |b| b == b'@').filter(|at| *at < end)?;
+        let start = position_from(bytes, authority, |b| b == b':')? + 1;
+        if start < host {
+            return Some((start, host));
+        }
+    }
+    None
+}
+
+/// The token after the next `Bearer` or `Basic` from `from`.
+fn scheme_token(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    (from..bytes.len()).find_map(|at| {
+        let rest = bytes.get(at..)?;
+        let word = [b"bearer".as_slice(), b"basic".as_slice()]
+            .into_iter()
+            .find(|word| {
+                rest.get(..word.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(word))
+            })?;
+        let standalone = at == 0 || !bytes.get(at - 1).is_some_and(u8::is_ascii_alphanumeric);
+        standalone.then(|| {
+            let start = (at + word.len()..bytes.len())
+                .find(|&i| bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace()))?;
+            Some((start, token_end(bytes, start)))
+        })?
+    })
+}
+
+/// The value after the next secret-named `key=value` or `key: value` from
+/// `from`; a value that is only `Bearer` or `Basic` hands over to the next.
+fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    (from..bytes.len()).find_map(|sep| {
+        if !matches!(bytes.get(sep), Some(b'=' | b':')) {
+            return None;
+        }
+        let mut key_end = sep;
+        while bytes
+            .get(key_end.wrapping_sub(1))
+            .is_some_and(|b| matches!(b, b'"' | b'\''))
+        {
+            key_end -= 1;
+        }
+        let key_start = (0..key_end)
+            .rev()
+            .take_while(|&i| {
+                bytes
+                    .get(i)
+                    .is_some_and(|b| !is_space_or_quote(*b) && !b",{([".contains(b))
+            })
+            .last()?;
+        let key = bytes.get(key_start..key_end)?;
+        let named = std::str::from_utf8(key).is_ok_and(|key| {
+            let upper = key.to_ascii_uppercase();
+            ECHOED_KEY_FRAGMENTS
+                .iter()
+                .any(|fragment| upper.contains(fragment))
+        });
+        if !named {
+            return None;
+        }
+        let mut start = sep + 1;
+        while bytes.get(start).is_some_and(|b| is_space_or_quote(*b)) {
+            start += 1;
+        }
+        let end = token_end(bytes, start);
+        let is_scheme = |word: &[u8]| {
+            bytes
+                .get(start..end)
+                .is_some_and(|value| value.eq_ignore_ascii_case(word))
+        };
+        if is_scheme(b"bearer") || is_scheme(b"basic") {
+            start = (end..bytes.len())
+                .find(|&i| bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace()))?;
+        }
+        Some((start, token_end(bytes, start)))
+    })
+}
+
+/// Replace every span `find` admits with the placeholder, scanning on after each.
+fn mask_spans(line: &str, find: impl Fn(&[u8], usize) -> Option<(usize, usize)>) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let (mut copied, mut next) = (0, 0);
+    while let Some((start, end)) = find(bytes, next) {
+        let span = line.get(start..end).unwrap_or_default();
+        if span != RedactedString::placeholder() && end.saturating_sub(start) >= MIN_SCRUB_LEN {
+            out.push_str(line.get(copied..start).unwrap_or_default());
+            out.push_str(RedactedString::placeholder());
+            copied = end;
+        }
+        next = end;
+    }
+    out.push_str(line.get(copied..).unwrap_or_default());
+    out
+}
+
+/// Mask the credentials a child echoes from its own files, which no argv or
+/// env value names: a URL password, a `Bearer` or `Basic` token, a secret-named value.
+pub(crate) fn scrub_echoed(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| {
+            let line = mask_spans(line, url_password);
+            let line = mask_spans(&line, scheme_token);
+            mask_spans(&line, key_value)
+        })
+        .collect()
+}
+
+/// [`scrub`] then [`scrub_echoed`]; with `redact` off `text` comes back as is.
+pub(crate) fn scrub_stream(text: String, values: &[String], redact: bool) -> String {
+    if !redact {
+        return text;
+    }
+    scrub_echoed(&scrub(text, values))
+}
+
 /// Both captured streams with the sensitive values of `args` and `env`
-/// replaced; with `redact` off they are returned as captured.
+/// replaced and echoed credentials masked; with `redact` off they are
+/// returned as captured.
 fn scrub_output(
     stdout: String,
     stderr: String,
@@ -273,7 +445,10 @@ fn scrub_output(
         return (stdout, stderr);
     }
     let values = sensitive_values(args, env);
-    (scrub(stdout, &values), scrub(stderr, &values))
+    (
+        scrub_stream(stdout, &values, redact),
+        scrub_stream(stderr, &values, redact),
+    )
 }
 
 /// Fold ASCII a-z to A-Z across UTF-16 units; every other unit (non-ASCII,
@@ -622,8 +797,9 @@ fn take_stream(
 }
 
 /// Without `pipe2` a child spawned as a pipe opens could inherit a write end
-/// and hold off EOF for good. Only spawns made here take the lock.
-fn spawn_under_pipe_lock<T>(spawn: impl FnOnce() -> T) -> T {
+/// and hold off EOF for good. Every child this process starts is spawned
+/// under the lock, whichever thread starts it.
+pub(crate) fn spawn_under_pipe_lock<T>(spawn: impl FnOnce() -> T) -> T {
     #[cfg(any(target_os = "macos", target_os = "aix", target_os = "haiku"))]
     {
         static PIPE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
@@ -1594,6 +1770,63 @@ mod tests {
             redacted_echo(&["--token", "abcdef", "--secret", "abc"]),
             "--token [REDACTED] --secret [REDACTED]\n"
         );
+    }
+
+    /// The token flag spellings npm and the registry CLIs take, and the
+    /// one-time password, lose their value like the original list.
+    #[test]
+    fn run_command_scrubs_the_token_flag_spellings_and_the_otp() {
+        assert_eq!(
+            redacted_echo(&[
+                "--auth-token",
+                "ghp_zzz999yyy",
+                "--otp=123456",
+                "--refresh-token",
+                "rt_abcdef",
+            ]),
+            "--auth-token [REDACTED] --otp=[REDACTED] --refresh-token [REDACTED]\n"
+        );
+    }
+
+    /// A token the child reads from its own files and echoes is masked by
+    /// shape, each line kept otherwise; with `redact` off it comes back as is.
+    #[cfg(unix)]
+    #[test]
+    fn run_command_masks_credentials_a_child_echoes_from_its_own_config() {
+        let dir = crate::test_util::temp_dir_unique("echoed-credentials");
+        let file = dir.join("npm.log");
+        let raw = concat!(
+            "npm error //registry.npmjs.org/:_authToken=npm_axbyczd123 is invalid\n",
+            "Looking in indexes: https://user:hunter2-secret@pypi.example.com/simple\n",
+            "Authorization: Bearer abc.def.ghi\n",
+            "{\"token\": \"ghp_zzz999yyy\"}\n",
+            "missing key in keyring\n",
+            "author: Jo\n",
+        );
+        let masked = concat!(
+            "npm error //registry.npmjs.org/:_authToken=[REDACTED] is invalid\n",
+            "Looking in indexes: https://user:[REDACTED]@pypi.example.com/simple\n",
+            "Authorization: Bearer [REDACTED]\n",
+            "{\"token\": \"[REDACTED]\"}\n",
+            "missing key in keyring\n",
+            "author: Jo\n",
+        );
+        std::fs::write(&file, raw).unwrap();
+        let run = |redact: bool| {
+            run_command(
+                "cat",
+                &[file.display().to_string()],
+                &ExecuteOpts {
+                    redact,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .stdout
+        };
+        assert_eq!(run(true), masked);
+        assert_eq!(run(false), raw);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]

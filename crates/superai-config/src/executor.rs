@@ -804,9 +804,10 @@ fn summarize(op: &Operation, before: Option<&Value>, after: &Value) -> String {
 }
 
 /// Apply `op` through the codec for `kind`: fresh read, policy enforcement,
-/// write back only on a semantic change. Opaque documents are refused.
+/// write back only on a semantic change. Opaque documents are refused. A
+/// write that leaves a secret where other users can reach it warns.
 pub fn apply(path: &Path, kind: DocumentKind, op: &Operation) -> Result<OperationOutcome> {
-    let mut outcome = match kind {
+    let outcome = match kind {
         DocumentKind::StrictJson => apply_json_family(path, op, JsonFamily::Strict),
         DocumentKind::JsonC => apply_json_family(path, op, JsonFamily::JsonC),
         DocumentKind::Yaml => apply_json_family(path, op, JsonFamily::Yaml),
@@ -819,42 +820,7 @@ pub fn apply(path: &Path, kind: DocumentKind, op: &Operation) -> Result<Operatio
             "opaque documents are read-only".to_owned(),
         )),
     }?;
-    if outcome.changed {
-        audit_after_write(path, kind, &mut outcome.warnings);
-    }
     Ok(outcome)
-}
-
-/// Warn when the file just written still lets other users at a secret on a
-/// line of it. The write is done: a failed check only adds a warning.
-fn audit_after_write(path: &Path, kind: DocumentKind, warnings: &mut Vec<String>) {
-    let audit = match crate::permissions::audit_path(path) {
-        Ok(audit) => audit,
-        Err(e) => return warnings.push(format!("permissions check skipped: {e}")),
-    };
-    let access = match (audit.readable_by_others, audit.writable_by_others) {
-        (true, true) => "read or write",
-        (true, false) => "read",
-        (false, true) => "write",
-        (false, false) => return,
-    };
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return warnings.push(format!(
-                "permissions check skipped: cannot read {}: {e}",
-                path.display()
-            ));
-        }
-    };
-    if crate::raw_editor::find_redaction_spans(&bytes, kind).is_empty() {
-        return;
-    }
-    warnings.push(format!(
-        "{} holds a secret that other users can {access} (mode {:o}); chmod 600 to make it private",
-        path.display(),
-        audit.mode
-    ));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -895,11 +861,12 @@ fn apply_json_family(path: &Path, op: &Operation, family: JsonFamily) -> Result<
     };
     let mut outcome = apply_to_value(path, &mut value, op)?;
     if outcome.changed {
-        match family {
-            JsonFamily::Strict => crate::json::store_value(path, &value)?,
-            JsonFamily::JsonC => crate::jsonc::store_value(path, &value)?,
-            JsonFamily::Yaml => crate::yaml::store_value(path, &value)?,
-        }
+        let report = match family {
+            JsonFamily::Strict => crate::json::store_value(path, &value),
+            JsonFamily::JsonC => crate::jsonc::store_value(path, &value),
+            JsonFamily::Yaml => crate::yaml::store_value(path, &value),
+        }?;
+        outcome.warnings.extend(report.warnings);
         let note = match family {
             JsonFamily::Strict => crate::json::formatting_change_warning(&old_text),
             JsonFamily::JsonC => crate::jsonc::formatting_change_warning(&old_text),
@@ -1096,7 +1063,9 @@ fn apply_toml(path: &Path, op: &Operation) -> Result<OperationOutcome> {
     toml_apply_mutation(path, op, &mut doc)?;
 
     let old_text = read_text_or_empty(path)?;
-    crate::toml_file::store(path, &doc)?;
+    outcome
+        .warnings
+        .extend(crate::toml_file::store(path, &doc)?.warnings);
     if let Some(note) = crate::toml_file::formatting_change_warning(&old_text) {
         outcome.warnings.push(note.to_owned());
     }
@@ -1226,7 +1195,14 @@ fn apply_env(path: &Path, op: &Operation) -> Result<OperationOutcome> {
         outcome.changed = false;
         return Ok(outcome);
     }
-    crate::env_file::commit_delta(path, fresh, &new_vars)?;
+    // The map changed above, so a write always follows here.
+    let Some(report) = crate::env_file::commit_delta(path, fresh, &new_vars)? else {
+        return Err(ConfigError::verification(
+            path,
+            "env edit changed the map but wrote nothing".to_owned(),
+        ));
+    };
+    outcome.warnings.extend(report.warnings);
     Ok(outcome)
 }
 
@@ -1334,7 +1310,7 @@ fn apply_text_fragment(path: &Path, op: &Operation) -> Result<OperationOutcome> 
         });
     }
 
-    crate::raw_editor::commit_with_snapshot_and_base(
+    let report = crate::raw_editor::commit_with_snapshot_and_base(
         path,
         new_text.as_bytes(),
         Some(&snap),
@@ -1349,7 +1325,7 @@ fn apply_text_fragment(path: &Path, op: &Operation) -> Result<OperationOutcome> 
                 .flatten()
                 .as_deref(),
         ),
-        warnings: Vec::new(),
+        warnings: report.warnings,
     })
 }
 
@@ -2085,16 +2061,59 @@ mod tests {
         assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
     }
 
+    /// Every codec hands back the boundary's report: a write that leaves a
+    /// secret in a file other users can read warns by path and mode, in JSON,
+    /// JSONC, TOML and the whole-file env rewrite alike. A file the write
+    /// creates is owner-only, so YAML, which only ever creates, is silent.
+    #[cfg(unix)]
     #[test]
-    fn audit_after_write_turns_a_failed_check_into_a_warning() {
-        let (_dir, path) = scratch("apply-audit-missing", ".env");
-        let mut warnings = Vec::new();
-        audit_after_write(&path, DocumentKind::Env, &mut warnings);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains(&path.display().to_string()),
-            "{warnings:?}"
-        );
+    fn file_apply_reports_a_readable_secret_through_every_codec() {
+        const KEY: &str = "sk-sentinel-9f2a-not-a-key";
+        let json = format!("{{\"api_key\":\"{KEY}\",\"model\":\"a\"}}").into_bytes();
+        let toml = format!("api_key = \"{KEY}\"\nmodel = \"a\"\n").into_bytes();
+        let cases: [(&str, &[u8], &str, Value); 5] = [
+            ("json", &json, "key:model", json!("b")),
+            ("jsonc", &json, "key:model", json!("b")),
+            ("toml", &toml, "key:model", json!("b")),
+            ("env", b"", "key:API_KEY", json!(KEY)),
+            ("yaml", b"", "key:model", json!("b")),
+        ];
+        for (ext, initial, selector, value) in cases {
+            let (_dir, path) = scratch("apply-codec-audit", &format!(".{ext}"));
+            let creates = ext == "yaml";
+            if !creates {
+                std::fs::write(&path, initial).unwrap();
+                set_mode(&path, 0o644);
+            }
+            let owned = selector.trim_start_matches("key:").to_owned();
+            let outcome = apply(
+                &path,
+                DocumentKind::from_path(&path),
+                &set_op(selector, value).with_owned_keys(vec![owned]),
+            )
+            .unwrap_or_else(|e| panic!("{ext}: {e}"));
+            assert!(outcome.changed, "{ext}");
+            let shown = format!("{:?}", outcome.warnings);
+            if creates {
+                assert!(outcome.warnings.is_empty(), "{ext}: {shown}");
+                continue;
+            }
+            // A codec may add its own formatting note; one warning is the audit's.
+            let mut audit = outcome
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("holds a secret"));
+            let warning = audit.next().unwrap_or_else(|| panic!("{ext}: {shown}"));
+            assert!(audit.next().is_none(), "{ext}: {shown}");
+            assert!(
+                warning.contains(&path.display().to_string())
+                    && warning.contains("read")
+                    && warning.contains("644")
+                    && !warning.contains(KEY),
+                "{ext}: {warning}"
+            );
+            drop(std::fs::remove_file(&path));
+        }
     }
 
     #[test]

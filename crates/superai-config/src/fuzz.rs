@@ -760,7 +760,7 @@ mod tests {
                 );
                 let tmp_path = dir.join(format!("reparse-{iter}.env"));
                 let store_res = crate::env_file::store(&tmp_path, &map);
-                if let Ok(()) = store_res {
+                if store_res.is_ok() {
                     let reload = crate::env_file::load(&tmp_path);
                     assert!(reload.is_ok(), "env re-parse failed at {iter}: {reload:?}");
                     assert_eq!(

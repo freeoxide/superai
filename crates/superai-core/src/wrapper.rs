@@ -1751,6 +1751,9 @@ mod tests {
     #[test]
     fn write_wrapper_refuses_a_directory_others_can_write_to() {
         use std::os::unix::fs::PermissionsExt;
+        crate::test_util::also_under_loose_umask(
+            "wrapper::tests::write_wrapper_refuses_a_directory_others_can_write_to",
+        );
         let dir = crate::test_util::temp_dir_unique("wrapper-world-writable");
         let _remove = crate::test_util::RemovedOnDrop(dir.clone());
         let target = dir.join("work");

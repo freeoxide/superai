@@ -1,5 +1,6 @@
 //! Unix mode audits for files that hold secrets and for directories superai
-//! writes into. Bits are read through an open descriptor; no mode is changed.
+//! writes into. A file's bits are read through an open descriptor, a
+//! directory's through one stat; no mode is changed.
 
 use std::fs::File;
 use std::path::Path;
@@ -50,31 +51,56 @@ pub fn audit(_file: &File, _label: &Path) -> Result<ModeAudit> {
     })
 }
 
-/// Audit the file at `path`. A missing file is an `Io` error, never clean.
-pub fn audit_path(path: &Path) -> Result<ModeAudit> {
-    let file = File::open(path).map_err(|e| ConfigError::io(path, e))?;
-    audit(&file, path)
+/// The warning a written file owes when its bytes hold a secret and other
+/// users can read or write it; `None` when it is private or holds none.
+pub fn exposure_warning(audit: &ModeAudit, path: &Path, content: &[u8]) -> Option<String> {
+    let access = match (audit.readable_by_others, audit.writable_by_others) {
+        (true, true) => "read or write",
+        (true, false) => "read",
+        (false, true) => "write",
+        (false, false) => return None,
+    };
+    // The span finder reads the key names alone; the kind is not consulted.
+    let kind = crate::document::DocumentKind::Opaque;
+    if crate::raw_editor::find_redaction_spans(content, kind).is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} holds a secret that other users can {access} (mode {:o}); chmod 600 to make it private",
+        path.display(),
+        audit.mode
+    ))
 }
 
-/// Refuse a directory other users can write to, sticky bit or not: they can
-/// still plant a name in it. A missing directory is an `Io` error.
+/// Refuse a directory other users can write to, sticky bit or not, and one
+/// under an ancestor they can write to without the sticky bit, which they
+/// could swap for their own. A missing directory is an `Io` error.
 #[cfg(unix)]
 pub fn check_dir_not_world_writable(dir: &Path) -> Result<()> {
-    // Stat before opening: a FIFO planted at the path would block the open.
-    let is_dir = std::fs::metadata(dir)
-        .map_err(|e| ConfigError::io(dir, e))?
-        .is_dir();
-    if !is_dir {
+    use std::os::unix::fs::PermissionsExt;
+    // One stat per path and no open: a FIFO planted at the path would block an open.
+    let meta = std::fs::metadata(dir).map_err(|e| ConfigError::io(dir, e))?;
+    if !meta.is_dir() {
         return Err(ConfigError::io(
             dir,
             std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
         ));
     }
-    let file = File::open(dir).map_err(|e| ConfigError::io(dir, e))?;
-    let mode = descriptor_mode(&file, dir)?;
+    let mode = meta.permissions().mode() & 0o7777;
     // Only the others bit: a group-writable bin directory is a normal setup.
     if mode & 0o002 != 0 {
         return Err(ConfigError::world_writable_dir(dir, mode));
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        let mode = std::fs::metadata(ancestor)
+            .map_err(|e| ConfigError::io(ancestor, e))?
+            .permissions()
+            .mode()
+            & 0o7777;
+        // A sticky one, /tmp for instance, keeps them from renaming it.
+        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+            return Err(ConfigError::world_writable_dir(ancestor, mode));
+        }
     }
     Ok(())
 }
@@ -94,6 +120,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::path::PathBuf;
 
+        fn audit_path(path: &Path) -> ModeAudit {
+            audit(&File::open(path).unwrap(), path).unwrap()
+        }
+
         fn file_at(dir: &Path, name: &str, mode: u32) -> PathBuf {
             let path = dir.join(name);
             std::fs::write(&path, b"API_KEY=not-a-real-key\n").unwrap();
@@ -104,7 +134,7 @@ mod tests {
         #[test]
         fn world_rw_file_reports_both_flags() {
             let dir = crate::test_util::temp_dir_unique("config-permissions");
-            let audit = audit_path(&file_at(&dir, "loose", 0o666)).unwrap();
+            let audit = audit_path(&file_at(&dir, "loose", 0o666));
             assert!(audit.readable_by_others, "{audit:?}");
             assert!(audit.writable_by_others, "{audit:?}");
             assert_eq!(audit.mode, 0o666);
@@ -113,7 +143,7 @@ mod tests {
         #[test]
         fn owner_only_file_is_clean() {
             let dir = crate::test_util::temp_dir_unique("config-permissions");
-            let audit = audit_path(&file_at(&dir, "private", 0o600)).unwrap();
+            let audit = audit_path(&file_at(&dir, "private", 0o600));
             assert!(!audit.readable_by_others, "{audit:?}");
             assert!(!audit.writable_by_others, "{audit:?}");
         }
@@ -121,7 +151,7 @@ mod tests {
         #[test]
         fn group_readable_file_reports_readable_by_others_alone() {
             let dir = crate::test_util::temp_dir_unique("config-permissions");
-            let audit = audit_path(&file_at(&dir, "group", 0o640)).unwrap();
+            let audit = audit_path(&file_at(&dir, "group", 0o640));
             assert!(audit.readable_by_others, "{audit:?}");
             assert!(!audit.writable_by_others, "{audit:?}");
         }
@@ -129,22 +159,9 @@ mod tests {
         #[test]
         fn group_writable_file_reports_writable_by_others_alone() {
             let dir = crate::test_util::temp_dir_unique("config-permissions");
-            let audit = audit_path(&file_at(&dir, "group", 0o620)).unwrap();
+            let audit = audit_path(&file_at(&dir, "group", 0o620));
             assert!(!audit.readable_by_others, "{audit:?}");
             assert!(audit.writable_by_others, "{audit:?}");
-        }
-
-        #[test]
-        fn missing_file_is_a_typed_not_found() {
-            let dir = crate::test_util::temp_dir_unique("config-permissions");
-            let err = audit_path(&dir.join("absent")).unwrap_err();
-            match err {
-                ConfigError::Io { path, source } => {
-                    assert_eq!(path, dir.join("absent"));
-                    assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
-                }
-                other => panic!("expected Io, got {other:?}"),
-            }
         }
 
         #[test]
@@ -188,6 +205,36 @@ mod tests {
             }
         }
 
+        /// A directory other users can rename is as good as one they can
+        /// write to: a 0755 leaf under a world-writable ancestor is refused
+        /// by that ancestor's path and mode. A sticky ancestor, as /tmp is,
+        /// keeps the leaf safe.
+        #[test]
+        fn world_writable_ancestor_is_refused_unless_sticky() {
+            let dir = crate::test_util::temp_dir_unique("config-permissions");
+            let open = dir.join("open");
+            std::fs::create_dir(&open).unwrap();
+            let leaf = open.join("leaf");
+            std::fs::create_dir(&leaf).unwrap();
+            std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let err = check_dir_not_world_writable(&leaf).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777
+                    } if *path == open
+                ),
+                "{err:?}"
+            );
+
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            check_dir_not_world_writable(&leaf).unwrap();
+        }
+
         /// A world-writable file standing where the directory should be is a
         /// typed `Io` error, not a directory verdict.
         #[test]
@@ -215,9 +262,43 @@ mod tests {
             assert!(!through_handle.readable_by_others, "{through_handle:?}");
             assert!(!through_handle.writable_by_others, "{through_handle:?}");
 
-            let through_path = audit_path(&target).unwrap();
+            let through_path = audit_path(&target);
             assert!(through_path.readable_by_others, "{through_path:?}");
             assert!(through_path.writable_by_others, "{through_path:?}");
+        }
+
+        /// The warning names path, access kind and octal mode, never the
+        /// secret key or value; private or secret-free bytes stay silent.
+        #[test]
+        fn exposure_warning_names_only_path_and_mode() {
+            let path = Path::new("/tmp/superai-exposure-check.env");
+            let secret = b"ANTHROPIC_API_KEY=sk-test-never-emit\n";
+            let plain = b"MODEL=claude-sonnet\n";
+
+            for (mode, readable, writable, phrase) in [
+                (0o640, true, false, "can read (mode 640)"),
+                (0o620, false, true, "can write (mode 620)"),
+                (0o666, true, true, "can read or write (mode 666)"),
+            ] {
+                let audit = ModeAudit {
+                    mode,
+                    readable_by_others: readable,
+                    writable_by_others: writable,
+                };
+                let warning = exposure_warning(&audit, path, secret).expect("exposed secret warns");
+                assert!(warning.contains(&path.display().to_string()), "{warning}");
+                assert!(warning.contains(phrase), "{warning}");
+                assert!(!warning.contains("sk-test-never-emit"), "{warning}");
+                assert!(!warning.contains("ANTHROPIC_API_KEY"), "{warning}");
+                assert_eq!(exposure_warning(&audit, path, plain), None);
+            }
+
+            let private = ModeAudit {
+                mode: 0o600,
+                readable_by_others: false,
+                writable_by_others: false,
+            };
+            assert_eq!(exposure_warning(&private, path, secret), None);
         }
     }
 }
