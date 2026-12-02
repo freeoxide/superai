@@ -627,7 +627,7 @@ impl TorideBridge {
     }
 
     /// Execute a six-kind update recognized from its toride-generated argv
-    /// (the `UpdateCommandRunner` seam hands over plain tokens). `None` when
+    /// (the `ProcessRunner` seam hands over plain tokens). `None` when
     /// the argv is not a routed update shape; the caller runs it natively.
     pub fn update_by_argv(
         &self,

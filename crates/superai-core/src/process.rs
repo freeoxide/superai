@@ -473,6 +473,32 @@ pub fn run_command(
     Ok(ProcessOutput::new(stdout, stderr, exit_code))
 }
 
+/// Seam for running child processes with explicit argv and bounded options.
+pub trait ProcessRunner: Send + Sync + std::fmt::Debug {
+    /// Run `executable` with `args` under `opts`.
+    fn run(
+        &self,
+        executable: &str,
+        args: &[String],
+        opts: &ExecuteOpts,
+    ) -> Result<ProcessOutput, CoreError>;
+}
+
+/// Production [`ProcessRunner`] backed by [`run_command`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemProcessRunner;
+
+impl ProcessRunner for SystemProcessRunner {
+    fn run(
+        &self,
+        executable: &str,
+        args: &[String],
+        opts: &ExecuteOpts,
+    ) -> Result<ProcessOutput, CoreError> {
+        run_command(executable, args, opts)
+    }
+}
+
 /// One byte tally for both output streams of a child. The reader that
 /// pushes it past `limit` kills the child at once; the main thread reaps.
 struct OutputCap {
@@ -851,6 +877,131 @@ pub fn extract_version(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Recording [`ProcessRunner`] for unit tests.
+#[cfg(test)]
+pub(crate) mod fake_runner {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::{ExecuteOpts, ProcessOutput, ProcessRunner};
+    use crate::error::CoreError;
+
+    /// One invocation recorded by a [`FakeRunner`].
+    #[derive(Debug, Clone)]
+    pub(crate) struct RecordedCall {
+        pub(crate) executable: String,
+        pub(crate) args: Vec<String>,
+        pub(crate) opts: ExecuteOpts,
+    }
+
+    #[derive(Debug)]
+    struct Expectation {
+        executable: String,
+        args: Vec<String>,
+        opts: ExecuteOpts,
+        response: Result<ProcessOutput, CoreError>,
+    }
+
+    #[derive(Debug, Default)]
+    struct State {
+        expectations: Vec<Expectation>,
+        calls: Vec<RecordedCall>,
+    }
+
+    /// Test runner returning registered responses and recording every call.
+    /// Clones share state so calls remain inspectable after handing the runner away.
+    #[derive(Debug, Default)]
+    pub(crate) struct FakeRunner {
+        state: Arc<Mutex<State>>,
+    }
+
+    impl Clone for FakeRunner {
+        fn clone(&self) -> Self {
+            Self {
+                state: Arc::clone(&self.state),
+            }
+        }
+    }
+
+    impl FakeRunner {
+        /// Empty fake runner with no registered responses.
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        /// Register one response for a matching call, consumed on first match.
+        pub(crate) fn expect(
+            &self,
+            executable: impl Into<String>,
+            args: impl IntoIterator<Item = impl Into<String>>,
+            opts: ExecuteOpts,
+            response: Result<ProcessOutput, CoreError>,
+        ) -> &Self {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.expectations.push(Expectation {
+                executable: executable.into(),
+                args: args.into_iter().map(Into::into).collect(),
+                opts,
+                response,
+            });
+            self
+        }
+
+        /// Snapshot of every call recorded so far, in order.
+        pub(crate) fn calls(&self) -> Vec<RecordedCall> {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .calls
+                .clone()
+        }
+    }
+
+    /// Match call identity while ignoring runtime policy fields (`timeout`, `output_limit`).
+    fn matches_call(
+        expected: &Expectation,
+        executable: &str,
+        args: &[String],
+        opts: &ExecuteOpts,
+    ) -> bool {
+        expected.executable == executable
+            && expected.args == args
+            && expected.opts.cwd == opts.cwd
+            && expected.opts.env == opts.env
+            && expected.opts.env_remove == opts.env_remove
+            && expected.opts.clear_env == opts.clear_env
+            && expected.opts.redact == opts.redact
+    }
+
+    impl ProcessRunner for FakeRunner {
+        fn run(
+            &self,
+            executable: &str,
+            args: &[String],
+            opts: &ExecuteOpts,
+        ) -> Result<ProcessOutput, CoreError> {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.calls.push(RecordedCall {
+                executable: executable.to_owned(),
+                args: args.to_vec(),
+                opts: opts.clone(),
+            });
+            if let Some(pos) = state
+                .expectations
+                .iter()
+                .position(|exp| matches_call(exp, executable, args, opts))
+            {
+                return state.expectations.remove(pos).response;
+            }
+            // Match `run_command`'s absent-executable error so manager probes
+            // treat unmatched calls as absent rather than fabricating hits.
+            Err(CoreError::BinaryDetection {
+                binary: executable.to_owned(),
+                reason: format!("`{executable}` not found on PATH (unmatched fake call)"),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1465,5 +1616,143 @@ mod tests {
             format!("{err}").contains("arg must not contain NUL: `hunter2\u{0}secret`"),
             "without redaction the argument is still named: {err}"
         );
+    }
+
+    #[test]
+    fn fake_runner_answers_matching_call_and_records_full_opts() {
+        let fake = fake_runner::FakeRunner::new();
+        fake.expect(
+            "tool",
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(ProcessOutput::new(
+                "tool 1.2.3\n".to_owned(),
+                String::new(),
+                Some(0),
+            )),
+        );
+        let observer = fake.clone();
+        let runner: Arc<dyn ProcessRunner> = Arc::new(fake);
+
+        let call_opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(9)),
+            output_limit: Some(4096),
+            ..Default::default()
+        };
+        let out = runner
+            .run("tool", &["--version".to_owned()], &call_opts)
+            .unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout_trimmed(), "tool 1.2.3");
+
+        // The expectation was consumed on the first match.
+        let err = runner
+            .run("tool", &["--version".to_owned()], &call_opts)
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::BinaryDetection { binary, reason }
+                if binary == "tool" && reason.contains("not found on PATH")),
+            "second call must fail as absent executable: {err}"
+        );
+
+        let calls = observer.calls();
+        assert_eq!(calls.len(), 2);
+        let first = calls.first().unwrap();
+        assert_eq!(first.executable, "tool");
+        assert_eq!(first.args, ["--version"]);
+        assert_eq!(first.opts.timeout, Some(Duration::from_secs(9)));
+        assert_eq!(first.opts.output_limit, Some(4096));
+    }
+
+    #[test]
+    fn fake_runner_ignores_timeout_and_output_limit_when_matching() {
+        let fake = fake_runner::FakeRunner::new();
+        fake.expect(
+            "probe",
+            ["--check"],
+            ExecuteOpts {
+                timeout: Some(Duration::from_secs(1)),
+                output_limit: Some(64),
+                ..Default::default()
+            },
+            Ok(ProcessOutput::new(
+                "first".to_owned(),
+                String::new(),
+                Some(0),
+            )),
+        )
+        .expect(
+            "probe",
+            ["--check"],
+            ExecuteOpts {
+                timeout: Some(Duration::from_secs(90)),
+                output_limit: Some(1_000_000),
+                ..Default::default()
+            },
+            Ok(ProcessOutput::new(
+                "second".to_owned(),
+                String::new(),
+                Some(0),
+            )),
+        );
+
+        let call_opts = ExecuteOpts {
+            timeout: None,
+            output_limit: None,
+            ..Default::default()
+        };
+        let first = fake
+            .run("probe", &["--check".to_owned()], &call_opts)
+            .unwrap();
+        let second = fake
+            .run("probe", &["--check".to_owned()], &call_opts)
+            .unwrap();
+        assert_eq!(first.stdout, "first");
+        assert_eq!(second.stdout, "second");
+    }
+
+    #[test]
+    fn fake_runner_rejects_differing_env_or_args_as_not_found() {
+        let expected_opts = ExecuteOpts {
+            env: vec![("KEY".to_owned(), "v1".to_owned())],
+            clear_env: true,
+            ..Default::default()
+        };
+        let fake = fake_runner::FakeRunner::new();
+        fake.expect(
+            "mgr",
+            ["list"],
+            expected_opts.clone(),
+            Ok(ProcessOutput::new("ok".to_owned(), String::new(), Some(0))),
+        );
+
+        let wrong_args = fake
+            .run("mgr", &["status".to_owned()], &expected_opts)
+            .unwrap_err();
+        assert!(
+            matches!(&wrong_args, CoreError::BinaryDetection { reason, .. }
+                if reason.contains("not found on PATH")),
+            "differing args must not match: {wrong_args}"
+        );
+
+        let wrong_env_opts = ExecuteOpts {
+            env: vec![("KEY".to_owned(), "v2".to_owned())],
+            clear_env: true,
+            ..Default::default()
+        };
+        let wrong_env = fake
+            .run("mgr", &["list".to_owned()], &wrong_env_opts)
+            .unwrap_err();
+        assert!(
+            matches!(&wrong_env, CoreError::BinaryDetection { reason, .. }
+                if reason.contains("not found on PATH")),
+            "differing env must not match: {wrong_env}"
+        );
+
+        // Non-matching calls must not consume the registered response.
+        let matched = fake
+            .run("mgr", &["list".to_owned()], &expected_opts)
+            .unwrap();
+        assert_eq!(matched.stdout, "ok");
     }
 }

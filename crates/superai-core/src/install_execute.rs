@@ -20,7 +20,8 @@ use crate::install_catalog::{
 };
 use crate::install_plan::InstallPlan;
 use crate::process::{
-    ExecuteOpts, MAX_OUTPUT_BYTES, ProcessOutput, display_command, extract_version, run_command,
+    ExecuteOpts, MAX_OUTPUT_BYTES, ProcessOutput, ProcessRunner, display_command, extract_version,
+    run_command,
 };
 use crate::registry::{Registry, now_iso8601};
 use crate::toride_bridge::{HostPlatform, TorideBridge, routed_install_version};
@@ -437,7 +438,7 @@ fn version_satisfies(requested: &str, detected: &str) -> bool {
     req_clean == det_token_clean
 }
 
-fn smoke_probe(path: &Path) -> Result<(), CoreError> {
+fn smoke_probe(path: &Path, detect_opts: &DetectOptions) -> Result<(), CoreError> {
     let exe_str = path.to_string_lossy().into_owned();
     let sets: Vec<Vec<String>> = vec![
         vec!["--help".to_owned()],
@@ -456,7 +457,7 @@ fn smoke_probe(path: &Path) -> Result<(), CoreError> {
         redact: false,
     };
     for args in &sets {
-        match run_command(&exe_str, args, &opts) {
+        match detect_opts.runner().run(&exe_str, args, &opts) {
             Ok(out) => {
                 let combined = format!("{} {}", out.stdout, out.stderr).to_ascii_lowercase();
                 if combined.contains("help")
@@ -645,7 +646,7 @@ pub fn verify_install(
         });
     }
 
-    smoke_probe(&best.path)?;
+    smoke_probe(&best.path, detect_opts)?;
 
     let receipt = InstallReceipt {
         method: requested_method.clone(),
@@ -734,7 +735,7 @@ fn execute_and_verify_with_bridge(
     // Refused before the package manager runs: no receipt could be recorded
     // afterwards, and the binary would stay installed and unowned.
     ensure_receipts_dir(home)?;
-    run_install(entry, plan, requested, redact, bridge)?;
+    run_install(entry, plan, requested, redact, detect_opts, bridge)?;
 
     let receipt = verify_install(&harness, requested, &plan.method, &pre, detect_opts)?;
     if let Some(receipt) = &receipt {
@@ -751,6 +752,7 @@ fn run_install(
     plan: &InstallPlan,
     requested: Option<&str>,
     redact: bool,
+    detect_opts: &DetectOptions,
     bridge: &TorideBridge,
 ) -> Result<ProcessOutput, CoreError> {
     match plan.method {
@@ -770,7 +772,7 @@ fn run_install(
             },
         ),
         InstallMethodKind::Mise => {
-            let out = run_command(
+            let out = detect_opts.runner().run(
                 &plan.command_preview.executable,
                 &plan.command_preview.args,
                 &structured_opts(redact),
@@ -908,7 +910,7 @@ fn update_compat_for_versions(current: Option<&str>, available: &str) -> (bool, 
 fn fetch_available_version(
     entry: &InstallCatalogEntry,
     method: &InstallMethodKind,
-    _detect_opts: &DetectOptions,
+    detect_opts: &DetectOptions,
     injected_available: Option<&str>,
 ) -> Option<String> {
     if let Some(v) = injected_available {
@@ -928,7 +930,10 @@ fn fetch_available_version(
         redact: false,
     };
     let (executable, args) = availability_argv(method, &method_entry.package_name);
-    let out = run_command(executable, &args, &exec_opts).ok()?;
+    let out = detect_opts
+        .runner()
+        .run(executable, &args, &exec_opts)
+        .ok()?;
     if !out.success {
         return None;
     }
@@ -1112,6 +1117,8 @@ fn detection_source_to_method(source: &DetectionSource) -> Option<InstallMethodK
         DetectionSource::Homebrew => Some(InstallMethodKind::Homebrew),
         DetectionSource::Npm => Some(InstallMethodKind::Npm),
         DetectionSource::Cargo => Some(InstallMethodKind::Cargo),
+        DetectionSource::Pipx => Some(InstallMethodKind::Pipx),
+        DetectionSource::Uv => Some(InstallMethodKind::Uv),
         DetectionSource::AppBundle => Some(InstallMethodKind::HomebrewCask),
         DetectionSource::Path
         | DetectionSource::ConfiguredBinary
@@ -1190,37 +1197,24 @@ pub enum UpdateOutcome {
     },
 }
 
-/// Injection seam for update-plan command execution: production runs the real
-/// package manager; tests inject a fake, never a real `npm`/`brew`/`cargo`.
-pub trait UpdateCommandRunner {
-    /// Run the update command. `executable`/`args` mirror the plan's
-    /// `command_preview`; under `redact` the output must come back scrubbed.
-    fn run(
-        &self,
-        executable: &str,
-        args: &[String],
-        redact: bool,
-    ) -> Result<ProcessOutput, CoreError>;
-}
-
-#[derive(Default)]
-struct SystemUpdateRunner {
+#[derive(Debug, Default)]
+struct BridgeRunner {
     bridge: TorideBridge,
 }
 
-impl UpdateCommandRunner for SystemUpdateRunner {
+impl ProcessRunner for BridgeRunner {
     fn run(
         &self,
         executable: &str,
         args: &[String],
-        redact: bool,
+        opts: &ExecuteOpts,
     ) -> Result<ProcessOutput, CoreError> {
         // The previewed tokens for the six kinds are toride-generated argv;
         // the bridge routes them through backend update under its posture.
-        if let Some(routed) = self.bridge.update_by_argv(executable, args, redact) {
+        if let Some(routed) = self.bridge.update_by_argv(executable, args, opts.redact) {
             return routed;
         }
-        run_command(executable, args, &structured_opts(redact))
+        run_command(executable, args, opts)
     }
 }
 
@@ -1245,18 +1239,18 @@ pub fn execute_update(
         detect_opts,
         explicit_accept,
         redact,
-        &SystemUpdateRunner::default(),
+        &BridgeRunner::default(),
     )
 }
 
-/// [`execute_update`] with an injected [`UpdateCommandRunner`]: the
+/// [`execute_update`] with an injected [`ProcessRunner`]: the
 /// hermetic entry tests use so no real package manager executes.
 pub fn execute_update_with_runner(
     plan: &UpdatePlan,
     detect_opts: &DetectOptions,
     explicit_accept: bool,
     redact: bool,
-    runner: &dyn UpdateCommandRunner,
+    runner: &dyn ProcessRunner,
 ) -> Result<UpdateOutcome, CoreError> {
     refuse_elevation(&plan.harness, "update", plan.requires_admin, &plan.docs)?;
     if plan.blocked && !explicit_accept {
@@ -1306,7 +1300,7 @@ pub fn execute_update_with_runner(
     let out = runner.run(
         &plan.command_preview.executable,
         &plan.command_preview.args,
-        redact,
+        &structured_opts(redact),
     )?;
     if !out.success {
         let display = display_command(
@@ -1601,14 +1595,19 @@ pub fn plan_uninstall(
 
 /// Execute an uninstall plan (PKG-08): binary-only via the proven method; an entry needing
 /// admin refuses; config/instances/wrappers/backups/templates/assets are never deleted.
-pub fn execute_uninstall(plan: &UninstallPlan, redact: bool) -> Result<ProcessOutput, CoreError> {
-    execute_uninstall_with_bridge(plan, redact, &TorideBridge::new())
+pub fn execute_uninstall(
+    plan: &UninstallPlan,
+    detect_opts: &DetectOptions,
+    redact: bool,
+) -> Result<ProcessOutput, CoreError> {
+    execute_uninstall_with_bridge(plan, detect_opts, redact, &TorideBridge::new())
 }
 
 /// [`execute_uninstall`] over an injected bridge; tests route the six
 /// package-manager kinds through a recording runner, never a real child.
 fn execute_uninstall_with_bridge(
     plan: &UninstallPlan,
+    detect_opts: &DetectOptions,
     redact: bool,
     bridge: &TorideBridge,
 ) -> Result<ProcessOutput, CoreError> {
@@ -1645,7 +1644,7 @@ fn execute_uninstall_with_bridge(
             )
         }
         InstallMethodKind::Mise => {
-            let out = run_command(
+            let out = detect_opts.runner().run(
                 &plan.command_preview.executable,
                 &plan.command_preview.args,
                 &structured_opts(redact),
@@ -1745,10 +1744,11 @@ pub fn mark_instances_binary_missing(
 /// (PKG-08 combined flow); returns output plus the marked instance names.
 pub fn execute_uninstall_and_mark(
     plan: &UninstallPlan,
+    detect_opts: &DetectOptions,
     redact: bool,
     registry: Option<(&mut Registry, &Path)>,
 ) -> Result<(ProcessOutput, Vec<String>), CoreError> {
-    let out = execute_uninstall(plan, redact)?;
+    let out = execute_uninstall(plan, detect_opts, redact)?;
     let harness = HarnessId::new(&plan.preflight.harness).map_err(|e| CoreError::Validation {
         field: "harness".to_owned(),
         reason: format!("invalid harness in preflight: {e}"),
@@ -2324,10 +2324,11 @@ mod tests {
     /// Runner that must never be reached: the blocked-plan guard refuses
     /// before any command runs; panics on invocation.
     #[cfg(unix)]
+    #[derive(Debug)]
     struct PanickingRunner;
 
     #[cfg(unix)]
-    impl UpdateCommandRunner for PanickingRunner {
+    impl ProcessRunner for PanickingRunner {
         // Reaching the runner on a refused plan IS the failure; panicking is
         // the only response that no assertion can accidentally satisfy.
         #[expect(
@@ -2338,7 +2339,7 @@ mod tests {
             &self,
             _executable: &str,
             _args: &[String],
-            _redact: bool,
+            _opts: &ExecuteOpts,
         ) -> Result<ProcessOutput, CoreError> {
             panic!("update command runner invoked on a refused plan (guard deleted?)");
         }
@@ -2347,18 +2348,19 @@ mod tests {
     /// Hermetic stand-in for `npm update -g @openai/codex`: rewrites the
     /// fake binary so it reports `version`.
     #[cfg(unix)]
+    #[derive(Debug)]
     struct SimulatedNpmUpdate {
         binary: PathBuf,
         version: &'static str,
     }
 
     #[cfg(unix)]
-    impl UpdateCommandRunner for SimulatedNpmUpdate {
+    impl ProcessRunner for SimulatedNpmUpdate {
         fn run(
             &self,
             executable: &str,
             args: &[String],
-            _redact: bool,
+            _opts: &ExecuteOpts,
         ) -> Result<ProcessOutput, CoreError> {
             if executable != "npm" {
                 return Err(CoreError::Verification {
@@ -2470,7 +2472,7 @@ mod tests {
         // Execute through the spy-routed bridge: no real npm ever runs.
         let spy = crate::toride_bridge::test_support::SpyRunner::default();
         let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
-        let out = execute_uninstall_with_bridge(&plan, false, &bridge).unwrap();
+        let out = execute_uninstall_with_bridge(&plan, &opts, false, &bridge).unwrap();
         assert!(out.success);
         assert_eq!(spy.recorded().len(), 1, "npm uninstall is one command");
         assert_eq!(spy.recorded()[0].program, "npm");
@@ -2582,7 +2584,7 @@ mod tests {
             requires_admin: false,
             docs: "https://example.com".to_owned(),
         };
-        let err = execute_uninstall(&plan, false).unwrap_err();
+        let err = execute_uninstall(&plan, &DetectOptions::default(), false).unwrap_err();
         assert!(
             format!("{err}").contains("not `rm`"),
             "rm preview must be refused: {err}"
@@ -2918,7 +2920,7 @@ mod tests {
             docs: "https://example.com".to_owned(),
         };
         keeps_text_and_loses_token(
-            execute_uninstall(&uninstall, true).unwrap_err(),
+            execute_uninstall(&uninstall, &opts, true).unwrap_err(),
             "uninstall_exit",
         );
     }
@@ -3191,7 +3193,7 @@ mod tests {
         let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
         let plan =
             plan_uninstall(&harness, &path_only_opts(&other_dir, &home), None, &home).unwrap();
-        execute_uninstall_with_bridge(&plan, false, &bridge).unwrap();
+        execute_uninstall_with_bridge(&plan, &opts, false, &bridge).unwrap();
         assert_eq!(spy.recorded().len(), 1);
         assert_eq!(spy.recorded()[0].args, ["uninstall", "-g", "@openai/codex"]);
         assert!(manual.exists());
@@ -3579,15 +3581,16 @@ mod tests {
     /// Runner that always succeeds without spawning: proves the post-update
     /// check fails on its own, not because the command failed.
     #[cfg(unix)]
+    #[derive(Debug)]
     struct NoopSuccessRunner;
 
     #[cfg(unix)]
-    impl UpdateCommandRunner for NoopSuccessRunner {
+    impl ProcessRunner for NoopSuccessRunner {
         fn run(
             &self,
             _executable: &str,
             _args: &[String],
-            _redact: bool,
+            _opts: &ExecuteOpts,
         ) -> Result<ProcessOutput, CoreError> {
             Ok(ProcessOutput {
                 stdout: String::new(),
@@ -3717,18 +3720,18 @@ mod tests {
 
     /// Runner that records every call and answers success.
     #[cfg(unix)]
-    #[derive(Default)]
+    #[derive(Debug, Default)]
     struct RecordingRunner {
         calls: std::sync::Mutex<Vec<String>>,
     }
 
     #[cfg(unix)]
-    impl UpdateCommandRunner for RecordingRunner {
+    impl ProcessRunner for RecordingRunner {
         fn run(
             &self,
             executable: &str,
             args: &[String],
-            _redact: bool,
+            _opts: &ExecuteOpts,
         ) -> Result<ProcessOutput, CoreError> {
             self.calls
                 .lock()
@@ -4018,6 +4021,39 @@ mod tests {
         drop(fs::remove_dir_all(home));
     }
 
+    #[test]
+    fn pipx_and_uv_detections_prove_their_methods() {
+        let home = make_temp_dir("home-pipx-uv-prov");
+        let harness = HarnessId::new("aider").unwrap();
+        let entry = InstallCatalog::embedded()
+            .unwrap()
+            .get(&harness)
+            .expect("aider is in the catalog");
+        let pipx_hit = Detection::new(
+            "aider",
+            "aider",
+            PathBuf::from("/opt/nowhere/aider"),
+            DetectionSource::Pipx,
+            crate::detect::DetectionConfidence::Medium,
+        );
+        assert_eq!(
+            require_provenance(entry, &home, &harness, &pipx_hit, "update").unwrap(),
+            (InstallMethodKind::Pipx, None)
+        );
+        let uv_hit = Detection::new(
+            "aider",
+            "aider",
+            PathBuf::from("/opt/nowhere/aider"),
+            DetectionSource::Uv,
+            crate::detect::DetectionConfidence::Medium,
+        );
+        assert_eq!(
+            require_provenance(entry, &home, &harness, &uv_hit, "uninstall").unwrap(),
+            (InstallMethodKind::Uv, None)
+        );
+        drop(fs::remove_dir_all(home));
+    }
+
     /// Fake package manager: a `#!/bin/sh` script with the given body.
     #[cfg(unix)]
     fn write_manager(dir: &Path, name: &str, body: &str) {
@@ -4169,7 +4205,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         };
-        let runner = SystemUpdateRunner {
+        let runner = BridgeRunner {
             bridge: TorideBridge::with_runner(std::sync::Arc::new(UpgradingSpyRunner {
                 specs: std::sync::Arc::clone(&recorded),
                 binary: codex,
@@ -4268,7 +4304,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         };
-        let runner = SystemUpdateRunner {
+        let runner = BridgeRunner {
             bridge: TorideBridge::with_runner(std::sync::Arc::new(UpgradingSpyRunner {
                 specs: std::sync::Arc::clone(&recorded),
                 binary: codex,
@@ -4432,7 +4468,7 @@ mod tests {
             requires_admin: false,
             docs: "https://docs.cline.bot".to_owned(),
         };
-        let err = execute_uninstall(&plan, false).unwrap_err();
+        let err = execute_uninstall(&plan, &DetectOptions::default(), false).unwrap_err();
         match err {
             CoreError::ExternalInstallRequired {
                 harness,
@@ -4495,16 +4531,17 @@ mod tests {
         };
         let spy = crate::toride_bridge::test_support::SpyRunner::default();
         let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
+        let opts = DetectOptions::default();
 
         elevation_refusal(
-            execute_uninstall_with_bridge(&plan(true), false, &bridge),
+            execute_uninstall_with_bridge(&plan(true), &opts, false, &bridge),
             "codex-cli",
             "uninstall",
             "https://example.com/admin",
         );
         assert!(spy.recorded().is_empty(), "no uninstall command may run");
 
-        let out = execute_uninstall_with_bridge(&plan(false), false, &bridge).unwrap();
+        let out = execute_uninstall_with_bridge(&plan(false), &opts, false, &bridge).unwrap();
         assert!(out.success);
         let recorded = spy.recorded();
         assert_eq!(recorded.len(), 1, "npm uninstall is one command");
@@ -4567,8 +4604,9 @@ mod tests {
                 .clone()
         };
 
+        let opts = DetectOptions::default();
         elevation_refusal(
-            execute_uninstall_and_mark(&plan(true), false, Some((&mut registry, &reg_path))),
+            execute_uninstall_and_mark(&plan(true), &opts, false, Some((&mut registry, &reg_path))),
             "codex-cli",
             "uninstall",
             "https://example.com/admin",
@@ -4584,9 +4622,13 @@ mod tests {
             "no instance may be marked binary-missing"
         );
 
-        let (out, binary_missing) =
-            execute_uninstall_and_mark(&plan(false), false, Some((&mut registry, &reg_path)))
-                .unwrap();
+        let (out, binary_missing) = execute_uninstall_and_mark(
+            &plan(false),
+            &opts,
+            false,
+            Some((&mut registry, &reg_path)),
+        )
+        .unwrap();
         assert!(out.success);
         assert!(marker.exists(), "the uninstall command must run");
         assert_eq!(binary_missing, vec!["work".to_owned()]);
@@ -4642,7 +4684,7 @@ mod tests {
         let spy = crate::toride_bridge::test_support::SpyRunner::default();
         let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
         elevation_refusal(
-            execute_uninstall_with_bridge(&uninstall, false, &bridge),
+            execute_uninstall_with_bridge(&uninstall, &opts, false, &bridge),
             "codex-cli",
             "uninstall",
             &uninstall.docs,

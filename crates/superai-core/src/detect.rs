@@ -6,15 +6,16 @@
     reason = "detection logic intentionally deep"
 )]
 #![expect(clippy::collapsible_if, reason = "explicit nesting for readability")]
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::HarnessId;
-use crate::install_catalog::{InstallCatalog, InstallCatalogEntry};
-use crate::process::{ExecuteOpts, extract_version, run_command};
+use crate::install_catalog::{InstallCatalog, InstallCatalogEntry, InstallMethodKind};
+use crate::process::{ExecuteOpts, ProcessRunner, SystemProcessRunner, extract_version};
 
 /// How a detection was found.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,10 +35,13 @@ pub enum DetectionSource {
     Npm,
     /// Found via `cargo install --list`.
     Cargo,
+    /// Found via `pipx list --json`.
+    Pipx,
+    /// Found via `uv tool list`.
+    Uv,
     /// Found via desktop app bundle at a filesystem path.
     AppBundle,
-    /// Found via system/Python package metadata: `pipx list --json`,
-    /// `uv tool list`, or `dpkg -s <package>`; evidence names which manager.
+    /// Found via `dpkg -s <package>`.
     SystemPackage,
 }
 
@@ -51,6 +55,8 @@ impl std::fmt::Display for DetectionSource {
             Self::Homebrew => "homebrew",
             Self::Npm => "npm",
             Self::Cargo => "cargo",
+            Self::Pipx => "pipx",
+            Self::Uv => "uv",
             Self::AppBundle => "app_bundle",
             Self::SystemPackage => "system_package",
         };
@@ -94,14 +100,13 @@ pub struct Detection {
     pub version: Option<String>,
     /// How the detection was found.
     pub source: DetectionSource,
-    /// Other probes that reported this same binary; one that arrived after
-    /// the first hit is recorded here instead of listing the binary again.
+    /// Other probes that reported this same binary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_found_by: Vec<DetectionSource>,
     /// Confidence in the detection.
     pub confidence: DetectionConfidence,
-    /// Zero-based index in PATH order when source is `Path` (rank 0 is the
-    /// winning entry); `None` for non-PATH sources.
+    /// Zero-based index in PATH order when the binary sits on PATH (rank 0 is
+    /// the winning entry); `None` otherwise.
     pub path_rank: Option<usize>,
     /// Whether the binary's architecture mismatches the host (stub: checks
     /// `file` output when available; false if probe unavailable).
@@ -177,6 +182,8 @@ pub struct DetectOptions {
     pub probe_apps: bool,
     /// Timeout for each probe subprocess.
     pub probe_timeout: Duration,
+    /// Process runner for probes; `None` runs the real system command.
+    pub runner: Option<Arc<dyn ProcessRunner>>,
 }
 
 impl Default for DetectOptions {
@@ -194,11 +201,21 @@ impl Default for DetectOptions {
             probe_system: true,
             probe_apps: true,
             probe_timeout: Duration::from_secs(5),
+            runner: None,
         }
     }
 }
 
 impl DetectOptions {
+    /// Active process runner, defaulting to [`SystemProcessRunner`] when `runner` is `None`.
+    pub fn runner(&self) -> &dyn ProcessRunner {
+        static SYSTEM: SystemProcessRunner = SystemProcessRunner;
+        match self.runner.as_deref() {
+            Some(runner) => runner,
+            None => &SYSTEM,
+        }
+    }
+
     /// Resolve PATH dirs from `opts.path_dirs` or ambient `$PATH`.
     pub fn resolve_path_dirs(&self) -> Vec<PathBuf> {
         if let Some(dirs) = self.path_dirs.as_ref() {
@@ -259,44 +276,28 @@ pub fn detect_all_for_entry(entry: &InstallCatalogEntry, opts: &DetectOptions) -
     let path_dirs = opts.resolve_path_dirs();
     let home = opts.resolve_home();
 
-    // The eight families that never consult `seen_paths` run concurrently
-    // with everything below; the mise-shim probes wait for configured+PATH
-    // to seed `seen_paths`, then overlap those families from this thread.
-    let (detections, mut seen_paths, families) = std::thread::scope(|scope| {
+    let (configured, path_hits, mise_shims, families) = std::thread::scope(|scope| {
         let families = scope.spawn(|| manager_families(entry, &path_dirs, home.as_ref(), opts));
-        let (configured, path_hits) = std::thread::scope(|scope| {
-            let configured = scope.spawn(|| configured_binary_detections(entry, opts));
-            let path_hits = scope.spawn(|| path_detections(entry, &path_dirs, opts, home.as_ref()));
-            (join_probe(configured), join_probe(path_hits))
-        });
-
-        let mut detections: Vec<Detection> = Vec::new();
-        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-        for d in configured.detections {
-            detections.push(d);
-        }
-        for canon in configured.seen_canons {
-            seen_paths.insert(canon);
-        }
-        for d in path_hits {
-            seen_paths.insert(canonical_or_clone(&d.path));
-            detections.push(d);
-        }
-
-        mise_shim_detections(entry, home.as_ref(), opts, &mut detections, &mut seen_paths);
-        (detections, seen_paths, join_probe(families))
+        let configured = scope.spawn(|| configured_binary_detections(entry, opts));
+        let path_hits = scope.spawn(|| path_detections(entry, &path_dirs, opts, home.as_ref()));
+        let mise_shims = scope.spawn(|| mise_shim_detections(entry, home.as_ref(), opts));
+        (
+            join_probe(configured),
+            join_probe(path_hits),
+            join_probe(mise_shims),
+            join_probe(families),
+        )
     });
 
     let (mise_managed, brew, npm, cargo, pipx, uv, system, apps) = families;
-    let mut detections = detections;
-    if let Some(mise_detections) = mise_managed {
-        for d in mise_detections {
-            push_unique(&mut seen_paths, &mut detections, d);
-        }
-    }
-
-    for d in brew
+    let mut detections: Vec<Detection> = Vec::new();
+    let mut index: HashMap<PathBuf, usize> = HashMap::new();
+    for d in configured
         .into_iter()
+        .chain(path_hits)
+        .chain(mise_shims)
+        .chain(mise_managed.into_iter().flatten())
+        .chain(brew)
         .chain(npm)
         .chain(cargo)
         .chain(pipx)
@@ -304,10 +305,9 @@ pub fn detect_all_for_entry(entry: &InstallCatalogEntry, opts: &DetectOptions) -
         .chain(system)
         .chain(apps)
     {
-        push_unique(&mut seen_paths, &mut detections, d);
+        merge_detection(&mut index, &mut detections, d);
     }
 
-    // Insertion order: PATH hits first (PATH order), then shim and package probes.
     detections
 }
 
@@ -351,19 +351,11 @@ fn manager_families(
     })
 }
 
-struct ConfiguredDetections {
-    detections: Vec<Detection>,
-    seen_canons: Vec<PathBuf>,
-}
-
 fn configured_binary_detections(
     entry: &InstallCatalogEntry,
     opts: &DetectOptions,
-) -> ConfiguredDetections {
-    let mut out = ConfiguredDetections {
-        detections: Vec::new(),
-        seen_canons: Vec::new(),
-    };
+) -> Vec<Detection> {
+    let mut out = Vec::new();
     if let Some(configured) = opts.configured_binary.as_ref() {
         if configured.exists() {
             let mut d = Detection::new(
@@ -381,8 +373,7 @@ fn configured_binary_detections(
             if let Some(v) = d.version.as_ref() {
                 d.evidence.push(format!("version: {v}"));
             }
-            out.seen_canons.push(canonical_or_clone(configured));
-            out.detections.push(d);
+            out.push(d);
         } else if !configured.as_os_str().is_empty() {
             let mut d = Detection::new(
                 &entry.harness,
@@ -396,7 +387,7 @@ fn configured_binary_detections(
                 "configured_binary missing: {}",
                 configured.display()
             ));
-            out.detections.push(d);
+            out.push(d);
         }
         return out;
     }
@@ -417,8 +408,7 @@ fn configured_binary_detections(
             d.version = probe_version_for_path(&p, entry, opts);
             d.evidence
                 .push(format!("env {env_key} exists: {}", p.display()));
-            out.seen_canons.push(canonical_or_clone(&p));
-            out.detections.push(d);
+            out.push(d);
         }
     }
     out
@@ -487,29 +477,21 @@ fn path_detections(
     detections
 }
 
-/// The mise shim of each executable, reported in its own right. One that is
-/// already a PATH hit only adds the shim to that hit's `also_found_by`.
 fn mise_shim_detections(
     entry: &InstallCatalogEntry,
     home: Option<&PathBuf>,
     opts: &DetectOptions,
-    detections: &mut Vec<Detection>,
-    seen_paths: &mut HashSet<PathBuf>,
-) {
+) -> Vec<Detection> {
+    let mut out = Vec::new();
     if !opts.probe_mise {
-        return;
+        return out;
     }
     let Some(home) = home else {
-        return;
+        return out;
     };
     for exe in &entry.executables {
         let shim = home.join(".local/share/mise/shims").join(exe);
         if !shim.exists() {
-            continue;
-        }
-        let canon = canonical_or_clone(&shim);
-        if seen_paths.contains(&canon) {
-            fold_duplicate(detections, &canon, &DetectionSource::MiseShim);
             continue;
         }
         let mut d = Detection::new(
@@ -529,9 +511,9 @@ fn mise_shim_detections(
             d.evidence
                 .push("mise shim version probe failed (broken shim?)".to_owned());
         }
-        seen_paths.insert(canon);
-        detections.push(d);
+        out.push(d);
     }
+    out
 }
 
 fn mise_managed_detections(
@@ -558,11 +540,11 @@ fn brew_detections(
     for method in entry.methods.iter().filter(|m| {
         matches!(
             m.kind,
-            crate::install_catalog::InstallMethodKind::Homebrew
-                | crate::install_catalog::InstallMethodKind::HomebrewCask
+            InstallMethodKind::Homebrew | InstallMethodKind::HomebrewCask
         )
     }) {
-        if let Some(d) = probe_homebrew(&method.package_name, entry, path_dirs, opts) {
+        if let Some(d) = probe_homebrew(&method.package_name, &method.kind, entry, path_dirs, opts)
+        {
             out.push(d);
         }
     }
@@ -581,7 +563,7 @@ fn npm_detections(
     for method in entry
         .methods
         .iter()
-        .filter(|m| matches!(m.kind, crate::install_catalog::InstallMethodKind::Npm))
+        .filter(|m| matches!(m.kind, InstallMethodKind::Npm))
     {
         if let Some(d) = probe_npm(&method.package_name, entry, path_dirs, opts) {
             out.push(d);
@@ -603,7 +585,7 @@ fn cargo_detections(
     for method in entry
         .methods
         .iter()
-        .filter(|m| matches!(m.kind, crate::install_catalog::InstallMethodKind::Cargo))
+        .filter(|m| matches!(m.kind, InstallMethodKind::Cargo))
     {
         if let Some(ds) = probe_cargo(&method.package_name, entry, home, path_dirs, opts) {
             out.extend(ds);
@@ -625,7 +607,7 @@ fn pipx_detections(
     for method in entry
         .methods
         .iter()
-        .filter(|m| matches!(m.kind, crate::install_catalog::InstallMethodKind::Pipx))
+        .filter(|m| matches!(m.kind, InstallMethodKind::Pipx))
     {
         if let Some(ds) = probe_pipx(&method.package_name, entry, path_dirs, home, opts) {
             out.extend(ds);
@@ -647,7 +629,7 @@ fn uv_detections(
     for method in entry
         .methods
         .iter()
-        .filter(|m| matches!(m.kind, crate::install_catalog::InstallMethodKind::Uv))
+        .filter(|m| matches!(m.kind, InstallMethodKind::Uv))
     {
         if let Some(ds) = probe_uv(&method.package_name, entry, path_dirs, home, opts) {
             out.extend(ds);
@@ -669,7 +651,7 @@ fn system_detections(
     for method in entry
         .methods
         .iter()
-        .filter(|m| m.kind == crate::install_catalog::InstallMethodKind::Direct)
+        .filter(|m| m.kind == InstallMethodKind::Direct)
     {
         if let Some(d) = probe_system_package(&method.package_name, entry, path_dirs, home, opts) {
             out.push(d);
@@ -749,28 +731,80 @@ fn scan_path_for_executable(exe: &str, path_dirs: &[PathBuf]) -> Vec<PathBuf> {
     hits
 }
 
-/// Dedupe by canonical path: the first sighting of an install wins, so
-/// detections never repeat; a later probe of the same path is folded into it.
-fn push_unique(seen_paths: &mut HashSet<PathBuf>, detections: &mut Vec<Detection>, d: Detection) {
-    let canon = canonical_or_clone(&d.path);
-    if !seen_paths.contains(&canon) {
-        seen_paths.insert(canon);
-        detections.push(d);
-        return;
+fn confidence_rank(confidence: DetectionConfidence) -> u8 {
+    match confidence {
+        DetectionConfidence::High => 2,
+        DetectionConfidence::Medium => 1,
+        DetectionConfidence::Low => 0,
     }
-    fold_duplicate(detections, &canon, &d.source);
 }
 
-/// Add `source` to every hit already held for `canon`.
-fn fold_duplicate(detections: &mut [Detection], canon: &Path, source: &DetectionSource) {
-    for kept in detections
-        .iter_mut()
-        .filter(|kept| canonical_or_clone(&kept.path) == canon)
-    {
-        if kept.source != *source && !kept.also_found_by.contains(source) {
-            kept.also_found_by.push(source.clone());
-        }
+fn join_rank(existing: Option<usize>, incoming: Option<usize>) -> Option<usize> {
+    match (existing, incoming) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
+}
+
+fn record_secondary_source(
+    also_found_by: &mut Vec<DetectionSource>,
+    primary: &DetectionSource,
+    source: DetectionSource,
+) {
+    if source != *primary && !also_found_by.contains(&source) {
+        also_found_by.push(source);
+    }
+}
+
+fn absorb(existing: &mut Detection, incoming: Detection) {
+    if existing.source == DetectionSource::Path && incoming.source != DetectionSource::Path {
+        let previous = std::mem::replace(&mut existing.source, incoming.source);
+        record_secondary_source(&mut existing.also_found_by, &existing.source, previous);
+        existing.also_found_by.retain(|s| *s != existing.source);
+    } else {
+        record_secondary_source(
+            &mut existing.also_found_by,
+            &existing.source,
+            incoming.source,
+        );
+    }
+    for extra in incoming.also_found_by {
+        record_secondary_source(&mut existing.also_found_by, &existing.source, extra);
+    }
+    if existing.version.is_none() {
+        existing.version = incoming.version;
+    }
+    existing.path_rank = join_rank(existing.path_rank, incoming.path_rank);
+    if let Some(rank) = existing.path_rank {
+        existing.shadowed = rank > 0;
+    } else {
+        existing.shadowed |= incoming.shadowed;
+    }
+    if confidence_rank(incoming.confidence) > confidence_rank(existing.confidence) {
+        existing.confidence = incoming.confidence;
+    }
+    existing.broken_shim |= incoming.broken_shim;
+    existing.arch_mismatch |= incoming.arch_mismatch;
+    existing.evidence.extend(incoming.evidence);
+}
+
+fn merge_detection(
+    index: &mut HashMap<PathBuf, usize>,
+    detections: &mut Vec<Detection>,
+    incoming: Detection,
+) {
+    let canon = canonical_or_clone(&incoming.path);
+    if let Some(&pos) = index.get(&canon)
+        && let Some(existing) = detections.get_mut(pos)
+    {
+        absorb(existing, incoming);
+        return;
+    }
+    let pos = detections.len();
+    index.insert(canon, pos);
+    detections.push(incoming);
 }
 
 fn canonical_or_clone(path: &Path) -> PathBuf {
@@ -798,10 +832,12 @@ fn probe_version_for_path(
     // Exact path first; the basename fallback resolves the first executable
     // match among the injected dirs (ambient PATH when none) so shims that
     // delegate to mise still answer. The child env itself stays ambient.
-    let out = run_command(path.to_string_lossy().as_ref(), &probe_args, &exec_opts)
+    let out = opts
+        .runner()
+        .run(path.to_string_lossy().as_ref(), &probe_args, &exec_opts)
         .or_else(|_| {
             let fallback = fallback_target(exe, opts);
-            run_command(&fallback, &probe_args, &exec_opts)
+            opts.runner().run(&fallback, &probe_args, &exec_opts)
         })
         .ok()?;
     if !out.success && out.stdout.trim().is_empty() && out.stderr.trim().is_empty() {
@@ -855,7 +891,10 @@ fn probe_arch_mismatch(path: &Path, opts: &DetectOptions) -> bool {
         output_limit: Some(8 * 1024),
         ..Default::default()
     };
-    let out = match run_command("file", &[path.to_string_lossy().into_owned()], &exec_opts) {
+    let out = match opts
+        .runner()
+        .run("file", &[path.to_string_lossy().into_owned()], &exec_opts)
+    {
         Ok(o) if o.success => o,
         _ => return false,
     };
@@ -907,21 +946,26 @@ fn probe_mise_managed(
         ..Default::default()
     };
     let mise = resolve_manager(path_dirs, "mise");
-    let version_out = run_command(&mise, &["--version".to_owned()], &exec_opts).ok()?;
+    let version_out = opts
+        .runner()
+        .run(&mise, &["--version".to_owned()], &exec_opts)
+        .ok()?;
     if !version_out.success {
         return None;
     }
     let mise_pkg = entry
         .methods
         .iter()
-        .find(|m| matches!(m.kind, crate::install_catalog::InstallMethodKind::Mise))
+        .find(|m| matches!(m.kind, InstallMethodKind::Mise))
         .map(|m| m.package_name.as_str())?;
-    let where_out = run_command(
-        &mise,
-        &["where".to_owned(), mise_pkg.to_owned()],
-        &exec_opts,
-    )
-    .ok()?;
+    let where_out = opts
+        .runner()
+        .run(
+            &mise,
+            &["where".to_owned(), mise_pkg.to_owned()],
+            &exec_opts,
+        )
+        .ok()?;
     if !where_out.success {
         return None;
     }
@@ -962,6 +1006,7 @@ fn probe_mise_managed(
 
 fn probe_homebrew(
     package: &str,
+    kind: &InstallMethodKind,
     entry: &InstallCatalogEntry,
     path_dirs: &[PathBuf],
     opts: &DetectOptions,
@@ -972,54 +1017,46 @@ fn probe_homebrew(
         ..Default::default()
     };
     let brew = resolve_manager(path_dirs, "brew");
-    let out = run_command(
-        &brew,
-        &[
-            "list".to_owned(),
-            "--versions".to_owned(),
-            package.to_owned(),
-        ],
-        &exec_opts,
-    )
-    .ok()?;
+    let out = opts
+        .runner()
+        .run(
+            &brew,
+            &[
+                "list".to_owned(),
+                "--versions".to_owned(),
+                package.to_owned(),
+            ],
+            &exec_opts,
+        )
+        .ok()?;
     if !out.success {
         return None;
     }
-    // brew prints: "<package> 1.2.3 1.2.2"
     let first_line = out.stdout.lines().next().unwrap_or_default().to_owned();
     let version = first_line.split_whitespace().nth(1).map(ToOwned::to_owned);
-    let prefix_out = run_command(
-        &brew,
-        &["--prefix".to_owned(), package.to_owned()],
-        &exec_opts,
-    )
-    .ok();
+    let prefix_args = match kind {
+        InstallMethodKind::HomebrewCask => vec!["--prefix".to_owned()],
+        _ => vec!["--prefix".to_owned(), package.to_owned()],
+    };
+    let prefix_out = opts.runner().run(&brew, &prefix_args, &exec_opts).ok();
+    let exe = entry.executables.first().map_or(package, String::as_str);
     let bin_path = prefix_out
         .and_then(|o| {
             if o.success {
-                let prefix = o.stdout_trimmed().to_owned();
+                let prefix = o.stdout_trimmed();
                 if prefix.is_empty() {
                     None
                 } else {
-                    Some(
-                        PathBuf::from(prefix)
-                            .join("bin")
-                            .join(entry.executables.first().map_or(package, String::as_str)),
-                    )
+                    Some(PathBuf::from(prefix).join("bin").join(exe))
                 }
             } else {
                 None
             }
         })
-        .unwrap_or_else(|| {
-            PathBuf::from(format!(
-                "/opt/homebrew/bin/{}",
-                entry.executables.first().map_or(package, String::as_str)
-            ))
-        });
+        .unwrap_or_else(|| PathBuf::from(format!("/opt/homebrew/bin/{exe}")));
     let mut d = Detection::new(
         &entry.harness,
-        entry.executables.first().map_or(package, String::as_str),
+        exe,
         bin_path,
         DetectionSource::Homebrew,
         DetectionConfidence::Medium,
@@ -1044,24 +1081,29 @@ fn probe_npm(
         ..Default::default()
     };
     let npm = resolve_manager(path_dirs, "npm");
-    let out = run_command(
-        &npm,
-        &[
-            "list".to_owned(),
-            "-g".to_owned(),
-            package.to_owned(),
-            "--depth=0".to_owned(),
-            "--json".to_owned(),
-        ],
-        &exec_opts,
-    )
-    .ok()?;
+    let out = opts
+        .runner()
+        .run(
+            &npm,
+            &[
+                "list".to_owned(),
+                "-g".to_owned(),
+                package.to_owned(),
+                "--depth=0".to_owned(),
+                "--json".to_owned(),
+            ],
+            &exec_opts,
+        )
+        .ok()?;
     let version = extract_npm_version(&out.stdout, package);
     let path = PathBuf::from(format!(
         "/usr/local/lib/node_modules/{package}/{}",
         entry.executables.first().map_or(package, String::as_str)
     ));
-    let prefix_out = run_command(&npm, &["prefix".to_owned(), "-g".to_owned()], &exec_opts).ok();
+    let prefix_out = opts
+        .runner()
+        .run(&npm, &["prefix".to_owned(), "-g".to_owned()], &exec_opts)
+        .ok();
     let bin_path = prefix_out
         .and_then(|o| {
             if o.success {
@@ -1157,12 +1199,14 @@ fn probe_cargo(
         output_limit: Some(256 * 1024),
         ..Default::default()
     };
-    let out = run_command(
-        &resolve_manager(path_dirs, "cargo"),
-        &["install".to_owned(), "--list".to_owned()],
-        &exec_opts,
-    )
-    .ok()?;
+    let out = opts
+        .runner()
+        .run(
+            &resolve_manager(path_dirs, "cargo"),
+            &["install".to_owned(), "--list".to_owned()],
+            &exec_opts,
+        )
+        .ok()?;
     if !out.success {
         return None;
     }
@@ -1306,7 +1350,10 @@ fn probe_pipx(
 ) -> Option<Vec<Detection>> {
     let exec_opts = package_probe_opts(opts, home);
     let pipx = resolve_manager(path_dirs, "pipx");
-    let out = run_command(&pipx, &["list".to_owned(), "--json".to_owned()], &exec_opts).ok()?;
+    let out = opts
+        .runner()
+        .run(&pipx, &["list".to_owned(), "--json".to_owned()], &exec_opts)
+        .ok()?;
     if !out.success {
         return None;
     }
@@ -1322,7 +1369,7 @@ fn probe_pipx(
         &entry.harness,
         exe,
         bin_path,
-        DetectionSource::SystemPackage,
+        DetectionSource::Pipx,
         DetectionConfidence::Medium,
     );
     d.version = Some(version.clone());
@@ -1361,7 +1408,10 @@ fn probe_uv(
 ) -> Option<Vec<Detection>> {
     let exec_opts = package_probe_opts(opts, home);
     let uv = resolve_manager(path_dirs, "uv");
-    let out = run_command(&uv, &["tool".to_owned(), "list".to_owned()], &exec_opts).ok()?;
+    let out = opts
+        .runner()
+        .run(&uv, &["tool".to_owned(), "list".to_owned()], &exec_opts)
+        .ok()?;
     if !out.success {
         return None;
     }
@@ -1373,7 +1423,7 @@ fn probe_uv(
         &entry.harness,
         exe,
         bin_path,
-        DetectionSource::SystemPackage,
+        DetectionSource::Uv,
         DetectionConfidence::Medium,
     );
     d.version = Some(version.clone());
@@ -1395,7 +1445,10 @@ fn probe_system_package(
 ) -> Option<Detection> {
     let exec_opts = package_probe_opts(opts, home);
     let dpkg = resolve_manager(path_dirs, "dpkg");
-    let out = run_command(&dpkg, &["-s".to_owned(), package.to_owned()], &exec_opts).ok()?;
+    let out = opts
+        .runner()
+        .run(&dpkg, &["-s".to_owned(), package.to_owned()], &exec_opts)
+        .ok()?;
     if !out.success {
         return None;
     }
@@ -1452,12 +1505,14 @@ fn probe_bundle_id(bundle_id: &str, opts: &DetectOptions) -> Option<PathBuf> {
         output_limit: Some(8 * 1024),
         ..Default::default()
     };
-    let out = run_command(
-        "mdfind",
-        &[format!("kMDItemCFBundleIdentifier == '{bundle_id}'")],
-        &exec_opts,
-    )
-    .ok()?;
+    let out = opts
+        .runner()
+        .run(
+            "mdfind",
+            &[format!("kMDItemCFBundleIdentifier == '{bundle_id}'")],
+            &exec_opts,
+        )
+        .ok()?;
     if !out.success {
         return None;
     }
@@ -1684,7 +1739,7 @@ mod tests {
             ..Default::default()
         };
         let token = "$(echo pwned)".to_owned();
-        let out = run_command("echo", std::slice::from_ref(&token), &opts).unwrap();
+        let out = crate::process::run_command("echo", std::slice::from_ref(&token), &opts).unwrap();
         assert_eq!(out.stdout_trimmed(), token);
     }
 
@@ -1699,21 +1754,21 @@ mod tests {
             apps: Vec::new(),
             methods: vec![
                 InstallMethod {
-                    kind: crate::install_catalog::InstallMethodKind::Pipx,
+                    kind: InstallMethodKind::Pipx,
                     package_name: "my-pkg".to_owned(),
                     tap: None,
                     repo: None,
                     registry: None,
                 },
                 InstallMethod {
-                    kind: crate::install_catalog::InstallMethodKind::Uv,
+                    kind: InstallMethodKind::Uv,
                     package_name: "my-pkg".to_owned(),
                     tap: None,
                     repo: None,
                     registry: None,
                 },
                 InstallMethod {
-                    kind: crate::install_catalog::InstallMethodKind::Direct,
+                    kind: InstallMethodKind::Direct,
                     package_name: "my-pkg".to_owned(),
                     tap: None,
                     repo: None,
@@ -1836,7 +1891,7 @@ mod tests {
         let pipx_hit = hits
             .iter()
             .find(|d| {
-                d.source == DetectionSource::SystemPackage
+                d.source == DetectionSource::Pipx
                     && d.evidence.iter().any(|e| e.starts_with("pipx list"))
             })
             .unwrap_or_else(|| panic!("pipx detection missing: {hits:?}"));
@@ -1847,13 +1902,19 @@ mod tests {
         );
         let uv_hit = hits
             .iter()
-            .find(|d| d.evidence.iter().any(|e| e.starts_with("uv tool list")))
+            .find(|d| {
+                d.source == DetectionSource::Uv
+                    && d.evidence.iter().any(|e| e.starts_with("uv tool list"))
+            })
             .unwrap_or_else(|| panic!("uv detection missing: {hits:?}"));
         assert_eq!(uv_hit.version.as_deref(), Some("1.4.2"));
         assert_eq!(uv_hit.path, home.join(".local/bin/my-exe"));
         let dpkg_hit = hits
             .iter()
-            .find(|d| d.evidence.iter().any(|e| e.starts_with("dpkg -s")))
+            .find(|d| {
+                d.source == DetectionSource::SystemPackage
+                    && d.evidence.iter().any(|e| e.starts_with("dpkg -s"))
+            })
             .unwrap_or_else(|| panic!("dpkg detection missing: {hits:?}"));
         assert_eq!(dpkg_hit.path, PathBuf::from("/usr/bin/my-exe"));
         assert_eq!(dpkg_hit.version.as_deref(), Some("1.4.2"));
@@ -1865,7 +1926,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn absent_managers_produce_no_system_package_hits() {
-        // No manager present: no fabricated hits (PKG-03 honesty).
         let bin_dir = make_temp_dir("pkg03-empty");
         let home = make_temp_dir("pkg03-home-empty");
         let entry = pythonish_entry();
@@ -1884,9 +1944,11 @@ mod tests {
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert!(
-            hits.iter()
-                .all(|d| d.source != DetectionSource::SystemPackage),
-            "no manager present must yield no system-package hits: {hits:?}"
+            hits.iter().all(|d| !matches!(
+                d.source,
+                DetectionSource::Pipx | DetectionSource::Uv | DetectionSource::SystemPackage
+            )),
+            "no manager present must yield no pipx/uv/system-package hits: {hits:?}"
         );
         drop(fs::remove_dir_all(&bin_dir));
         drop(fs::remove_dir_all(&home));
@@ -1896,43 +1958,58 @@ mod tests {
     #[test]
     fn mise_shim_already_on_path_is_not_reported_twice() {
         let home = make_temp_dir("home-shim-on-path");
+        let mgr = make_temp_dir("mgr-shim-on-path");
         let shim_dir = home.join(".local/share/mise/shims");
         fs::create_dir_all(&shim_dir).unwrap();
         write_fake_exe(&shim_dir, "claude", "3.1.0");
+        write_fake_manager(
+            &mgr,
+            "mise",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2024.1.0\"; else exit 1; fi\n",
+        );
 
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("claude-code").unwrap().clone();
 
         let opts = DetectOptions {
-            path_dirs: Some(vec![shim_dir]),
+            path_dirs: Some(vec![shim_dir.clone(), mgr.clone()]),
             home_dir: Some(home.clone()),
             probe_mise: true,
             probe_brew: false,
             probe_npm: false,
             probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
             probe_apps: false,
             ..Default::default()
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(
-            hits.iter()
-                .filter(|d| d.source == DetectionSource::Path)
-                .count(),
+            hits.len(),
             1,
-            "{hits:?}"
+            "a shim already on PATH must merge into one detection: {hits:?}"
         );
-        assert_eq!(
-            hits.iter()
-                .filter(|d| d.source == DetectionSource::MiseShim)
-                .count(),
-            0,
-            "a shim already reported as a PATH hit must not be re-reported: {hits:?}"
+        assert_eq!(hits[0].source, DetectionSource::MiseShim, "{hits:?}");
+        assert_eq!(hits[0].path, shim_dir.join("claude"));
+        assert_eq!(hits[0].path_rank, Some(0));
+        assert!(
+            hits[0].evidence.iter().any(|e| e.starts_with("PATH[0]")),
+            "merged hit must keep PATH evidence: {:?}",
+            hits[0].evidence
+        );
+        assert!(
+            hits[0]
+                .evidence
+                .iter()
+                .any(|e| e.starts_with("mise shim exists:")),
+            "merged hit must keep mise shim evidence: {:?}",
+            hits[0].evidence
         );
         drop(fs::remove_dir_all(&home));
+        drop(fs::remove_dir_all(&mgr));
     }
 
-    /// A manager hit that a PATH hit already claimed is not listed twice:
-    /// that hit records the manager as a second way it was found.
     #[cfg(unix)]
     #[test]
     fn a_manager_hit_a_path_hit_claimed_is_folded_into_it() {
@@ -1966,14 +2043,13 @@ mod tests {
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].source, DetectionSource::Path);
+        assert_eq!(hits[0].source, DetectionSource::Npm);
         assert_eq!(hits[0].path, bin_dir.join("codex"));
-        assert_eq!(hits[0].also_found_by, [DetectionSource::Npm]);
+        assert_eq!(hits[0].path_rank, Some(0));
+        assert_eq!(hits[0].also_found_by, [DetectionSource::Path]);
 
-        // The folded listing travels with a serialized hit, and a hit
-        // serialized before it existed still reads.
         let mut json = serde_json::to_value(&hits[0]).unwrap();
-        assert_eq!(json["also_found_by"], serde_json::json!(["npm"]));
+        assert_eq!(json["also_found_by"], serde_json::json!(["path"]));
         if let Some(map) = json.as_object_mut() {
             map.remove("also_found_by");
         }
@@ -1985,8 +2061,6 @@ mod tests {
         drop(fs::remove_dir_all(&home));
     }
 
-    /// A file named like the manager that cannot run does not shadow the
-    /// executable one further along PATH.
     #[cfg(unix)]
     #[test]
     fn a_manager_that_cannot_run_does_not_shadow_the_one_behind_it() {
@@ -2025,14 +2099,13 @@ mod tests {
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].also_found_by, [DetectionSource::Npm]);
+        assert_eq!(hits[0].source, DetectionSource::Npm);
+        assert_eq!(hits[0].also_found_by, [DetectionSource::Path]);
 
         drop(fs::remove_dir_all(&tmp));
         drop(fs::remove_dir_all(&home));
     }
 
-    /// A mise shim on PATH is found by PATH, and that hit records the shim
-    /// as a second way it was found; same for `mise where` naming the binary.
     #[cfg(unix)]
     #[test]
     fn a_mise_shim_on_path_records_the_shim_on_the_path_hit() {
@@ -2040,7 +2113,6 @@ mod tests {
         let shim_dir = home.join(".local/share/mise/shims");
         fs::create_dir_all(&shim_dir).unwrap();
         write_fake_exe(&shim_dir, "codex", "1.2.3");
-        // A fake mise, so no real one is asked.
         let mgr = make_temp_dir("shim-fold-mgr");
         write_fake_manager(
             &mgr,
@@ -2064,11 +2136,9 @@ mod tests {
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].source, DetectionSource::Path);
-        assert_eq!(hits[0].also_found_by, [DetectionSource::MiseShim]);
+        assert_eq!(hits[0].source, DetectionSource::MiseShim);
+        assert_eq!(hits[0].also_found_by, [DetectionSource::Path]);
 
-        // The installed tree on PATH instead of the shim, and `mise where`
-        // naming that tree.
         fs::remove_file(shim_dir.join("codex")).unwrap();
         let inst = home.join(".local/share/mise/installs/codex/2.0.0");
         fs::create_dir_all(inst.join("bin")).unwrap();
@@ -2087,8 +2157,8 @@ mod tests {
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].source, DetectionSource::Path);
-        assert_eq!(hits[0].also_found_by, [DetectionSource::MiseManaged]);
+        assert_eq!(hits[0].source, DetectionSource::MiseManaged);
+        assert_eq!(hits[0].also_found_by, [DetectionSource::Path]);
 
         drop(fs::remove_dir_all(&home));
         drop(fs::remove_dir_all(&mgr));
@@ -2247,5 +2317,531 @@ mod tests {
             Some("1.5.0")
         );
         assert!(extract_uv_version(uv_list, "absent").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_and_homebrew_on_one_canonical_path_merge() {
+        let root = make_temp_dir("brew-merge");
+        let home = make_temp_dir("home-brew-merge");
+        let cellar_prefix = root.join("Cellar/claude-code/1.2.3");
+        let cellar_bin = cellar_prefix.join("bin");
+        let path_dir = root.join("path");
+        let mgr_dir = root.join("mgr");
+        fs::create_dir_all(&cellar_bin).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&mgr_dir).unwrap();
+        write_fake_exe(&cellar_bin, "claude", "1.2.3");
+        let linked = path_dir.join("claude");
+        std::os::unix::fs::symlink(cellar_bin.join("claude"), &linked).unwrap();
+        write_fake_manager(
+            &mgr_dir,
+            "brew",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"list\" ] && [ \"$2\" = \"--versions\" ] && [ \"$3\" = \"claude-code\" ]; then\n  echo 'claude-code 1.2.3'\nelif [ \"$1\" = \"--prefix\" ] && [ \"$2\" = \"claude-code\" ]; then\n  echo '{}'\nelse\n  exit 1\nfi\n",
+                cellar_prefix.display()
+            ),
+        );
+
+        let catalog = InstallCatalog::embedded().unwrap();
+        let entry = catalog.get_str("claude-code").unwrap().clone();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![path_dir, mgr_dir]),
+            home_dir: Some(home.clone()),
+            probe_mise: false,
+            probe_brew: true,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+
+        let hits = detect_all_for_entry(&entry, &opts);
+        assert_eq!(hits.len(), 1, "expected one merged detection: {hits:?}");
+        assert_eq!(hits[0].source, DetectionSource::Homebrew);
+        assert_eq!(hits[0].path, linked);
+        assert_eq!(hits[0].path_rank, Some(0));
+        assert!(!hits[0].shadowed);
+        assert_eq!(hits[0].version.as_deref(), Some("1.2.3"));
+        assert!(
+            hits[0].evidence.iter().any(|e| e.starts_with("PATH[0]")),
+            "expected PATH evidence: {:?}",
+            hits[0].evidence
+        );
+        assert!(
+            hits[0]
+                .evidence
+                .iter()
+                .any(|e| e.starts_with("brew list --versions claude-code:")),
+            "expected brew evidence: {:?}",
+            hits[0].evidence
+        );
+
+        drop(fs::remove_dir_all(&root));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_missing_version_is_filled_from_npm_listing() {
+        let root = make_temp_dir("npm-fill-version");
+        let home = make_temp_dir("home-npm-fill");
+        let bin_dir = root.join("bin");
+        let mgr_dir = root.join("mgr");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&mgr_dir).unwrap();
+        let codex = bin_dir.join("codex");
+        fs::write(&codex, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        write_fake_manager(
+            &mgr_dir,
+            "npm",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"prefix\" ]; then\n  echo '{}'\nelse\n  echo '{{\"dependencies\":{{\"@openai/codex\":{{\"version\":\"2.4.0\"}}}}}}'\nfi\n",
+                root.display()
+            ),
+        );
+
+        let catalog = InstallCatalog::embedded().unwrap();
+        let entry = catalog.get_str("codex-cli").unwrap().clone();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![bin_dir, mgr_dir]),
+            home_dir: Some(home.clone()),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: true,
+            probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+
+        let hits = detect_all_for_entry(&entry, &opts);
+        assert_eq!(hits.len(), 1, "expected one merged detection: {hits:?}");
+        assert_eq!(hits[0].source, DetectionSource::Npm);
+        assert_eq!(hits[0].path, codex);
+        assert_eq!(hits[0].path_rank, Some(0));
+        assert_eq!(hits[0].version.as_deref(), Some("2.4.0"));
+        assert_eq!(hits[0].confidence, DetectionConfidence::High);
+
+        drop(fs::remove_dir_all(&root));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_cask_uses_global_prefix_and_merges_with_path() {
+        use crate::install_catalog::{DetectHints, InstallMethod, PlatformConstraints};
+
+        let root = make_temp_dir("brew-cask");
+        let home = make_temp_dir("home-brew-cask");
+        let cask_dir = root.join("Caskroom/grok-build/1.0.0");
+        let brew_bin = root.join("bin");
+        let path_dir = root.join("path");
+        let mgr_dir = root.join("mgr");
+        fs::create_dir_all(&cask_dir).unwrap();
+        fs::create_dir_all(&brew_bin).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&mgr_dir).unwrap();
+        write_fake_exe(&cask_dir, "grok", "1.0.0");
+        let target = cask_dir.join("grok");
+        std::os::unix::fs::symlink(&target, brew_bin.join("grok")).unwrap();
+        let path_link = path_dir.join("grok");
+        std::os::unix::fs::symlink(&target, &path_link).unwrap();
+        write_fake_manager(
+            &mgr_dir,
+            "brew",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"list\" ] && [ \"$2\" = \"--versions\" ] && [ \"$3\" = \"grok-build\" ]; then\n  echo 'grok-build 1.0.0'\nelif [ \"$1\" = \"--prefix\" ] && [ \"$#\" -eq 1 ]; then\n  echo '{}'\nelse\n  exit 1\nfi\n",
+                root.display()
+            ),
+        );
+
+        let entry = InstallCatalogEntry {
+            harness: "grok-cli".to_owned(),
+            executables: vec!["grok".to_owned()],
+            bundle_ids: Vec::new(),
+            apps: Vec::new(),
+            methods: vec![InstallMethod {
+                kind: InstallMethodKind::HomebrewCask,
+                package_name: "grok-build".to_owned(),
+                tap: None,
+                repo: None,
+                registry: None,
+            }],
+            version_source: "grok --version".to_owned(),
+            constraints: PlatformConstraints {
+                os: vec!["any".to_owned()],
+                arch: vec!["any".to_owned()],
+            },
+            detect: DetectHints {
+                commands: vec![],
+                paths: vec![],
+            },
+            requires_admin: false,
+            checksum: None,
+            conflicts: Vec::new(),
+            docs: "https://example.com".to_owned(),
+            last_verified: "2026-12-02".to_owned(),
+        };
+        let opts = DetectOptions {
+            path_dirs: Some(vec![path_dir, mgr_dir]),
+            home_dir: Some(home.clone()),
+            probe_mise: false,
+            probe_brew: true,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+
+        let hits = detect_all_for_entry(&entry, &opts);
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected one merged cask detection: {hits:?}"
+        );
+        assert_eq!(hits[0].source, DetectionSource::Homebrew);
+        assert_eq!(hits[0].path, path_link);
+        assert_eq!(hits[0].path_rank, Some(0));
+        assert_eq!(hits[0].version.as_deref(), Some("1.0.0"));
+
+        drop(fs::remove_dir_all(&root));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_binary_on_path_merges_without_downgrading_source() {
+        let root = make_temp_dir("cfg-on-path");
+        let home = make_temp_dir("home-cfg-on-path");
+        write_fake_exe(&root, "claude", "1.5.0");
+        let binary = root.join("claude");
+
+        let catalog = InstallCatalog::embedded().unwrap();
+        let entry = catalog.get_str("claude-code").unwrap().clone();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![root.clone()]),
+            home_dir: Some(home.clone()),
+            configured_binary: Some(binary.clone()),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+
+        let hits = detect_all_for_entry(&entry, &opts);
+        assert_eq!(hits.len(), 1, "expected one merged detection: {hits:?}");
+        assert_eq!(hits[0].source, DetectionSource::ConfiguredBinary);
+        assert_eq!(hits[0].path, binary);
+        assert_eq!(hits[0].path_rank, Some(0));
+        assert!(!hits[0].shadowed);
+        assert_eq!(hits[0].confidence, DetectionConfidence::High);
+
+        drop(fs::remove_dir_all(&root));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_binary_symlinked_at_two_path_ranks_merges_as_unshadowed() {
+        let root = make_temp_dir("symlink-ranks");
+        let home = make_temp_dir("home-symlink-ranks");
+        let real_dir = root.join("real");
+        let dir0 = root.join("p0");
+        let dir1 = root.join("p1");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&dir0).unwrap();
+        fs::create_dir_all(&dir1).unwrap();
+        write_fake_exe(&real_dir, "claude", "2.0.0");
+        let real_bin = real_dir.join("claude");
+        let link0 = dir0.join("claude");
+        let link1 = dir1.join("claude");
+        std::os::unix::fs::symlink(&real_bin, &link0).unwrap();
+        std::os::unix::fs::symlink(&real_bin, &link1).unwrap();
+
+        let catalog = InstallCatalog::embedded().unwrap();
+        let entry = catalog.get_str("claude-code").unwrap().clone();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![dir0, dir1]),
+            home_dir: Some(home.clone()),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+
+        let hits = detect_all_for_entry(&entry, &opts);
+        assert_eq!(hits.len(), 1, "expected one merged detection: {hits:?}");
+        assert_eq!(hits[0].source, DetectionSource::Path);
+        assert_eq!(hits[0].path, link0);
+        assert_eq!(hits[0].path_rank, Some(0));
+        assert!(!hits[0].shadowed);
+        assert_eq!(hits[0].confidence, DetectionConfidence::Medium);
+        assert!(hits[0].also_found_by.is_empty());
+
+        drop(fs::remove_dir_all(&root));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    #[test]
+    fn absorb_merges_source_and_path_without_downgrading_pins_or_managers() {
+        let mut from_path = Detection::new(
+            "claude-code",
+            "claude",
+            PathBuf::from("/path/bin/claude"),
+            DetectionSource::Path,
+            DetectionConfidence::Medium,
+        );
+        let from_brew = Detection::new(
+            "claude-code",
+            "claude",
+            PathBuf::from("/opt/homebrew/Cellar/claude-code/1.0/bin/claude"),
+            DetectionSource::Homebrew,
+            DetectionConfidence::Medium,
+        );
+        absorb(&mut from_path, from_brew);
+        assert_eq!(from_path.path, PathBuf::from("/path/bin/claude"));
+        assert_eq!(from_path.source, DetectionSource::Homebrew);
+        assert_eq!(from_path.also_found_by, [DetectionSource::Path]);
+
+        let from_npm = Detection::new(
+            "claude-code",
+            "claude",
+            PathBuf::from("/npm/bin/claude"),
+            DetectionSource::Npm,
+            DetectionConfidence::High,
+        );
+        absorb(&mut from_path, from_npm);
+        assert_eq!(from_path.source, DetectionSource::Homebrew);
+        assert_eq!(
+            from_path.also_found_by,
+            [DetectionSource::Path, DetectionSource::Npm]
+        );
+
+        let mut pinned = Detection::new(
+            "claude-code",
+            "claude",
+            PathBuf::from("/pinned/claude"),
+            DetectionSource::ConfiguredBinary,
+            DetectionConfidence::High,
+        );
+        let incoming_brew = Detection::new(
+            "claude-code",
+            "claude",
+            PathBuf::from("/opt/homebrew/bin/claude"),
+            DetectionSource::Homebrew,
+            DetectionConfidence::Medium,
+        );
+        absorb(&mut pinned, incoming_brew);
+        assert_eq!(pinned.source, DetectionSource::ConfiguredBinary);
+        assert_eq!(pinned.path, PathBuf::from("/pinned/claude"));
+        assert_eq!(pinned.also_found_by, [DetectionSource::Homebrew]);
+    }
+
+    #[test]
+    fn absorb_fills_missing_version_joins_rank_confidence_hazards_and_evidence() {
+        let mut existing = Detection::new(
+            "codex-cli",
+            "codex",
+            PathBuf::from("/a/codex"),
+            DetectionSource::Path,
+            DetectionConfidence::Low,
+        );
+        existing.path_rank = Some(2);
+        existing.shadowed = true;
+        existing.broken_shim = false;
+        existing.arch_mismatch = true;
+        existing.evidence.push("line-1".to_owned());
+
+        let mut incoming = Detection::new(
+            "codex-cli",
+            "codex",
+            PathBuf::from("/b/codex"),
+            DetectionSource::Npm,
+            DetectionConfidence::High,
+        );
+        incoming.version = Some("2.0.0".to_owned());
+        incoming.path_rank = Some(0);
+        incoming.shadowed = false;
+        incoming.broken_shim = true;
+        incoming.arch_mismatch = false;
+        incoming.evidence.push("line-2".to_owned());
+
+        absorb(&mut existing, incoming);
+        assert_eq!(existing.version.as_deref(), Some("2.0.0"));
+        assert_eq!(existing.path_rank, Some(0));
+        assert!(!existing.shadowed);
+        assert_eq!(existing.confidence, DetectionConfidence::High);
+        assert!(existing.broken_shim);
+        assert!(existing.arch_mismatch);
+        assert_eq!(existing.evidence, vec!["line-1", "line-2"]);
+
+        let mut second = Detection::new(
+            "codex-cli",
+            "codex",
+            PathBuf::from("/c/codex"),
+            DetectionSource::Cargo,
+            DetectionConfidence::Low,
+        );
+        second.version = Some("9.9.9".to_owned());
+        second.path_rank = Some(3);
+        second.shadowed = true;
+        absorb(&mut existing, second);
+        assert_eq!(existing.version.as_deref(), Some("2.0.0"));
+        assert_eq!(existing.path_rank, Some(0));
+        assert!(!existing.shadowed);
+        assert_eq!(existing.confidence, DetectionConfidence::High);
+
+        let mut rankless_a = Detection::new(
+            "codex-cli",
+            "codex",
+            PathBuf::from("/d/codex"),
+            DetectionSource::Homebrew,
+            DetectionConfidence::Medium,
+        );
+        let mut rankless_b = Detection::new(
+            "codex-cli",
+            "codex",
+            PathBuf::from("/d/codex"),
+            DetectionSource::Npm,
+            DetectionConfidence::Medium,
+        );
+        rankless_b.shadowed = true;
+        absorb(&mut rankless_a, rankless_b);
+        assert_eq!(rankless_a.path_rank, None);
+        assert!(rankless_a.shadowed);
+
+        let mut shadowed_one = Detection::new(
+            "codex-cli",
+            "codex",
+            PathBuf::from("/e/codex"),
+            DetectionSource::ConfiguredBinary,
+            DetectionConfidence::High,
+        );
+        let mut rank_one = Detection::new(
+            "codex-cli",
+            "codex",
+            PathBuf::from("/e/codex"),
+            DetectionSource::Path,
+            DetectionConfidence::Low,
+        );
+        rank_one.path_rank = Some(1);
+        absorb(&mut shadowed_one, rank_one);
+        assert_eq!(shadowed_one.path_rank, Some(1));
+        assert!(shadowed_one.shadowed);
+    }
+
+    #[test]
+    fn detection_source_pipx_and_uv_serialize_and_display_snake_case() {
+        assert_eq!(DetectionSource::Pipx.to_string(), "pipx");
+        assert_eq!(DetectionSource::Uv.to_string(), "uv");
+        assert_eq!(
+            serde_json::to_value(DetectionSource::Pipx).unwrap(),
+            serde_json::json!("pipx")
+        );
+        assert_eq!(
+            serde_json::to_value(DetectionSource::Uv).unwrap(),
+            serde_json::json!("uv")
+        );
+        assert_eq!(
+            serde_json::from_value::<DetectionSource>(serde_json::json!("pipx")).unwrap(),
+            DetectionSource::Pipx
+        );
+        assert_eq!(
+            serde_json::from_value::<DetectionSource>(serde_json::json!("uv")).unwrap(),
+            DetectionSource::Uv
+        );
+    }
+
+    #[test]
+    fn detect_npm_via_fake_runner_finds_hit_without_spawning() {
+        use crate::process::{ProcessOutput, fake_runner::FakeRunner};
+
+        let fake = FakeRunner::new();
+        fake.expect(
+            "npm",
+            ["list", "-g", "@openai/codex", "--depth=0", "--json"],
+            ExecuteOpts::default(),
+            Ok(ProcessOutput::new(
+                r#"{"dependencies":{"@openai/codex":{"version":"2.4.0"}}}"#.to_owned(),
+                String::new(),
+                Some(0),
+            )),
+        )
+        .expect(
+            "npm",
+            ["prefix", "-g"],
+            ExecuteOpts::default(),
+            Ok(ProcessOutput::new(
+                "/fake/npm-prefix\n".to_owned(),
+                String::new(),
+                Some(0),
+            )),
+        );
+
+        let catalog = InstallCatalog::embedded().unwrap();
+        let entry = catalog.get_str("codex-cli").unwrap().clone();
+        // Brew and cargo probes stay enabled to prove unmatched fake calls
+        // return not-found and never fabricate manager hits.
+        let opts = DetectOptions {
+            path_dirs: Some(Vec::new()),
+            home_dir: Some(PathBuf::from("/fake/home")),
+            probe_mise: false,
+            probe_brew: true,
+            probe_npm: true,
+            probe_cargo: true,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            runner: Some(Arc::new(fake.clone())),
+            ..Default::default()
+        };
+
+        let hits = detect_all_for_entry(&entry, &opts);
+        assert_eq!(hits.len(), 1, "expected only the npm hit: {hits:?}");
+        let hit = hits.first().unwrap();
+        assert_eq!(hit.source, DetectionSource::Npm);
+        assert_eq!(hit.version.as_deref(), Some("2.4.0"));
+        assert_eq!(
+            hit.path,
+            PathBuf::from("/fake/npm-prefix").join("bin").join("codex")
+        );
+
+        let calls = fake.calls();
+        assert!(
+            calls.iter().any(|c| c.executable == "npm"
+                && c.args == ["list", "-g", "@openai/codex", "--depth=0", "--json"]),
+            "expected npm list call recorded: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.executable == "npm" && c.args == ["prefix", "-g"]),
+            "expected npm prefix call recorded: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.executable == "brew"),
+            "expected unmatched brew probe recorded: {calls:?}"
+        );
     }
 }
