@@ -4202,8 +4202,12 @@ pub fn reconfigure_with_home(
     adapter.validate_instance(updated_instance)?;
 
     // Re-resolve capabilities and health without persisting mirrors (INS-06);
-    // reconfigure never fires a live network probe.
-    let providers = crate::provider::load_all_providers(home).unwrap_or_default();
+    // reconfigure never fires a live network probe. A catalog that will not
+    // load resolves against nothing, and the diagnostics name it.
+    let (providers, catalog_unavailable) = match crate::provider::load_all_providers(home) {
+        Ok(providers) => (providers, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
     let capability_sources = crate::capability_resolver::InstanceCapabilitySources {
         providers: &providers,
         ..crate::capability_resolver::InstanceCapabilitySources::default()
@@ -4243,6 +4247,9 @@ pub fn reconfigure_with_home(
         Err(e) => format!("effective provider inspection unavailable: {e}"),
     };
     diagnostics.push(format!("reconfigured {name}: {} applied", applied.len()));
+    if let Some(reason) = catalog_unavailable {
+        diagnostics.push(format!("provider catalog unavailable: {reason}"));
+    }
     diagnostics.push(format!("capabilities re-resolved: {capability_summary}"));
     diagnostics.push(format!("health: {health_summary}"));
 
@@ -7820,8 +7827,24 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
+    /// The reconfigure succeeded, and its result reports `provider` as the effective
+    /// one, compatible with the harness.
+    fn assert_detected(result: &OperationResult, provider: &str) {
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let expected = format!("effective provider {provider}, compat Compatible");
+        assert!(
+            result
+                .diagnostics_redacted
+                .iter()
+                .any(|line| line.contains(&expected)),
+            "the result reports the provider it wrote: {:?}",
+            result.diagnostics_redacted
+        );
+    }
+
     /// INS-06: `ApplyProvider` writes a bundled provider into a Zed instance as an
-    /// `openai_compatible` entry, in the file the Zed that superai's wrapper launches reads.
+    /// `openai_compatible` entry, in the file the Zed that superai's wrapper launches
+    /// reads, and the result detects the provider it wrote.
     #[test]
     fn reconfigure_applies_a_bundled_provider_to_a_zed_instance() {
         let tmp = unique_temp("reconfigure_zed_provider");
@@ -7907,7 +7930,7 @@ mod tests {
         );
 
         let result = reconfigure(&registry_path, "work", &adapter, &request).unwrap();
-        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        assert_detected(&result, "minimax");
         assert!(
             !root.join("settings.json").exists(),
             "nothing lands at the root of the instance"
@@ -9390,6 +9413,56 @@ mod tests {
         std::fs::write(dir.join("stored.json"), STORED_PROVIDER).unwrap();
         assert!(provider_catalog_conflicts(&stored, Some(&home)).is_empty());
         assert_eq!(only(&stored, None).0, "provider_unknown");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// A reconfigure with no provider action of its own goes through under a catalog that
+    /// will not load, and its result names the catalog rather than reporting capabilities
+    /// against nothing without a word.
+    #[test]
+    fn a_reconfigure_result_names_a_catalog_that_will_not_load() {
+        let tmp = unique_temp("reconfigure_catalog");
+        let home = tmp.join("home");
+        std::fs::create_dir_all(home.join(".superai").join("skills")).unwrap();
+        let root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let registry_path = tmp.join("registry.json");
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "claude-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::RelinkSkills]);
+        let named = |result: &OperationResult| {
+            result
+                .diagnostics_redacted
+                .iter()
+                .any(|line| line.starts_with("provider catalog unavailable: "))
+        };
+
+        let sound =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
+        assert!(sound.success, "{:?}", sound.diagnostics_redacted);
+        assert!(
+            !named(&sound),
+            "a catalog that loads is not reported: {:?}",
+            sound.diagnostics_redacted
+        );
+
+        let dir = crate::provider::user_providers_dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.json"), "{").unwrap();
+        let broken =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
+        assert!(broken.success, "{:?}", broken.diagnostics_redacted);
+        let line = broken
+            .diagnostics_redacted
+            .iter()
+            .find(|line| line.starts_with("provider catalog unavailable: "))
+            .unwrap_or_else(|| panic!("{:?}", broken.diagnostics_redacted));
+        assert!(line.contains("broken.json"), "{line}");
         drop(std::fs::remove_dir_all(&tmp));
     }
 

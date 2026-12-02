@@ -1025,6 +1025,8 @@ pub enum ProviderShape {
     OpenCodeProviderMap,
     /// Codex CLI: a `model_providers.<id>` table whose entry holds `name`,
     /// `base_url`, `env_key`, `wire_api` and the provider's static headers.
+    /// Nothing writes the file behind `model_catalog_json`: codex-cli.md names
+    /// that key and no shape for its file.
     CodexModelProviders,
     /// Zed: a `language_models.openai_compatible.<id>` object holding
     /// `api_url` and an `available_models` array of models named by `name`.

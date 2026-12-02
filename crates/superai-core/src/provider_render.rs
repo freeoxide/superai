@@ -250,21 +250,61 @@ fn name_or_id(display_name: &str, id: &str) -> String {
     }
 }
 
-/// The `npm` package and endpoint an `OpenCode`-style entry loads for the
-/// provider's protocol; `None` when no documented package speaks it.
-fn opencode_package(provider: &ProviderDefinition) -> Option<(&'static str, &str)> {
-    let npm = match provider.protocol {
-        Protocol::OpenAiChat => "@ai-sdk/openai-compatible",
-        Protocol::OpenAiResponses => "@ai-sdk/openai",
-        Protocol::Anthropic => "@ai-sdk/anthropic",
-        Protocol::Gemini | Protocol::Other => return None,
-    };
-    let base_url = if provider.protocol == Protocol::Anthropic {
-        provider.endpoint_for_protocol(Protocol::Anthropic)
+/// The base the `@ai-sdk/anthropic` package sends `messages` from: the root
+/// Claude Code reaches by appending `/v1/messages`, with that `/v1`; a root
+/// that ends there already stays. `None` when a query or a fragment ends the
+/// path first.
+fn anthropic_sdk_base(root: &str) -> Option<String> {
+    if root.contains(['?', '#']) {
+        return None;
+    }
+    let trimmed = root.trim_end_matches('/');
+    Some(if trimmed.ends_with("/v1") {
+        trimmed.to_owned()
     } else {
-        Some(provider.base_url.as_str())
+        format!("{trimmed}/v1")
+    })
+}
+
+/// The `npm` package an `OpenCode`-style entry loads for the provider's
+/// protocol and the base it sends requests from; `Err` names why none can.
+fn opencode_package(
+    provider: &ProviderDefinition,
+) -> std::result::Result<(&'static str, String), String> {
+    let unmapped = || {
+        format!(
+            "provider map covers the openai-compatible, openai responses and anthropic packages; provider `{}` protocol or endpoints have no mapping",
+            provider.id
+        )
     };
-    base_url.map(|base_url| (npm, base_url))
+    match provider.protocol {
+        Protocol::OpenAiChat => Ok(("@ai-sdk/openai-compatible", provider.base_url.clone())),
+        Protocol::OpenAiResponses => Ok(("@ai-sdk/openai", provider.base_url.clone())),
+        Protocol::Anthropic => {
+            let Some(root) = provider.endpoint_for_protocol(Protocol::Anthropic) else {
+                return Err(unmapped());
+            };
+            anthropic_sdk_base(root)
+                .map(|base| ("@ai-sdk/anthropic", base))
+                .ok_or_else(|| {
+                    format!(
+                        "provider `{}` serves the anthropic protocol from an endpoint holding a query or a fragment, so `@ai-sdk/anthropic` has no base to send from",
+                        provider.id
+                    )
+                })
+        }
+        Protocol::Gemini | Protocol::Other => Err(unmapped()),
+    }
+}
+
+/// Why an id cannot name a provider entry: the engine splits a selector on
+/// dots, so a dot in the id would reach a key inside another provider's entry.
+fn entry_id_flaw(id: &str) -> Option<String> {
+    id.contains('.').then(|| {
+        format!(
+            "provider id `{id}` holds a dot, which separates the levels of a selector; as an entry name it would reach a key inside another provider's entry"
+        )
+    })
 }
 
 /// The `http_headers` of a Codex entry: the provider's required headers, then
@@ -414,6 +454,21 @@ fn render_provider_with_surfaces(
             reason: no_strategy_reason(surfaces),
         });
     };
+    // The entry name is one level of a dotted selector, so an id the engine
+    // would split is refused before any operation is built.
+    if matches!(
+        strategy,
+        RenderStrategy::ModelProvidersTable
+            | RenderStrategy::ProvidersTable
+            | RenderStrategy::ProviderMap
+    ) && let Some(reason) = entry_id_flaw(provider.id.as_str())
+    {
+        return RenderOutcome::Unsupported(RenderUnsupported {
+            harness: adapter.id().to_string(),
+            protocol: provider.protocol,
+            reason,
+        });
+    }
     let owned_keys = surface.owned_selectors.clone();
     let owned = |needle: &str| {
         surface
@@ -486,23 +541,32 @@ fn render_provider_with_surfaces(
             }
         }
         RenderStrategy::ModelProvidersTable => {
-            let wire_api = match provider.protocol {
-                Protocol::OpenAiChat => "chat",
-                Protocol::OpenAiResponses => "responses",
-                Protocol::Anthropic | Protocol::Gemini | Protocol::Other => {
-                    return RenderOutcome::Unsupported(RenderUnsupported {
-                        harness: adapter.id().to_string(),
-                        protocol: provider.protocol,
-                        reason: format!(
-                            "model_providers table speaks the openai wire_api (chat|responses); provider `{}` protocol has no mapping",
-                            provider.id
-                        ),
-                    });
-                }
+            // Current Codex builds speak responses alone (codex-cli.md §1), so a
+            // provider serving it, by itself or through a variant, goes on that wire.
+            let codex = adapter.provider_shape() == Some(ProviderShape::CodexModelProviders);
+            let responses = codex
+                .then(|| provider.endpoint_for_protocol(Protocol::OpenAiResponses))
+                .flatten();
+            let (wire_api, base_url) = match responses {
+                Some(base_url) => ("responses", base_url),
+                None => match provider.protocol {
+                    Protocol::OpenAiChat => ("chat", provider.base_url.as_str()),
+                    Protocol::OpenAiResponses => ("responses", provider.base_url.as_str()),
+                    Protocol::Anthropic | Protocol::Gemini | Protocol::Other => {
+                        return RenderOutcome::Unsupported(RenderUnsupported {
+                            harness: adapter.id().to_string(),
+                            protocol: provider.protocol,
+                            reason: format!(
+                                "model_providers table speaks the openai wire_api (chat|responses); provider `{}` protocol has no mapping",
+                                provider.id
+                            ),
+                        });
+                    }
+                },
             };
             let entry = serde_json::json!({
                 "name": name_or_id(&provider.display_name, provider.id.as_str()),
-                "base_url": provider.base_url,
+                "base_url": base_url,
                 "env_key": auth_env_var(provider, &mut warnings),
                 "wire_api": wire_api,
             });
@@ -597,18 +661,18 @@ fn render_provider_with_surfaces(
             operations.push(merge_op("options", options, owned_keys));
         }
         RenderStrategy::ProviderMap => {
-            let Some((npm, base_url)) = opencode_package(provider) else {
-                return RenderOutcome::Unsupported(RenderUnsupported {
-                    harness: adapter.id().to_string(),
-                    protocol: provider.protocol,
-                    reason: format!(
-                        "provider map covers the openai-compatible, openai responses and anthropic packages; provider `{}` protocol or endpoints have no mapping",
-                        provider.id
-                    ),
-                });
+            let (npm, base_url) = match opencode_package(provider) {
+                Ok(package) => package,
+                Err(reason) => {
+                    return RenderOutcome::Unsupported(RenderUnsupported {
+                        harness: adapter.id().to_string(),
+                        protocol: provider.protocol,
+                        reason,
+                    });
+                }
             };
             let mut options = serde_json::Map::new();
-            options.insert("baseURL".to_owned(), Value::String(base_url.to_owned()));
+            options.insert("baseURL".to_owned(), Value::String(base_url));
             // The harness substitutes `{env:NAME}`, so only a plain identifier
             // may sit inside the braces.
             match provider.auth.env_var_names.first() {
@@ -703,6 +767,8 @@ fn render_provider_with_surfaces(
                     ));
                     continue;
                 };
+                // No `reasoning_effort`: provider data says whether a model
+                // reasons, not at which of Zed's levels.
                 operations.push(item_op(
                     &models_path,
                     serde_json::json!({
@@ -949,6 +1015,22 @@ fn normalize_endpoint_for_match(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
+/// The endpoint a provider entry holds: `base_url`, `baseUrl`, Zed's `api_url`
+/// or, for an `OpenCode`-style entry, `options.baseURL`.
+fn entry_endpoint(entry: &Value) -> Option<&str> {
+    let fields = entry.as_object()?;
+    fields
+        .get("base_url")
+        .or_else(|| fields.get("baseUrl"))
+        .or_else(|| fields.get("api_url"))
+        .or_else(|| {
+            fields
+                .get("options")
+                .and_then(|options| options.get("baseURL"))
+        })
+        .and_then(Value::as_str)
+}
+
 fn model_slot_role<'a>(adapter: &dyn Adapter, selector: &'a str) -> Option<&'a str> {
     adapter
         .model_role_selectors()
@@ -1077,28 +1159,30 @@ pub fn inspect_effective_provider(
                     });
                 }
             }
-            // Table-shaped owned selectors (model_providers/providers/provider)
-            // carry per-provider entries: detect through their base URLs.
+            // Table-shaped owned selectors carry per-provider entries, found by
+            // their endpoint here or one table deeper, where Zed nests its own.
             if let Value::Object(entries) = found {
+                let entries = entries.iter().flat_map(|(key, entry)| {
+                    std::iter::once((key.as_str(), entry)).chain(
+                        entry
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .map(|(key, nested)| (key.as_str(), nested)),
+                    )
+                });
                 for (entry_key, entry) in entries {
-                    let endpoint_field = entry
-                        .as_object()
-                        .and_then(|o| {
-                            o.get("base_url")
-                                .or_else(|| o.get("baseUrl"))
-                                .or_else(|| o.get("options").and_then(|opts| opts.get("baseURL")))
-                        })
-                        .and_then(Value::as_str);
-                    if let Some(endpoint) = endpoint_field {
-                        surface_has_provider_value = true;
-                        if detected.is_none() {
-                            detected = match_endpoint(endpoint).map(|mut found| {
-                                if found.id.is_none() {
-                                    found.id = Some(entry_key.clone());
-                                }
-                                found
-                            });
-                        }
+                    let Some(endpoint) = entry_endpoint(entry) else {
+                        continue;
+                    };
+                    surface_has_provider_value = true;
+                    if detected.is_none() {
+                        detected = match_endpoint(endpoint).map(|mut found| {
+                            if found.id.is_none() {
+                                found.id = Some(entry_key.to_owned());
+                            }
+                            found
+                        });
                     }
                 }
             }
@@ -1476,6 +1560,17 @@ struct ChangePlan {
     surface: ConfigSurface,
 }
 
+/// The selectors an env-key render writes a model to: the `model` slot when
+/// the surface owns it, then one per role the adapter declares.
+fn env_model_slots(adapter: &dyn Adapter, model_owned: bool) -> impl Iterator<Item = &'static str> {
+    model_owned.then_some("model").into_iter().chain(
+        adapter
+            .model_role_selectors()
+            .iter()
+            .map(|(_, selector)| *selector),
+    )
+}
+
 /// Build the operations (and redacted edit descriptions) for a change.
 #[expect(
     clippy::excessive_nesting,
@@ -1629,6 +1724,12 @@ fn plan_change(
                      the harness reads another provider shape",
                 ));
             }
+            if let Some(reason) = entry_id_flaw(provider.id.as_str()) {
+                return Err(CoreError::Validation {
+                    field: "provider".to_owned(),
+                    reason,
+                });
+            }
             if !adapter.documents_provider_models() {
                 return Err(refused(
                     "harness documents no `models` map under a provider entry",
@@ -1652,6 +1753,20 @@ fn plan_change(
             provider_id,
             reassign_to,
         } => {
+            // As in the render: a dotted id, once the selector is split, reaches
+            // a key inside another provider's entry.
+            if matches!(
+                strategy,
+                RenderStrategy::ModelProvidersTable
+                    | RenderStrategy::ProvidersTable
+                    | RenderStrategy::ProviderMap
+            ) && let Some(reason) = entry_id_flaw(provider_id.as_str())
+            {
+                return Err(CoreError::Validation {
+                    field: "provider".to_owned(),
+                    reason,
+                });
+            }
             let entry_selector = match strategy {
                 RenderStrategy::ModelProvidersTable => {
                     format!("model_providers.{provider_id}")
@@ -1706,6 +1821,31 @@ fn plan_change(
                         diff.removed(sel, value_at(&current, sel));
                         ops.push(remove_op(sel, owned_keys.clone()));
                     }
+                }
+                // The surface carries no provider identity: a model pin goes only
+                // where the write record names the removed provider as its writer.
+                let (record, _) = crate::provider_writes::load(instance)?;
+                for selector in env_model_slots(adapter, owned("model")) {
+                    let Some(pin @ Value::String(_)) = value_at(&current, selector) else {
+                        continue;
+                    };
+                    let by_removed = record.writes.iter().any(|write| {
+                        write.surface == surface.id
+                            && write.selector == selector
+                            && write.identity().is_none()
+                            && write.provider.eq_ignore_ascii_case(provider_id.as_str())
+                    });
+                    if !by_removed {
+                        continue;
+                    }
+                    diff.removed(selector, Some(pin));
+                    // The file is read again at the commit: a pin that changed
+                    // since refuses the removal, and the refusal prints no value.
+                    ops.push(
+                        remove_op(selector, owned_keys.clone())
+                            .with_expected_old(Some(pin.clone()))
+                            .with_redaction_policy(RedactionPolicy::RedactValue),
+                    );
                 }
             } else if strategy == RenderStrategy::ClineOpenAiCompatible {
                 remove_cline_provider(&current, &surface.id, &owned_keys, &mut ops, &mut diff)?;
@@ -1793,8 +1933,9 @@ fn plan_change(
 
 /// Remove the endpoint and model of the one openai-compatible provider on a
 /// Cline surface; `Err` when the file is on another provider or holds neither
-/// key, so no plan is left that a commit would refuse. The key beside them
-/// belongs to no provider change: it stays, and the lines say so.
+/// key, so no plan is left that a commit would refuse. No provider change
+/// writes the key beside them, and what Cline reads without `apiProvider` is
+/// not established: both stay, and the lines say so.
 fn remove_cline_provider(
     current: &Value,
     surface_id: &str,
@@ -1834,6 +1975,9 @@ fn remove_cline_provider(
     }
     if let Some(key) = value_at(current, "openAiApiKey") {
         diff.kept("openAiApiKey", key);
+    }
+    if let Some(selected) = value_at(current, "apiProvider") {
+        diff.kept("apiProvider", selected);
     }
     Ok(())
 }
@@ -4243,7 +4387,8 @@ mod tests {
     }
 
     /// `npm` follows the provider's protocol, and an anthropic-protocol
-    /// provider is pointed at the endpoint that serves anthropic.
+    /// provider is pointed at the versioned root its package sends `messages`
+    /// from: the endpoint Claude Code takes, then `/v1`.
     #[test]
     fn opencode_npm_and_endpoint_follow_the_protocol() {
         let dir = tmp_dir("opencode-npm");
@@ -4263,7 +4408,7 @@ mod tests {
             (
                 Protocol::Anthropic,
                 "@ai-sdk/anthropic",
-                "https://api.example.com/anthropic",
+                "https://api.example.com/anthropic/v1",
             ),
         ] {
             let mut provider = universal_provider("pkg-prov");
@@ -4296,6 +4441,60 @@ mod tests {
             };
             assert_eq!(reason.protocol, protocol);
         }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The anthropic package sends `messages` from the root Claude Code reaches
+    /// by appending `/v1/messages`, so its base carries that `/v1` exactly once.
+    /// A root a query or a fragment ends first gives no base, so nothing renders.
+    #[test]
+    fn the_anthropic_package_takes_the_versioned_root_as_its_base() {
+        let dir = tmp_dir("opencode-anthropic-root");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "root");
+        for (endpoint, expected) in [
+            (
+                "https://api.example.com/anthropic",
+                "https://api.example.com/anthropic/v1",
+            ),
+            (
+                "https://api.example.com/anthropic/",
+                "https://api.example.com/anthropic/v1",
+            ),
+            (
+                "https://api.example.com/anthropic/v1",
+                "https://api.example.com/anthropic/v1",
+            ),
+            ("https://api.anthropic.com", "https://api.anthropic.com/v1"),
+        ] {
+            let mut provider = universal_provider("root-prov");
+            provider.protocol = Protocol::Anthropic;
+            provider.endpoints[0].base_url = endpoint.to_owned();
+            let RenderOutcome::Supported(render) =
+                render_provider_into_adapter(&provider, None, &oc, &instance)
+            else {
+                panic!("{endpoint} did not render")
+            };
+            assert_eq!(
+                entry_of(&render, &provider)["options"]["baseURL"],
+                expected,
+                "{endpoint}"
+            );
+        }
+
+        let mut queried = universal_provider("root-prov");
+        queried.protocol = Protocol::Anthropic;
+        queried.endpoints[0].base_url = "https://gw.example.com/anthropic?v=4".to_owned();
+        let RenderOutcome::Unsupported(reason) =
+            render_provider_into_adapter(&queried, None, &oc, &instance)
+        else {
+            panic!("a query before the version rendered")
+        };
+        assert!(
+            reason.reason.contains("query or a fragment"),
+            "{}",
+            reason.reason
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -4419,6 +4618,153 @@ mod tests {
             assert!(!preview.supported, "{}", adapter.id());
             assert_eq!(preview.surface_id, "(none)", "{}", adapter.id());
             assert!(preview.edits.is_empty(), "{}", adapter.id());
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A table-strategy harness, a file of its own whose entry `glm` holds a key
+    /// a dotted id names once the engine splits it, that id, and whether the
+    /// harness takes a model list.
+    struct DottedIdCase {
+        adapter: Box<dyn Adapter>,
+        seed: &'static str,
+        leaf: &'static str,
+        lists_models: bool,
+    }
+
+    fn dotted_id_cases() -> [DottedIdCase; 4] {
+        [
+            DottedIdCase {
+                adapter: Box::new(crate::adapters::codex_cli::CodexCliAdapter::new().unwrap()),
+                seed: "[model_providers.glm]\nname = \"GLM\"\nbase_url = \"https://api.example.com/v1\"\nhttp_headers = { \"X-Trace\" = \"on\" }\n",
+                leaf: "glm.http_headers",
+                lists_models: false,
+            },
+            DottedIdCase {
+                adapter: Box::new(crate::adapters::kimi_code::KimiCodeAdapter::new().unwrap()),
+                seed: "[providers.glm]\nbase_url = \"https://api.example.com/v1\"\n",
+                leaf: "glm.base_url",
+                lists_models: false,
+            },
+            DottedIdCase {
+                adapter: Box::new(crate::adapters::hermes::HermesAdapter::new().unwrap()),
+                seed: "providers:\n  glm:\n    base_url: https://api.example.com/v1\n",
+                leaf: "glm.base_url",
+                lists_models: false,
+            },
+            DottedIdCase {
+                adapter: Box::new(crate::adapters::opencode::OpenCodeAdapter::new().unwrap()),
+                seed: r#"{"provider": {"glm": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "https://api.example.com/v1"}}}}"#,
+                leaf: "glm.options",
+                lists_models: true,
+            },
+        ]
+    }
+
+    /// The engine splits a selector on dots, so an id holding one would name a
+    /// key inside another provider's entry. Every table strategy that splices
+    /// the id into a selector refuses to render under it, and writes nothing.
+    #[test]
+    fn a_dotted_provider_id_renders_on_no_table_strategy() {
+        let dir = tmp_dir("dotted-id-render");
+        for case in dotted_id_cases() {
+            let adapter = case.adapter.as_ref();
+            let provider = universal_provider(case.leaf);
+            let instance = instance_in(&dir, adapter.id().as_str(), "dotted");
+            let apply = ProviderChange::AddOrUpdate {
+                provider: &provider,
+            };
+            let target = preview_provider_change(&instance, adapter, &apply).path;
+            std::fs::write(&target, case.seed).unwrap();
+
+            let RenderOutcome::Unsupported(reason) =
+                render_provider_into_adapter(&provider, None, adapter, &instance)
+            else {
+                panic!("{}: rendered under a dotted id", adapter.id())
+            };
+            assert!(
+                reason.reason.contains("holds a dot"),
+                "{}: {}",
+                adapter.id(),
+                reason.reason
+            );
+            let preview = preview_provider_change(&instance, adapter, &apply);
+            assert!(
+                !preview.supported && preview.edits.is_empty(),
+                "{}: {preview:?}",
+                adapter.id()
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                case.seed,
+                "{}",
+                adapter.id()
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A removal or a model list under a dotted id is refused before any
+    /// operation is built, so the key inside the other entry stays.
+    #[test]
+    fn a_dotted_provider_id_removes_no_key_inside_another_entry() {
+        let dir = tmp_dir("dotted-id-removal");
+        for case in dotted_id_cases() {
+            let adapter = case.adapter.as_ref();
+            let dotted = ProviderId::new(case.leaf).unwrap();
+            let provider = universal_provider(case.leaf);
+            let instance = instance_in(&dir, adapter.id().as_str(), "dotted");
+            let target = preview_provider_change(
+                &instance,
+                adapter,
+                &ProviderChange::AddOrUpdate {
+                    provider: &provider,
+                },
+            )
+            .path;
+            std::fs::write(&target, case.seed).unwrap();
+
+            let removal = ProviderChange::RemoveProvider {
+                provider_id: &dotted,
+                reassign_to: None,
+            };
+            let refused = |change: &ProviderChange<'_>| {
+                let preview = preview_provider_change(&instance, adapter, change);
+                assert!(
+                    preview.edits.is_empty()
+                        && preview
+                            .warnings
+                            .iter()
+                            .any(|warning| warning.contains("holds a dot")),
+                    "{}: {change:?}: {preview:?}",
+                    adapter.id()
+                );
+                assert!(
+                    matches!(
+                        commit_provider_change(
+                            &instance,
+                            adapter,
+                            change,
+                            &ProviderChangeOptions::default()
+                        ),
+                        Err(CoreError::Validation { field, .. }) if field == "provider"
+                    ),
+                    "{}: {change:?} committed",
+                    adapter.id()
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    case.seed,
+                    "{}: {change:?}: the key inside `glm` stays",
+                    adapter.id()
+                );
+            };
+            refused(&removal);
+            if case.lists_models {
+                refused(&ProviderChange::SyncModelList {
+                    provider: &provider,
+                });
+            }
         }
         drop(std::fs::remove_dir_all(&dir));
     }
@@ -4981,6 +5327,80 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// Current Codex builds speak responses alone, so a provider serving it, by
+    /// itself or through a variant, goes on that wire and against the endpoint
+    /// serving it; a chat-only provider keeps the chat wire. trae-agent declares
+    /// no Codex shape, so the same provider keeps the chat wire there.
+    #[test]
+    fn codex_takes_the_responses_wire_from_the_endpoint_that_serves_it() {
+        let dir = tmp_dir("codex-responses-wire");
+        let codex = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "wire");
+        let entry = |render: &ProviderRender, entry: &str| -> Value {
+            let mut value = Value::Object(serde_json::Map::new());
+            let path = std::path::Path::new("(render)");
+            for op in &render.operations {
+                superai_config::executor::apply_to_value(path, &mut value, op)
+                    .expect("render applies");
+            }
+            value_at(&value, entry).cloned().expect("the entry")
+        };
+        let rendered =
+            |adapter: &dyn Adapter, instance: &Instance, provider: &ProviderDefinition| {
+                match render_provider_into_adapter(provider, None, adapter, instance) {
+                    RenderOutcome::Supported(render) => render,
+                    RenderOutcome::Unsupported(reason) => panic!(
+                        "{} refused `{}`: {}",
+                        adapter.id(),
+                        provider.id,
+                        reason.reason
+                    ),
+                }
+            };
+
+        // An imported gateway: chat by default, responses through a variant on another base.
+        let mut gateway = universal_provider("gw-prov");
+        gateway.endpoints.push(crate::provider::EndpointVariant {
+            name: "responses".to_owned(),
+            base_url: "https://api.example.com/openai/v1".to_owned(),
+            protocols: vec![Protocol::OpenAiResponses],
+        });
+        let render = rendered(&codex, &instance, &gateway);
+        assert_eq!(
+            entry(&render, "model_providers.gw-prov"),
+            serde_json::json!({
+                "name": "Universal",
+                "base_url": "https://api.example.com/openai/v1",
+                "env_key": "UNIVERSAL_API_KEY",
+                "wire_api": "responses",
+            })
+        );
+
+        let render = rendered(&codex, &instance, &universal_provider("chat-prov"));
+        assert_eq!(
+            entry(&render, "model_providers.chat-prov"),
+            serde_json::json!({
+                "name": "Universal",
+                "base_url": "https://api.example.com/v1",
+                "env_key": "UNIVERSAL_API_KEY",
+                "wire_api": "chat",
+            })
+        );
+
+        let trae = crate::adapters::trae_agent::TraeAgentAdapter::new().unwrap();
+        let render = rendered(&trae, &instance_in(&dir, "trae-agent", "wire"), &gateway);
+        assert_eq!(
+            entry(&render, "model_providers.gw-prov"),
+            serde_json::json!({
+                "name": "Universal",
+                "base_url": "https://api.example.com/v1",
+                "env_key": "UNIVERSAL_API_KEY",
+                "wire_api": "chat",
+            })
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// The other table strategies merge the same way: a foreign key inside
     /// a `providers` entry, or inside zcode's `options`, outlives a re-render.
     #[test]
@@ -5409,7 +5829,8 @@ wire_api = "chat"
     }
 
     /// A pin a change leaves in place is listed with its value, so the user
-    /// sees a pin left over from an earlier provider.
+    /// sees a pin left over from an earlier provider. A removal takes the model
+    /// slots the removed provider wrote and keeps the pin of the user's.
     #[test]
     fn a_role_pin_left_in_place_is_listed_with_its_value() {
         let dir = tmp_dir("claude-roles-kept");
@@ -5473,26 +5894,102 @@ wire_api = "chat"
             "env.CLAUDE_CODE_SUBAGENT_MODEL: keeps user-pick",
         );
 
+        // The surface carries no provider identity, so the removal takes the
+        // slots the write record names the provider as having written, and none other.
         let removed = ProviderId::new("tier-prov").unwrap();
-        let preview = preview_provider_change(
+        let removal = ProviderChange::RemoveProvider {
+            provider_id: &removed,
+            reassign_to: None,
+        };
+        let preview = preview_provider_change(&instance, &adapter, &removal);
+        assert!(preview.supported, "{preview:?}");
+        let expected = [
+            "env.ANTHROPIC_BASE_URL: https://api.example.com/anthropic -> (removed)",
+            "model: model-a -> (removed)",
+            "env.ANTHROPIC_DEFAULT_OPUS_MODEL: model-b -> (removed)",
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL: model-b -> (removed)",
+            "env.CLAUDE_CODE_SUBAGENT_MODEL: keeps user-pick",
+        ];
+        assert_eq!(preview.edits, expected);
+        let settings = instance.config_root.as_path().join("settings.json");
+        assert_eq!(
+            env_block(&settings)["CLAUDE_CODE_SUBAGENT_MODEL"],
+            "user-pick",
+            "a preview writes nothing"
+        );
+
+        let outcome = commit_provider_change(
+            &instance,
+            &adapter,
+            &removal,
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.applied, expected);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            serde_json::json!({"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "user-pick"}}),
+            "nothing of the provider is left, and the user's pin stays"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Each pin's removal carries the pin as it was read: in a file where the
+    /// user changed that pin since, the engine refuses and prints neither value.
+    #[test]
+    fn a_pin_changed_since_the_removal_was_planned_refuses_the_write() {
+        let dir = tmp_dir("claude-roles-stale-removal");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "stale-removal");
+        commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("tier-prov", &[("opus", "model-a")]),
+        );
+        let settings = instance.config_root.as_path().join("settings.json");
+        let as_read = load_surface_value(&settings, DocumentKind::Jsonc)
+            .unwrap()
+            .unwrap();
+        let plan = plan_change(
             &instance,
             &adapter,
             &ProviderChange::RemoveProvider {
-                provider_id: &removed,
+                provider_id: &ProviderId::new("tier-prov").unwrap(),
                 reassign_to: None,
             },
+            &adapter.config_surfaces(),
+        )
+        .unwrap();
+        let pin = plan
+            .ops
+            .iter()
+            .find(|op| matches!(op.selector(), Selector::Key(key) if key == "env.ANTHROPIC_DEFAULT_OPUS_MODEL"))
+            .expect("the pin has its removal");
+
+        let mut unchanged = as_read.clone();
+        superai_config::executor::apply_to_value(&settings, &mut unchanged, pin).unwrap();
+        assert!(
+            unchanged["env"]
+                .get("ANTHROPIC_DEFAULT_OPUS_MODEL")
+                .is_none(),
+            "the file as planned takes the removal"
         );
-        has(
-            &preview.edits,
-            "env.ANTHROPIC_BASE_URL: https://api.example.com/anthropic -> (removed)",
+
+        let mut retuned = as_read;
+        retuned["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] = "user-retune-7f3a".into();
+        let err =
+            superai_config::executor::apply_to_value(&settings, &mut retuned, pin).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::OperationConflict { .. }),
+            "{err:?}"
         );
-        for line in [
-            "env.ANTHROPIC_DEFAULT_OPUS_MODEL: keeps model-b",
-            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL: keeps model-b",
-            "env.CLAUDE_CODE_SUBAGENT_MODEL: keeps user-pick",
-        ] {
-            has(&preview.edits, line);
-        }
+        let shown = err.to_string();
+        assert!(
+            !shown.contains("user-retune-7f3a") && !shown.contains("model-a"),
+            "the refusal tells values: {shown}"
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -6768,6 +7265,46 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// Inspect reads back what the render wrote: the provider by its endpoint,
+    /// found under `openai_compatible` where Zed nests it, with a compatible
+    /// verdict. An entry the catalog does not hold is reported under its name.
+    #[test]
+    fn zed_inspect_sees_the_provider_its_render_wrote() {
+        let dir = tmp_dir("zed-inspect");
+        let zed = zed();
+        let provider = zed_provider("list-prov");
+        let providers = std::slice::from_ref(&provider);
+        let instance = instance_in(&dir, "zed-acp", "inspect");
+        commit_add(&instance, &zed, &provider);
+        let report = inspect_effective_provider(&instance, &zed, providers).unwrap();
+        assert_eq!(
+            report.detected_provider,
+            Some(DetectedProvider {
+                id: Some("list-prov".to_owned()),
+                protocol: Some(Protocol::OpenAiChat),
+                endpoint: "https://api.example.com/v1".to_owned(),
+            })
+        );
+        assert!(
+            report.model_roles.is_empty(),
+            "the shape pins no default model: {:?}",
+            report.model_roles
+        );
+        assert_eq!(report.winning_layer.as_deref(), Some("zed/settings.json"));
+        assert_eq!(report.compatibility, CompatVerdict::Compatible);
+
+        seed_zed(&instance, SEEDED_ZED);
+        let report = inspect_effective_provider(&instance, &zed, providers).unwrap();
+        let found = report
+            .detected_provider
+            .expect("the nested entry is detected");
+        assert_eq!(found.id.as_deref(), Some("my-gateway"));
+        assert_eq!(found.protocol, None);
+        assert_eq!(found.endpoint, "https://other.example.com/v1");
+        assert_eq!(report.winning_layer.as_deref(), Some("zed/settings.json"));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     fn cline() -> crate::adapters::cline::ClineAdapter {
         crate::adapters::cline::ClineAdapter::new().unwrap()
     }
@@ -7208,8 +7745,8 @@ wire_api = "chat"
     }
 
     /// Removal takes the endpoint and model of the one openai-compatible
-    /// provider and nothing else: the key stays and the lines say so. With no
-    /// key in the file, no line claims one stays.
+    /// provider and nothing else: the key and the selected provider stay, and
+    /// the lines say so. With no key in the file, no line claims one stays.
     #[test]
     fn cline_removal_takes_the_endpoint_and_model_and_leaves_the_key() {
         let dir = tmp_dir("cline-removal");
@@ -7226,13 +7763,14 @@ wire_api = "chat"
             "openAiBaseUrl: http://localhost:4000/v1 -> (removed)",
             "openAiModelId: claude-sonnet-4-5 -> (removed)",
         ];
+        let selected = "apiProvider: keeps openai-compatible";
 
         let mut keyless = seeded.clone();
         keyless.as_object_mut().unwrap().remove("openAiApiKey");
         seed_cline(&instance, &keyless);
         let preview = preview_provider_change(&instance, &cline, &removal);
         assert!(preview.supported, "{preview:?}");
-        assert_eq!(preview.edits, removed);
+        assert_eq!(preview.edits, [removed[0], removed[1], selected]);
         assert_eq!(preview.redacted_fields, Vec::<String>::new());
 
         let providers = seed_cline(&instance, &seeded);
@@ -7243,7 +7781,10 @@ wire_api = "chat"
             "openAiApiKey: keeps [REDACTED len={}]",
             sentinel.chars().count()
         );
-        assert_eq!(preview.edits, [removed[0], removed[1], kept.as_str()]);
+        assert_eq!(
+            preview.edits,
+            [removed[0], removed[1], kept.as_str(), selected]
+        );
         assert_eq!(preview.redacted_fields, ["openAiApiKey"]);
         crate::abuse::assert_no_sentinel_in_debug(&preview, "the removal preview");
         let plan = plan_change(&instance, &cline, &removal, &cline.config_surfaces()).unwrap();

@@ -1037,7 +1037,8 @@ mod tests {
     }
 
     /// A catalog served only as messages gives the anthropic protocol on the base without
-    /// `/v1`, with no variant; `OpenCode` loads its anthropic package against that same base.
+    /// `/v1`, with no variant: Claude Code appends that itself, and `OpenCode`'s anthropic
+    /// package takes the same base with it, the root it sends `messages` from.
     #[test]
     fn a_catalog_served_only_as_messages_stays_on_the_messages_base() {
         let home = temp_dir_unique("provider-import-messages");
@@ -1090,9 +1091,36 @@ mod tests {
         assert_eq!(entry["npm"], "@ai-sdk/anthropic");
         let options = merged(&render, "provider.llmproxy-alpha.options").unwrap();
         assert_eq!(
-            options["baseURL"], base,
-            "the anthropic package appends /v1 itself"
+            options["baseURL"],
+            format!("{base}/v1"),
+            "the package appends /messages, so the gateway's `/v1` belongs in the base"
         );
+        drop(std::fs::remove_dir_all(&home));
+        drop(std::fs::remove_dir_all(&roots));
+    }
+
+    /// Codex speaks responses alone on current builds, and the definition carries a
+    /// responses endpoint beside its chat default: its entry goes on that wire, against the
+    /// `/v1` base.
+    #[test]
+    fn the_stored_definition_renders_for_codex_on_the_responses_wire() {
+        let home = temp_dir_unique("provider-import-codex");
+        let roots = temp_dir_unique("provider-import-codex-roots");
+        let (gateway, imported) = imported(&home, 1);
+        let provider = &imported.provider;
+        let codex = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(provider, None, &codex, &instance_in(&roots, "codex-cli"))
+        else {
+            panic!("codex-cli refused the definition");
+        };
+        let entry = merged(&render, "model_providers.llmproxy-alpha").unwrap();
+        assert_eq!(entry["wire_api"], "responses");
+        assert_eq!(
+            entry["base_url"],
+            format!("{}/providers/alpha/v1", gateway.origin)
+        );
+        assert_eq!(entry["env_key"], "LLMPROXY_ALPHA_KEY");
         drop(std::fs::remove_dir_all(&home));
         drop(std::fs::remove_dir_all(&roots));
     }
