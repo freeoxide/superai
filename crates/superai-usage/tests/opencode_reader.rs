@@ -383,6 +383,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn session_ids_past_the_1024_byte_cap_are_dropped_without_losing_events() {
+        let fixture = Fixture::new("session-id-cap");
+        let at_cap = "s".repeat(1024);
+        let over_cap = "x".repeat(1025);
+        fixture.session(&at_cap, None, BASE_MS);
+        fixture.session(&over_cap, None, BASE_MS);
+        fixture.message("m1", &at_cap, "assistant", BASE_MS + 1_000, NO_CACHE_USAGE);
+        fixture.message(
+            "m2",
+            &over_cap,
+            "assistant",
+            BASE_MS + 2_000,
+            NO_CACHE_USAGE,
+        );
+        let path = fixture.done();
+
+        let usage = scan_history(&path).unwrap_or_else(|e| panic!("scan: {e}"));
+        assert_eq!(usage.unscanned_records, 0);
+        assert_eq!(usage.events.len(), 2);
+        assert_eq!(usage.events[0].session_id.as_deref(), Some(at_cap.as_str()));
+        assert_eq!(
+            usage.events[1].session_id, None,
+            "a 1025-byte session id must be dropped rather than truncated"
+        );
+    }
+
     fn corrupt_pages_from(path: &std::path::Path, first_page: usize) {
         let mut bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let header = [

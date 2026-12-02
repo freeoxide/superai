@@ -7,7 +7,8 @@ this repo's code and fixtures parse), what auth material reading needs (kinds
 and locations, never values), the window strategy and reset semantics, the
 pricing source and units, and a verification date. superai's own code and
 fixtures are the authority; the CodexBar snapshot's per-provider docs are a
-starting index, not the source of record. All files verified 2026-10-13.
+starting index, not the source of record. Each file carries its own
+verification date.
 
 ## Local artifact readers
 
@@ -37,7 +38,13 @@ starting index, not the source of record. All files verified 2026-10-13.
 | MiniMax | [minimax.md](minimax.md) |
 | Mistral | [mistral.md](mistral.md) |
 | ClinePass | [clinepass.md](clinepass.md) |
+
+## Plan-usage pollers
+
+| Source | File |
+|---|---|
 | Codex plan usage | [codex-cli.md](codex-cli.md) |
+| Gemini plan usage | [gemini.md](gemini.md) |
 
 ## Rules every source here follows
 

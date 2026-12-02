@@ -13,7 +13,7 @@ mod tests {
     use thiserror as _;
     use ureq as _;
 
-    use superai_usage::cost::{CostError, ModelRates, RateTable, Usd};
+    use superai_usage::cost::{CostError, ModelRates, RateTable, Usd, normalize_model_id};
 
     const FLAT_CATALOG: &str = r#"{
   "anthropic": {
@@ -294,6 +294,109 @@ mod tests {
                 .lookup("anthropic", "claude-over-precise-tier")
                 .is_none(),
             "a tier rate past six fractional digits must skip the whole model"
+        );
+    }
+
+    #[test]
+    fn model_aliases_resolve_within_their_provider_without_colliding_across_models() {
+        assert_eq!(
+            normalize_model_id("claude-sonnet-4-5-20250929"),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            normalize_model_id("anthropic/Claude-Sonnet-4.5@20250929"),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(normalize_model_id("kimi-k3-1-pro-261024"), "kimi-k3-1-pro");
+        assert_eq!(normalize_model_id("kimi-k3.1-pro"), "kimi-k3-1-pro");
+        assert_eq!(
+            normalize_model_id("accounts/fireworks/models/deepseek-v3p1"),
+            "deepseek-v3-1"
+        );
+        // Variants, 4-digit releases, dashed dates, and invalid months stay distinct.
+        assert_ne!(
+            normalize_model_id("gpt-5.1-codex"),
+            normalize_model_id("gpt-5.1")
+        );
+        assert_ne!(
+            normalize_model_id("kimi-k3.1-pro-2610"),
+            normalize_model_id("kimi-k3.1-pro")
+        );
+        assert_ne!(
+            normalize_model_id("kimi-k3.1-pro-261324"),
+            normalize_model_id("kimi-k3.1-pro")
+        );
+        assert_ne!(
+            normalize_model_id("gpt-4o-2024-08-06"),
+            normalize_model_id("gpt-4o")
+        );
+
+        let bundled = RateTable::bundled().unwrap();
+        let sonnet = bundled.lookup("anthropic", "claude-sonnet-4-5").unwrap();
+        for alias in [
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4.5",
+            "claude_sonnet_4_5",
+            "anthropic/claude-sonnet-4-5@20250929",
+            "Claude Sonnet 4.5",
+        ] {
+            assert_eq!(
+                bundled.lookup("anthropic", alias),
+                Some(sonnet),
+                "alias `{alias}` must resolve to claude-sonnet-4-5"
+            );
+        }
+        let gpt = bundled.lookup("openai", "gpt-5.1").unwrap();
+        for alias in ["gpt-5-1", "openai/gpt-5.1-20260801", "GPT-5.1"] {
+            assert_eq!(
+                bundled.lookup("openai", alias),
+                Some(gpt),
+                "alias `{alias}` must resolve to gpt-5.1"
+            );
+        }
+        // Cross-provider isolation and distinct model variants stay unpriced.
+        assert!(
+            bundled
+                .lookup("openai", "claude-sonnet-4-5-20250929")
+                .is_none()
+        );
+        assert!(bundled.lookup("openai", "gpt-5.1-codex").is_none());
+        assert!(
+            bundled
+                .lookup("anthropic", "claude-sonnet-4-5:batch")
+                .is_none()
+        );
+        assert!(bundled.lookup("anthropic", "   ").is_none());
+
+        // Exact key wins when both an undated model and a dated snapshot carry distinct rates.
+        let mut custom = RateTable::bundled().unwrap();
+        custom.insert(
+            "anthropic",
+            "claude-sonnet-4-5-20250929",
+            ModelRates {
+                input: Usd::parse_rate_per_mtok("4").unwrap(),
+                output: Usd::parse_rate_per_mtok("20").unwrap(),
+                cache_read: None,
+                cache_write: None,
+                tiers: Vec::new(),
+            },
+        );
+        assert_eq!(
+            custom
+                .lookup("anthropic", "claude-sonnet-4-5-20250929")
+                .unwrap()
+                .input
+                .to_string(),
+            "4"
+        );
+        assert_eq!(
+            custom
+                .lookup("anthropic", "claude-sonnet-4-5-20251001")
+                .unwrap()
+                .input
+                .to_string(),
+            "3",
+            "canonical undated model must win over an unrelated dated snapshot"
         );
     }
 }

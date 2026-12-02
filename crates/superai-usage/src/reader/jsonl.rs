@@ -10,17 +10,14 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use super::{
-    CLAUDE_LINE_CAP, CODEX_LINE_CAP, PI_LINE_CAP, ScanOutcome, for_each_line, jsonl_files,
+    CLAUDE_LINE_CAP, CODEX_LINE_CAP, PI_LINE_CAP, ScanOutcome, for_each_line, identifier,
+    jsonl_files,
 };
 use crate::cost::UsageEvent;
 
 const ANTHROPIC: &str = "anthropic";
 const OPENAI: &str = "openai";
 const AMAZON_BEDROCK: &str = "amazon-bedrock";
-
-/// `CodexBar`'s identifier cap: longer model or session strings are refused
-/// whole, never truncated into a lookalike id.
-const MAX_IDENTIFIER_BYTES: usize = 1024;
 
 const PROFILE_REFUSAL: &str = "OMP_PROFILE/PI_PROFILE is not a valid profile name";
 const CONFIG_REFUSAL: &str = "PI_CONFIG_DIR must be a relative path inside HOME";
@@ -496,10 +493,6 @@ fn normalize_profile(value: Option<&str>) -> ProfileValue {
     } else {
         ProfileValue::Invalid
     }
-}
-
-fn identifier(text: &str) -> Option<&str> {
-    (!text.is_empty() && text.len() <= MAX_IDENTIFIER_BYTES).then_some(text)
 }
 
 fn parse_object(bytes: &[u8]) -> Option<Value> {

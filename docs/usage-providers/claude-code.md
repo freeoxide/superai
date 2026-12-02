@@ -1,8 +1,9 @@
 # Claude Code transcripts (usage source)
 
-Verified 2026-10-13 against this repo's reader
+Reader verified 2026-10-13 against this repo's reader
 (`crates/superai-usage/src/reader/jsonl.rs`, `scan_claude_transcripts`) and its
-fixtures (`crates/superai-usage/tests/fixtures/claude/`). The porting origin is
+fixtures (`crates/superai-usage/tests/fixtures/claude/`); session-id and
+pricing notes updated 2026-12-02. The porting origin is
 CodexBar's `ClaudeConfigPaths.costProjectsRoots` scanner; this repo's code is
 the authority. Harness background: [../harness-configs/claude-code.md](../harness-configs/claude-code.md).
 
@@ -87,8 +88,12 @@ Context-length tiers from models.dev apply when a request's prompt tokens
 threshold, pricing the whole request at the highest matching tier and using
 the base rate for any omitted token class. Every tier rate follows the same
 six-decimal exact-scale rule as base rates, so a model with an over-precise
-tier rate is skipped and surfaces as `missing_pricing`. No peak-hour pricing
-is applied.
+tier rate is skipped and surfaces as `missing_pricing`. Model-id lookups check
+exact keys first, then normalize within the same provider by lowercasing,
+stripping any vendor prefix, folding version separators (`.` or `p` between
+digits) and whitespace/underscores into `-`, and stripping trailing `YYYYMMDD`
+or `YYMMDD` snapshot dates so dated ids like `claude-sonnet-4-5-20250929` match
+`claude-sonnet-4-5`. No peak-hour pricing is applied.
 
 ## Upstream links
 

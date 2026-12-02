@@ -1,8 +1,8 @@
-//! API-key usage pollers (USG-09, subplan 15) under the PRV-07 probe
+//! API-key and plan-usage pollers (USG-09, subplan 15) under the PRV-07 probe
 //! discipline: every poll is one explicit, bounded, redacted request that
 //! returns; nothing here schedules or repeats itself. Response shapes are
 //! ported from the CodexBar snapshot's provider docs and fetchers, except
-//! the Codex plan shape, which comes from magpie.
+//! the Codex and Gemini plan shapes, which come from magpie.
 
 use std::fs::File;
 use std::io::Read;
@@ -595,6 +595,22 @@ pub fn clinepass_providers_path(
     }
 }
 
+fn same_regular_file(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if !after.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev() && before.ino() == after.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = before;
+        true
+    }
+}
+
 fn read_session_file(path: &Path, max_bytes: usize) -> Result<Option<String>, PollError> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(None);
@@ -608,11 +624,10 @@ fn read_session_file(path: &Path, max_bytes: usize) -> Result<Option<String>, Po
         });
     }
     let file = File::open(path).map_err(|_source| PollError::Transport { class: "io" })?;
-    if !file
+    let opened = file
         .metadata()
-        .map_err(|_source| PollError::Transport { class: "io" })?
-        .is_file()
-    {
+        .map_err(|_source| PollError::Transport { class: "io" })?;
+    if !same_regular_file(&meta, &opened) {
         return Err(PollError::Invalid {
             reason: format!("{} is not a regular file", path.display()),
         });
@@ -733,18 +748,6 @@ pub struct CodexPlanSession {
     account: PollSecret,
 }
 
-impl CodexPlanSession {
-    /// Access token sent as a bearer credential by [`poll_codex_plan`].
-    pub fn access(&self) -> &PollSecret {
-        &self.access
-    }
-
-    /// Account id sent in `chatgpt-account-id` by [`poll_codex_plan`].
-    pub fn account(&self) -> &PollSecret {
-        &self.account
-    }
-}
-
 /// Read the Codex sign-in, read-only, from `path`. Missing, unparsable,
 /// `auth_mode == "apikey"`, or token-less files yield `Ok(None)`; a
 /// non-regular file or an access token without `tokens.account_id` is refused.
@@ -831,12 +834,16 @@ fn codex_window(raw: Option<&Value>) -> Result<LaneReading, PollError> {
 
 /// Parse the `/backend-api/wham/usage` response: `rate_limit.primary_window`
 /// and `rate_limit.secondary_window` fill the primary and secondary lanes with
-/// raw `used_percent`, and `tertiary` stays unavailable.
+/// raw `used_percent`, and `tertiary` stays unavailable. An absent or null
+/// `rate_limit` yields an all-unavailable snapshot, matching magpie.
 pub fn parse_codex_usage(body: &str) -> Result<ProviderUsageSnapshot, PollError> {
     let root = root_object(body)?;
-    let rate_limit =
-        obj_field(&root, "rate_limit").ok_or_else(|| parse_err("rate_limit must be an object"))?;
     let mut snapshot = ProviderUsageSnapshot::empty("codex");
+    let rate_limit = match root.get("rate_limit") {
+        None | Some(Value::Null) => return Ok(snapshot),
+        Some(value) if value.is_object() => value,
+        Some(_) => return Err(parse_err("rate_limit must be an object or null")),
+    };
     snapshot.primary = codex_window(rate_limit.get("primary_window"))?;
     snapshot.secondary = codex_window(rate_limit.get("secondary_window"))?;
     Ok(snapshot)
@@ -851,10 +858,136 @@ pub fn poll_codex_plan(
     limits: &PollLimits,
 ) -> Result<ProviderUsageSnapshot, PollError> {
     let mut headers = bearer(&session.access)?;
-    require_secret(&session.account)?;
     headers.push(("chatgpt-account-id", session.account.expose().to_owned()));
     let body = dispatch(&PollRequest::get(endpoint, headers), limits)?;
     parse_codex_usage(&body)
+}
+
+/// Gemini CLI sign-in file path: `~/.gemini/oauth_creds.json`.
+pub fn gemini_creds_path(home: &Path) -> PathBuf {
+    home.join(".gemini").join("oauth_creds.json")
+}
+
+/// Access token and optional Google Cloud project id read from Gemini CLI's
+/// `oauth_creds.json`, kept inside [`PollSecret`] so no rendering reveals the
+/// token.
+#[derive(Debug, Clone)]
+pub struct GeminiPlanSession {
+    access: PollSecret,
+    project: Option<String>,
+}
+
+/// Read the Gemini CLI sign-in, read-only, from `path`. Missing, unparsable,
+/// or token-less files yield `Ok(None)`; a non-regular or oversized file is
+/// refused. Refresh tokens are ignored and never leave the file.
+pub fn gemini_session(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<GeminiPlanSession>, PollError> {
+    let Some(text) = read_session_file(path, max_bytes)? else {
+        return Ok(None);
+    };
+    Ok(parse_gemini_session(&text))
+}
+
+fn parse_gemini_session(text: &str) -> Option<GeminiPlanSession> {
+    let root = parse_json(text).ok()?;
+    if !root.is_object() {
+        return None;
+    }
+    let access = text_field(&root, "access_token")?;
+    let project = text_field(&root, "project").map(str::to_owned);
+    Some(GeminiPlanSession {
+        access: PollSecret::new(access),
+        project,
+    })
+}
+
+/// Parse the `v1internal:retrieveUserQuota` response: deduplicated non-vertex
+/// `buckets` with a `remainingFraction` fill `extras` (sorted by `modelId`),
+/// and the highest-used bucket fills `primary`; `secondary` and `tertiary`
+/// stay unavailable.
+pub fn parse_gemini_quota(body: &str) -> Result<ProviderUsageSnapshot, PollError> {
+    let root = root_object(body)?;
+    let buckets = root
+        .get("buckets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| parse_err("buckets must be an array"))?;
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut parsed: Vec<(String, f64, Option<Timestamp>)> = Vec::new();
+    for raw in buckets {
+        if !raw.is_object() {
+            return Err(parse_err("quota bucket must be an object"));
+        }
+        let model_id = match raw.get("modelId") {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(id)) => {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                trimmed
+            }
+            Some(_) => return Err(parse_err("bucket modelId must be a string")),
+        };
+        if model_id.ends_with("_vertex") || seen.contains(model_id) {
+            continue;
+        }
+        let remaining = match raw.get("remainingFraction") {
+            None | Some(Value::Null) => continue,
+            Some(_) => number_field(raw, "remainingFraction")
+                .ok_or_else(|| parse_err("remainingFraction must be a finite number"))?,
+        };
+        let resets_at = match raw.get("resetTime") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.trim().is_empty() => None,
+            Some(Value::String(text)) => Some(reset_instant(text)?),
+            Some(_) => return Err(parse_err("resetTime must be a timestamp or null")),
+        };
+        seen.insert(model_id.to_owned());
+        parsed.push((model_id.to_owned(), (1.0 - remaining) * 100.0, resets_at));
+    }
+    parsed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut snapshot = ProviderUsageSnapshot::empty("gemini");
+    let mut peak: Option<(f64, Option<Timestamp>)> = None;
+    for (model_id, used, resets_at) in parsed {
+        if peak.is_none_or(|(best, _)| used > best) {
+            peak = Some((used, resets_at));
+        }
+        snapshot.extras.push(NamedLane {
+            id: model_id.clone(),
+            title: model_id,
+            reading: lane(used, None, resets_at, None),
+        });
+    }
+    if let Some((used, resets_at)) = peak {
+        snapshot.primary = lane(used, None, resets_at, None);
+    }
+    Ok(snapshot)
+}
+
+/// Poll `endpoint` (the documented
+/// `https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` URL)
+/// with the access token from [`gemini_session`] and an optional Google Cloud
+/// project id override (falling back to any project recorded in the session).
+pub fn poll_gemini_plan(
+    endpoint: &str,
+    session: &GeminiPlanSession,
+    project: Option<&str>,
+    limits: &PollLimits,
+) -> Result<ProviderUsageSnapshot, PollError> {
+    let mut headers = bearer(&session.access)?;
+    headers.push(("Content-Type", "application/json".to_owned()));
+    let effective_project = project
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or(session.project.as_deref());
+    let payload = match effective_project {
+        Some(id) => serde_json::json!({ "project": id }).to_string(),
+        None => "{}".to_owned(),
+    };
+    let body = dispatch(&PollRequest::post(endpoint, headers, payload), limits)?;
+    parse_gemini_quota(&body)
 }
 
 /// Parse the `/user/balance` response: per-currency `balance_infos`; USD is
@@ -1691,5 +1824,33 @@ mod tests {
             );
         }
         assert!(format!("{secret:?}").contains("[REDACTED]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_regular_file_rejects_swapped_inodes_and_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "superai-poller-inode-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.json");
+        let second = dir.join("second.json");
+        std::fs::write(&first, b"{}").unwrap();
+        std::fs::write(&second, b"{}").unwrap();
+
+        let first_meta = std::fs::symlink_metadata(&first).unwrap();
+        let first_open = File::open(&first).unwrap().metadata().unwrap();
+        let second_open = File::open(&second).unwrap().metadata().unwrap();
+        let dir_meta = std::fs::metadata(&dir).unwrap();
+
+        assert!(same_regular_file(&first_meta, &first_open));
+        assert!(
+            !same_regular_file(&first_meta, &second_open),
+            "a swapped file with a different inode must fail the post-open identity check"
+        );
+        assert!(!same_regular_file(&first_meta, &dir_meta));
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

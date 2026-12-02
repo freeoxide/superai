@@ -942,4 +942,34 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![None, Some("sess-a"), Some("sess-b")]);
     }
+
+    #[test]
+    fn aliased_model_ids_resolve_to_the_same_rate_and_preserve_recorded_id() {
+        let usage = RecordedUsage {
+            events: vec![
+                event(
+                    ts_utc(2026, 10, 13, 9, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5",
+                    1_000_000,
+                    0,
+                ),
+                event(
+                    ts_utc(2026, 10, 13, 10, 0),
+                    "anthropic",
+                    "claude-sonnet-4-5-20250929",
+                    1_000_000,
+                    0,
+                ),
+            ],
+            unscanned_records: 0,
+        };
+        let report = total(&usage);
+        assert_eq!(report.total.spend, Spend::Exact(Usd::parse("6").unwrap()));
+        assert_eq!(report.models.len(), 2);
+        assert_eq!(report.models[0].model, "claude-sonnet-4-5");
+        assert_eq!(report.models[0].cost, Some(Usd::parse("3").unwrap()));
+        assert_eq!(report.models[1].model, "claude-sonnet-4-5-20250929");
+        assert_eq!(report.models[1].cost, Some(Usd::parse("3").unwrap()));
+    }
 }

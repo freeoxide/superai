@@ -13,12 +13,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use superai_usage::poller::{
-    CodexPlanSession, PollError, PollLimits, PollSecret, ProviderUsageSnapshot,
-    clinepass_providers_path, clinepass_session, codex_session, parse_clinepass_limits,
-    parse_codex_usage, parse_deepseek_balance, parse_factory_limits, parse_kilo_credits,
-    parse_minimax_remains, parse_mistral_credits, parse_openrouter_responses, parse_warp_graphql,
-    parse_zed_billing, poll_clinepass, poll_codex_plan, poll_warp, poll_zed,
-    validate_minimax_endpoint_override,
+    CodexPlanSession, GeminiPlanSession, PollError, PollLimits, PollSecret, ProviderUsageSnapshot,
+    clinepass_providers_path, clinepass_session, codex_session, gemini_creds_path, gemini_session,
+    parse_clinepass_limits, parse_codex_usage, parse_deepseek_balance, parse_factory_limits,
+    parse_gemini_quota, parse_kilo_credits, parse_minimax_remains, parse_mistral_credits,
+    parse_openrouter_responses, parse_warp_graphql, parse_zed_billing, poll_clinepass,
+    poll_codex_plan, poll_gemini_plan, poll_warp, poll_zed, validate_minimax_endpoint_override,
 };
 use superai_usage::window::LaneReading;
 
@@ -465,7 +465,19 @@ mod tests {
         assert!(close(used_percent_of(&snapshot.primary), 12.0));
         assert_eq!(snapshot.secondary, LaneReading::Unavailable);
 
+        for empty_limits in [
+            r#"{"plan_type": "free", "rate_limit": null}"#,
+            r#"{"plan_type": "free"}"#,
+        ] {
+            let snapshot = parse_codex_usage(empty_limits)
+                .unwrap_or_else(|e| panic!("absent/null rate_limit rejected: {e}"));
+            assert_eq!(snapshot.primary, LaneReading::Unavailable);
+            assert_eq!(snapshot.secondary, LaneReading::Unavailable);
+            assert_eq!(snapshot.tertiary, LaneReading::Unavailable);
+        }
+
         for malformed in [
+            r#"{"rate_limit": "bad"}"#,
             r#"{"rate_limit": {"primary_window": {}}}"#,
             r#"{"rate_limit": {"primary_window": "bad"}}"#,
             r#"{"rate_limit": {"secondary_window": {"used_percent": "bad"}}}"#,
@@ -485,6 +497,59 @@ mod tests {
     }
 
     #[test]
+    fn gemini_quota_maps_buckets_skips_vertex_and_deduplicates() {
+        let snapshot = parse_gemini_quota(&fixture("gemini-quota.json"))
+            .unwrap_or_else(|e| panic!("fixture rejected: {e}"));
+        assert_eq!(snapshot.provider, "gemini");
+        // Highest-used non-vertex bucket is gemini-2.5-pro (1 - 0.65 = 35%).
+        let LaneReading::Measured(primary) = &snapshot.primary else {
+            panic!("primary lane missing");
+        };
+        assert!(close(primary.used_percent, 35.0));
+        assert_eq!(primary.window_minutes, None);
+        assert_eq!(primary.resets_at, Some(instant("2026-10-14T00:00:00Z")));
+        assert_eq!(snapshot.secondary, LaneReading::Unavailable);
+        assert_eq!(snapshot.tertiary, LaneReading::Unavailable);
+        assert_eq!(snapshot.extras.len(), 2);
+        assert_eq!(snapshot.extras[0].id, "gemini-2.5-flash");
+        assert!(close(used_percent_of(&snapshot.extras[0].reading), 10.0));
+        assert_eq!(snapshot.extras[1].id, "gemini-2.5-pro");
+        assert!(close(used_percent_of(&snapshot.extras[1].reading), 35.0));
+
+        // Duplicate model ids keep the first measured bucket; null remainingFraction and empty buckets stay unavailable.
+        let dedup = r#"{"buckets": [
+            {"modelId": "gemini-2.5-pro", "remainingFraction": null},
+            {"modelId": "gemini-2.5-pro", "remainingFraction": 0.4, "resetTime": ""},
+            {"modelId": "gemini-2.5-pro", "remainingFraction": 0.9}
+        ]}"#;
+        let snapshot = parse_gemini_quota(dedup).unwrap_or_else(|e| panic!("dedup rejected: {e}"));
+        assert_eq!(snapshot.extras.len(), 1);
+        assert!(close(used_percent_of(&snapshot.extras[0].reading), 60.0));
+        assert!(close(used_percent_of(&snapshot.primary), 60.0));
+
+        let empty = parse_gemini_quota(r#"{"buckets": []}"#)
+            .unwrap_or_else(|e| panic!("empty buckets rejected: {e}"));
+        assert_eq!(empty.primary, LaneReading::Unavailable);
+        assert!(empty.extras.is_empty());
+
+        for malformed in [
+            r#"{"buckets": "bad"}"#,
+            r#"{"buckets": ["not-an-object"]}"#,
+            r#"{"buckets": [{"modelId": 123, "remainingFraction": 0.5}]}"#,
+            r#"{"buckets": [{"modelId": "gemini-2.5-pro", "remainingFraction": "half"}]}"#,
+            r#"{"buckets": [{"modelId": "gemini-2.5-pro", "remainingFraction": 0.5, "resetTime": "not-rfc3339"}]}"#,
+            r#"{"buckets": [{"modelId": "gemini-2.5-pro", "remainingFraction": 0.5, "resetTime": 12345}]}"#,
+        ] {
+            let error = parse_gemini_quota(malformed)
+                .expect_err(&format!("malformed gemini quota accepted: {malformed}"));
+            assert!(
+                matches!(error, PollError::Parse { .. }),
+                "{malformed}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn every_parser_refuses_garbage() {
         let garbage = ["", "[]", "null", "{", "\"text\"", "{\"oops\": 1}"];
         for body in garbage {
@@ -492,11 +557,11 @@ mod tests {
                 parse_clinepass_limits(body).is_err(),
                 "clinepass took {body:?}"
             );
-            assert!(parse_codex_usage(body).is_err(), "codex took {body:?}");
             assert!(
                 parse_deepseek_balance(body).is_err(),
                 "deepseek took {body:?}"
             );
+            assert!(parse_gemini_quota(body).is_err(), "gemini took {body:?}");
             assert!(
                 parse_openrouter_responses(body, None).is_err(),
                 "openrouter took {body:?}"
@@ -513,8 +578,20 @@ mod tests {
                 "mistral took {body:?}"
             );
         }
-        // Factory degrades to an all-unavailable snapshot when `limits` is
-        // absent, so its garbage bar is a malformed standard pool instead.
+        // Factory and Codex degrade to all-unavailable snapshots when their
+        // top-level limits object is absent, so their garbage bar tests
+        // non-objects and malformed inner windows.
+        for body in [
+            "",
+            "[]",
+            "null",
+            "{",
+            "\"text\"",
+            r#"{"rate_limit": "bad"}"#,
+            r#"{"rate_limit": {"primary_window": {}}}"#,
+        ] {
+            assert!(parse_codex_usage(body).is_err(), "codex took {body:?}");
+        }
         for body in [
             "",
             "[]",
@@ -1145,6 +1222,147 @@ mod tests {
     }
 
     #[test]
+    fn gemini_session_reads_token_read_only_and_guards_non_regular_files() {
+        let dir = temp_dir("gemini-session");
+        let expected_path = gemini_creds_path(&dir);
+        assert_eq!(expected_path, dir.join(".gemini").join("oauth_creds.json"));
+        std::fs::create_dir_all(expected_path.parent().expect("parent"))
+            .unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let original = fixture("gemini-oauth-creds.json");
+        std::fs::write(&expected_path, &original).unwrap_or_else(|e| panic!("write fixture: {e}"));
+
+        let session = gemini_session(&expected_path, 1_048_576)
+            .unwrap_or_else(|e| panic!("session read failed: {e}"))
+            .expect("session missing");
+        let debug = format!("{session:?}");
+        for sentinel in [
+            "gemini-access-token-sentinel-fake",
+            "gemini-refresh-token-sentinel-fake",
+        ] {
+            assert!(!debug.contains(sentinel), "leaked {sentinel} in {debug}");
+        }
+        assert_eq!(
+            std::fs::read(&expected_path).unwrap_or_else(|e| panic!("re-read: {e}")),
+            original.as_bytes(),
+            "session read mutated the file"
+        );
+
+        let scratch = dir.join("scratch.json");
+        for body in [
+            "{}",
+            r#"{"refresh_token": "only-refresh"}"#,
+            r#"{"access_token": "   "}"#,
+            "not json",
+            "[]",
+        ] {
+            std::fs::write(&scratch, body).unwrap_or_else(|e| panic!("rewrite: {e}"));
+            assert!(
+                gemini_session(&scratch, 1_048_576)
+                    .unwrap_or_else(|e| panic!("session read failed: {e}"))
+                    .is_none(),
+                "found a session in {body}"
+            );
+        }
+
+        std::fs::write(&scratch, "x".repeat(300)).unwrap_or_else(|e| panic!("write: {e}"));
+        let error = gemini_session(&scratch, 64).expect_err("oversized file must fail");
+        assert!(
+            matches!(error, PollError::Oversized { limit: 64 }),
+            "got {error:?}"
+        );
+        assert!(
+            gemini_session(&dir.join("missing.json"), 64)
+                .unwrap_or_else(|e| panic!("missing file errored: {e}"))
+                .is_none()
+        );
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo-creds.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap_or_else(|e| panic!("spawn mkfifo: {e}"));
+            assert!(status.success(), "mkfifo(1) must exist to run this test");
+            let error = gemini_session(&fifo, 64).expect_err("a FIFO must be refused");
+            assert!(matches!(error, PollError::Invalid { .. }), "got {error:?}");
+
+            let linked = dir.join("linked-creds.json");
+            std::os::unix::fs::symlink(&expected_path, &linked)
+                .unwrap_or_else(|e| panic!("symlink: {e}"));
+            let error = gemini_session(&linked, 1_048_576).expect_err("a symlink must be refused");
+            assert!(matches!(error, PollError::Invalid { .. }), "got {error:?}");
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn gemini_plan_poll_posts_project_with_bearer_and_surfaces_401() {
+        let dir = temp_dir("gemini-poll");
+        let path = dir.join("oauth_creds.json");
+        std::fs::write(&path, fixture("gemini-oauth-creds.json"))
+            .unwrap_or_else(|e| panic!("write fixture: {e}"));
+        let session = gemini_session(&path, 1_048_576)
+            .unwrap_or_else(|e| panic!("session read failed: {e}"))
+            .expect("session missing");
+
+        let served = serve_once(ok_json(&fixture("gemini-quota.json")));
+        let endpoint = served.endpoint.replace(
+            "/api/v1/users/me/plan/usage-limits",
+            "/v1internal:retrieveUserQuota",
+        );
+        let snapshot = poll_gemini_plan(&endpoint, &session, None, &limits())
+            .unwrap_or_else(|e| panic!("poll failed: {e}"));
+        assert_eq!(snapshot.provider, "gemini");
+        assert!(close(used_percent_of(&snapshot.primary), 35.0));
+        assert_eq!(snapshot.extras.len(), 2);
+
+        let request = served
+            .request
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server saw no request");
+        assert!(request.starts_with("POST /v1internal:retrieveUserQuota "));
+        let access_sentinel = "gemini-access-token-sentinel-fake";
+        assert_sentinel_only_in_header(
+            &request,
+            access_sentinel,
+            "authorization",
+            &format!("Bearer {access_sentinel}"),
+        );
+        assert!(
+            request.contains(r#"{"project":"gemini-project-fixture"}"#),
+            "project body missing: {request}"
+        );
+        assert!(!request.contains("gemini-refresh-token-sentinel-fake"));
+
+        // Explicit project override wins over the session's stored project.
+        let served = serve_once(ok_json(&fixture("gemini-quota.json")));
+        let endpoint = served.endpoint.replace(
+            "/api/v1/users/me/plan/usage-limits",
+            "/v1internal:retrieveUserQuota",
+        );
+        poll_gemini_plan(&endpoint, &session, Some("override-project"), &limits())
+            .unwrap_or_else(|e| panic!("poll with override failed: {e}"));
+        let request = served
+            .request
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server saw no override request");
+        assert!(
+            request.contains(r#"{"project":"override-project"}"#),
+            "override project missing: {request}"
+        );
+
+        let served = serve_once(http_response("401 Unauthorized", &[], "{}"));
+        let error = poll_gemini_plan(&served.endpoint, &session, None, &limits())
+            .expect_err("401 must fail");
+        assert!(
+            matches!(error, PollError::Auth { status: 401 }),
+            "got {error:?}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
     fn poller_source_carries_no_background_machinery() {
         let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/poller.rs"))
             .unwrap_or_else(|e| panic!("read poller source: {e}"));
@@ -1182,6 +1400,12 @@ mod tests {
             &CodexPlanSession,
             &PollLimits,
         ) -> Result<ProviderUsageSnapshot, PollError> = poll_codex_plan;
+        let _: fn(
+            &str,
+            &GeminiPlanSession,
+            Option<&str>,
+            &PollLimits,
+        ) -> Result<ProviderUsageSnapshot, PollError> = poll_gemini_plan;
         let _: fn(&str, &PollSecret, &PollLimits) -> Result<ProviderUsageSnapshot, PollError> =
             poll_warp;
     }

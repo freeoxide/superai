@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Row};
 
+use super::identifier;
 use crate::cost::{RecordedUsage, UsageEvent};
 
 /// Resolve the v2 history database per docs/harness-configs/opencode.md: a
@@ -70,8 +71,6 @@ pub enum OpenDbFailure {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
-
-const MAX_IDENTIFIER_BYTES: usize = 1024;
 
 // Mirrors opencode's own usage scan (packages/core/src/session/stats.ts at
 // v2.0.27); the CASE keeps malformed JSON a counted skip, not a query error.
@@ -182,7 +181,7 @@ fn row_event(row: &Row<'_>) -> Option<UsageEvent> {
     let model = text_cell(row, "model_id")?.to_owned();
     let session_id = text_cell(row, "session_id")
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= MAX_IDENTIFIER_BYTES)
+        .and_then(identifier)
         .map(str::to_owned);
     let input_tokens = zero_when_absent(token_cell(row, "tokens_input")?)?;
     let output = zero_when_absent(token_cell(row, "tokens_output")?)?;

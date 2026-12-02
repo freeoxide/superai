@@ -1,9 +1,10 @@
 # Codex CLI rollouts (usage source)
 
-Verified 2026-10-13 against this repo's reader
+Reader verified 2026-10-13 against this repo's reader
 (`crates/superai-usage/src/reader/jsonl.rs`, `scan_codex_rollouts`) and its
-fixtures (`crates/superai-usage/tests/fixtures/codex/`). The porting origin is
-CodexBar's `CostUsageScanner` (record cap at `CostUsageScanner.swift:4923`);
+fixtures (`crates/superai-usage/tests/fixtures/codex/`); plan-usage poller
+added 2026-12-02 against magpie's shape (not live-polled). The porting origin
+is CodexBar's `CostUsageScanner` (record cap at `CostUsageScanner.swift:4923`);
 this repo's code is the authority. Harness background:
 [../harness-configs/codex-cli.md](../harness-configs/codex-cli.md),
 [../harness-configs/oh-my-codex.md](../harness-configs/oh-my-codex.md).
@@ -70,7 +71,8 @@ an `account_id`.
 `poll_codex_plan` sends one GET to `https://chatgpt.com/backend-api/wham/usage`
 with `Authorization: Bearer` and `chatgpt-account-id`, then parses
 `rate_limit.primary_window` and `rate_limit.secondary_window` with
-`parse_codex_usage`. The response shape in
+`parse_codex_usage` (an absent or null `rate_limit` yields an all-unavailable
+snapshot, matching magpie). The response shape in
 `tests/fixtures/usage-providers/codex-usage.json` is assumed from magpie's
 parser; no live account was polled. The second endpoint in the registry row
 (`.../rate-limit-reset-credits`) remains registry data only.

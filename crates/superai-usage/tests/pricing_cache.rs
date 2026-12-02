@@ -186,7 +186,17 @@ mod tests {
 
         fs::write(
             cache.path(),
-            r#"{"schema_version": 1, "fetched_at": "2026-10-13T00:00:00Z", "rates": {}}"#,
+            r#"{"schema_version": 2, "fetched_at": "2026-10-13T00:00:00Z", "rates": {"providers": {}}}"#,
+        )
+        .unwrap();
+        assert!(
+            cache.load().is_some(),
+            "baseline schema 2 fixture must deserialize so version checks below are not vacuous"
+        );
+
+        fs::write(
+            cache.path(),
+            r#"{"schema_version": 1, "fetched_at": "2026-10-13T00:00:00Z", "rates": {"providers": {}}}"#,
         )
         .unwrap();
         assert!(
@@ -196,7 +206,7 @@ mod tests {
 
         fs::write(
             cache.path(),
-            r#"{"schema_version": 99, "fetched_at": "2026-10-13T00:00:00Z", "rates": {}}"#,
+            r#"{"schema_version": 99, "fetched_at": "2026-10-13T00:00:00Z", "rates": {"providers": {}}}"#,
         )
         .unwrap();
         assert!(cache.load().is_none());

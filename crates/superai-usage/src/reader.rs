@@ -49,6 +49,14 @@ impl ScanOutcome {
     }
 }
 
+/// `CodexBar`'s identifier cap: longer model or session strings are refused
+/// whole, never truncated into a lookalike id.
+pub(crate) const MAX_IDENTIFIER_BYTES: usize = 1024;
+
+pub(crate) fn identifier(text: &str) -> Option<&str> {
+    (!text.is_empty() && text.len() <= MAX_IDENTIFIER_BYTES).then_some(text)
+}
+
 /// Record caps, one per surface, each matching its `CodexBar` scanner
 /// (claude 512 KiB, codex 256 KiB, pi 16 MiB); a longer record is skipped
 /// whole so a hostile file cannot exhaust memory.

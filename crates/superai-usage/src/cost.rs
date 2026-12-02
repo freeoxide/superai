@@ -381,10 +381,117 @@ const BUNDLED_RATES: &[BundledRate] = &[
     },
 ];
 
+/// Canonical spelling for model-id alias matching within a provider:
+/// lowercased, vendor prefix stripped, whitespace/underscore/dash runs folded
+/// to one `-`, version `.` or `p` between digits folded to `-`, and trailing
+/// `YYYYMMDD` (2000+) or `YYMMDD` (2023..=2039) snapshot dates stripped.
+pub fn normalize_model_id(id: &str) -> String {
+    let lowered = id.trim().to_lowercase();
+    let unprefixed = match lowered.rsplit_once('/') {
+        Some((_, tail)) => tail,
+        None => lowered.as_str(),
+    };
+    let mut collapsed = String::with_capacity(unprefixed.len());
+    let mut pending_dash = false;
+    for ch in unprefixed.chars() {
+        if ch == '-' || ch == '_' || ch.is_whitespace() {
+            if !collapsed.is_empty() {
+                pending_dash = true;
+            }
+            continue;
+        }
+        if pending_dash {
+            collapsed.push('-');
+            pending_dash = false;
+        }
+        collapsed.push(ch);
+    }
+    let mut chars: Vec<char> = collapsed.chars().collect();
+    for i in 1..chars.len().saturating_sub(1) {
+        let is_sep = matches!(chars.get(i), Some('.' | 'p'));
+        let prev_digit = chars.get(i - 1).is_some_and(char::is_ascii_digit);
+        let next_digit = chars.get(i + 1).is_some_and(char::is_ascii_digit);
+        if is_sep
+            && prev_digit
+            && next_digit
+            && let Some(slot) = chars.get_mut(i)
+        {
+            *slot = '-';
+        }
+    }
+    let normalized: String = chars.into_iter().collect();
+    if let Some(pos) = normalized.rfind(['-', '@'])
+        && pos > 0
+        && let Some(tail) = normalized.get(pos + 1..)
+        && is_snapshot_date(tail)
+        && let Some(head) = normalized.get(..pos)
+    {
+        return head.to_owned();
+    }
+    normalized
+}
+
+fn two_digits(text: &str) -> Option<u8> {
+    if text.len() != 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn is_snapshot_date(tail: &str) -> bool {
+    if !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match tail.len() {
+        8 => {
+            tail.starts_with("20")
+                && tail
+                    .get(4..6)
+                    .and_then(two_digits)
+                    .is_some_and(|m| (1..=12).contains(&m))
+                && tail
+                    .get(6..8)
+                    .and_then(two_digits)
+                    .is_some_and(|d| (1..=31).contains(&d))
+        }
+        6 => {
+            tail.get(0..2)
+                .and_then(two_digits)
+                .is_some_and(|y| (23..=39).contains(&y))
+                && tail
+                    .get(2..4)
+                    .and_then(two_digits)
+                    .is_some_and(|m| (1..=12).contains(&m))
+                && tail
+                    .get(4..6)
+                    .and_then(two_digits)
+                    .is_some_and(|d| (1..=31).contains(&d))
+        }
+        _ => false,
+    }
+}
+
 impl RateTable {
-    /// Rates for one provider/model pair, when priced.
+    /// Rates for one provider/model pair, when priced. Exact model ids win
+    /// first; otherwise another spelling within the same provider matches
+    /// through [`normalize_model_id`].
     pub fn lookup(&self, provider: &str, model: &str) -> Option<&ModelRates> {
-        self.providers.get(provider)?.get(model)
+        let models = self.providers.get(provider)?;
+        if let Some(rates) = models.get(model) {
+            return Some(rates);
+        }
+        let normalized = normalize_model_id(model);
+        if normalized.is_empty() {
+            return None;
+        }
+        if let Some(rates) = models.get(&normalized) {
+            return Some(rates);
+        }
+        models
+            .iter()
+            .filter(|(key, _)| normalize_model_id(key) == normalized)
+            .min_by_key(|(key, _)| (key.len(), key.as_str()))
+            .map(|(_, rates)| rates)
     }
 
     /// Insert or replace one model's rates.

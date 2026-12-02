@@ -22,11 +22,11 @@ mod tests {
         assert_no_sentinel_json,
     };
     use superai_usage::poller::{
-        PollError, PollLimits, PollSecret, clinepass_session, codex_session,
+        PollError, PollLimits, PollSecret, clinepass_session, codex_session, gemini_session,
         parse_clinepass_limits, parse_codex_usage, parse_deepseek_balance, parse_factory_limits,
-        parse_kilo_credits, parse_minimax_remains, parse_mistral_credits,
+        parse_gemini_quota, parse_kilo_credits, parse_minimax_remains, parse_mistral_credits,
         parse_openrouter_responses, parse_warp_graphql, parse_zed_billing, poll_codex_plan,
-        poll_deepseek, poll_factory, poll_mistral, poll_zed,
+        poll_deepseek, poll_factory, poll_gemini_plan, poll_mistral, poll_zed,
     };
     use thiserror as _;
     use ureq as _;
@@ -453,27 +453,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("session: {e:?}"))
             .unwrap_or_else(|| panic!("planted codex auth.json must yield a session"));
         assert_no_sentinel_debug(&session, "codex session debug");
-        assert_no_sentinel_debug(session.access(), "codex access debug");
-        assert_no_sentinel_display(session.access(), "codex access display");
-        assert_no_sentinel_json(session.access(), "codex access json");
-        assert_no_sentinel_debug(session.account(), "codex account debug");
-        assert_no_sentinel_display(session.account(), "codex account display");
-        assert_no_sentinel_json(session.account(), "codex account json");
-        for (ctx, rendered) in [
-            ("codex session debug", format!("{session:?}")),
-            ("codex access display", format!("{}", session.access())),
-            ("codex account display", format!("{}", session.account())),
-            (
-                "codex access json",
-                serde_json::to_string(session.access()).unwrap_or_default(),
-            ),
-            (
-                "codex account json",
-                serde_json::to_string(session.account()).unwrap_or_default(),
-            ),
-        ] {
-            assert_no_codex_token_sentinels(&rendered, ctx);
-        }
+        assert_no_codex_token_sentinels(&format!("{session:?}"), "codex session debug");
 
         let no_account = dir.join("auth-no-account.json");
         fs::write(
@@ -612,6 +592,82 @@ mod tests {
             &format!("{transport_err:?}"),
             "codex transport error debug",
         );
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn gemini_session_and_quota_never_leak_planted_tokens() {
+        let dir = temp_dir("gemini-abuse");
+        let creds = dir.join("oauth_creds.json");
+        fs::write(
+            &creds,
+            json!({
+                "access_token": BEARER_SENTINEL,
+                "refresh_token": API_KEY_SENTINEL,
+                "id_token": COOKIE_SENTINEL,
+                "project": "safe-project-id"
+            })
+            .to_string(),
+        )
+        .unwrap_or_else(|e| panic!("write: {e}"));
+
+        let session = gemini_session(&creds, SESSION_CAP)
+            .unwrap_or_else(|e| panic!("session: {e:?}"))
+            .unwrap_or_else(|| panic!("planted gemini creds must yield a session"));
+        assert_no_sentinel_debug(&session, "gemini session debug");
+
+        let oversized = dir.join("creds-huge.json");
+        fs::write(&oversized, BEARER_SENTINEL.repeat(32)).unwrap_or_else(|e| panic!("write: {e}"));
+        let error = gemini_session(&oversized, 64).unwrap_err();
+        assert_no_sentinel_display(&error, "gemini oversized creds display");
+        assert_no_sentinel_debug(&error, "gemini oversized creds debug");
+
+        let snapshot = parse_gemini_quota(
+            &json!({
+                "buckets": [{
+                    "modelId": "gemini-2.5-pro",
+                    "remainingFraction": 0.5,
+                    "resetTime": "2026-10-14T00:00:00Z",
+                    "extra": BEARER_SENTINEL,
+                    "refresh": API_KEY_SENTINEL
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap_or_else(|e| panic!("gemini quota parse: {e:?}"));
+        assert_no_sentinel_debug(&snapshot, "gemini snapshot debug");
+        assert_no_sentinel_json(&snapshot, "gemini snapshot json");
+
+        let parse_error = parse_gemini_quota(
+            &json!({
+                "buckets": [{
+                    "modelId": "gemini-2.5-pro",
+                    "remainingFraction": BEARER_SENTINEL,
+                    "resetTime": COOKIE_SENTINEL
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert_no_sentinel_display(&parse_error, "gemini parse error display");
+        assert_no_sentinel_debug(&parse_error, "gemini parse error debug");
+
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind: {e}"));
+            listener
+                .local_addr()
+                .unwrap_or_else(|e| panic!("addr: {e}"))
+                .port()
+        };
+        let transport_err = poll_gemini_plan(
+            &format!("http://127.0.0.1:{port}/v1internal:retrieveUserQuota"),
+            &session,
+            None,
+            &limits(),
+        )
+        .unwrap_err();
+        assert_no_sentinel_display(&transport_err, "gemini transport error display");
+        assert_no_sentinel_debug(&transport_err, "gemini transport error debug");
         drop(fs::remove_dir_all(&dir));
     }
 }

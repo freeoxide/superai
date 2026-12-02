@@ -1093,6 +1093,20 @@ fn render_show(report: &ShowReport) -> String {
     crate::finish_lines(lines)
 }
 
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn render_cost(report: &CostReport) -> String {
     let mut lines = vec![format!(
         "period: {}; range: {} to {}; zone: {}",
@@ -1116,8 +1130,8 @@ fn render_cost(report: &CostReport) -> String {
         for model in &row.models {
             lines.push(format!(
                 "  {}/{}: in {} out {} events {} cost {}",
-                model.provider,
-                model.model,
+                sanitize_terminal_text(&model.provider),
+                sanitize_terminal_text(&model.model),
                 model.input_tokens,
                 model.output_tokens,
                 model.events,
@@ -1125,9 +1139,12 @@ fn render_cost(report: &CostReport) -> String {
             ));
         }
         for session in row.sessions.iter().take(TEXT_SESSION_LIMIT) {
+            let session_label = session
+                .session_id
+                .as_deref()
+                .map_or_else(|| "unknown".to_owned(), sanitize_terminal_text);
             lines.push(format!(
-                "  session {}: in {} out {} events {} cost {} last {}",
-                session.session_id.as_deref().unwrap_or("unknown"),
+                "  session {session_label}: in {} out {} events {} cost {} last {}",
                 session.input_tokens,
                 session.output_tokens,
                 session.events,
@@ -1148,7 +1165,12 @@ fn spend_lines(spend: &SpendView, coverage: &CoverageView) -> Vec<String> {
     let amount = match (spend.state, spend.usd.as_deref()) {
         ("exact", Some(amount)) => format!("${amount}"),
         ("zero", _) => "0".to_owned(),
-        _ => spend.missing_pricing.join(", "),
+        _ => spend
+            .missing_pricing
+            .iter()
+            .map(|entry| sanitize_terminal_text(entry))
+            .collect::<Vec<_>>()
+            .join(", "),
     };
     let mut lines = vec![format!(
         "  cost: {amount} ({}); coverage: {}",
@@ -1766,5 +1788,57 @@ mod tests {
         assert!(!text.contains("  session s-02:"), "{text}");
         assert!(!text.contains("  session s-01:"), "{text}");
         assert!(text.contains("  2 more sessions"), "{text}");
+    }
+
+    #[test]
+    fn cost_text_escapes_control_characters_in_transcript_identifiers() {
+        let home = temp_home("cost-control-chars");
+        let corpus = home
+            .join(".claude")
+            .join("projects")
+            .join("p")
+            .join("hostile.jsonl");
+        fs::create_dir_all(corpus.parent().unwrap_or_else(|| panic!("parent")))
+            .unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let line = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-10-13T09:00:00Z",
+            "sessionId": "evil\u{001b}[31mRED\u{001b}[0m\n  cost: $0 (exact); coverage: complete",
+            "requestId": "req-1",
+            "message": {
+                "id": "msg-1",
+                "model": "unknown\u{001b}[32m-model\nforged",
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 10, "output_tokens": 5 }
+            }
+        });
+        fs::write(&corpus, format!("{line}\n")).unwrap_or_else(|e| panic!("corpus: {e}"));
+        let env = UsageEnv {
+            home,
+            ..UsageEnv::default()
+        };
+
+        let report = build_cost(
+            &env,
+            &[Family::Claude],
+            PeriodSel::All,
+            ts("2026-10-13T12:00:00Z"),
+            &TimeZone::UTC,
+        )
+        .unwrap_or_else(|e| panic!("build: {e}"));
+
+        let text = render_cost(&report);
+        for out_line in text.lines() {
+            assert!(
+                !out_line.chars().any(char::is_control),
+                "control byte escaped into terminal line: {out_line:?}"
+            );
+            assert!(
+                !out_line.starts_with("  cost: $0 (exact)"),
+                "newline forged a cost line: {text}"
+            );
+        }
+        assert!(text.contains(r"\u{1b}[31mRED"), "{text}");
+        assert!(text.contains(r"\u{1b}[32m-model\nforged"), "{text}");
     }
 }
