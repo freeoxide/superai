@@ -863,6 +863,7 @@ mod tests {
             version_source: String::new(),
             constraints: PlatformConstraints::default(),
             detect: DetectHints::default(),
+            self_update: None,
             requires_admin: false,
             checksum: None,
             conflicts: Vec::new(),

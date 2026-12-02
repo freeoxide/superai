@@ -822,12 +822,31 @@ pub struct CompatImpact {
     pub reason: String,
 }
 
+/// How an update reaches the binary (PKG-07): through the package manager
+/// proven to have installed it, or through the vendor's own updater in the
+/// installed binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateRoute {
+    /// A package manager method; `UpdatePlan::method` names it.
+    #[default]
+    Method,
+    /// The vendor's updater, run as the installed binary at
+    /// `UpdatePlan::current_path`; no receipt names the install, so none is
+    /// written.
+    VendorUpdater,
+}
+
 /// Update plan preview (PKG-07).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatePlan {
     /// Harness being updated.
     pub harness: String,
-    /// Method that will be used (native to current install).
+    /// Route the update takes.
+    #[serde(default)]
+    pub route: UpdateRoute,
+    /// Method that will be used (native to current install). With the
+    /// vendor route this is a catalog method used as a reference label.
     pub method: InstallMethodKind,
     /// Official package name.
     pub package_name: String,
@@ -999,33 +1018,94 @@ pub fn plan_update(
         kind: "detect".to_owned(),
         reason: format!("`{harness}` is not installed: detection found no executable to update"),
     })?;
-    let (method, _) = require_provenance(entry, home, harness, best, "update")?;
     let (current_version, current_path) = (best.version.clone(), Some(best.path.clone()));
 
-    let method_entry = entry
-        .methods
-        .iter()
-        .find(|m| m.kind == method)
-        .ok_or_else(|| CoreError::Validation {
-            field: "method".to_owned(),
-            reason: format!("method `{method}` not in catalog for `{harness}`"),
-        })?;
-    let command_preview = match method {
-        InstallMethodKind::Npm
-        | InstallMethodKind::Homebrew
-        | InstallMethodKind::HomebrewCask
-        | InstallMethodKind::Cargo
-        | InstallMethodKind::Pipx
-        | InstallMethodKind::Uv => crate::toride_bridge::preview_update(entry, &method)?,
-        InstallMethodKind::Mise => CommandTokens {
-            executable: "mise".to_owned(),
-            args: vec!["upgrade".to_owned(), method_entry.package_name.clone()],
-        },
-        InstallMethodKind::Direct | InstallMethodKind::External => CommandTokens {
-            executable: "open".to_owned(),
-            args: vec![entry.docs.clone()],
-        },
-    };
+    let (route, method, method_entry, command_preview) =
+        match resolve_provenance(entry, home, harness, best)? {
+            Provenance::Method { method, .. } => {
+                let method_entry =
+                    entry
+                        .methods
+                        .iter()
+                        .find(|m| m.kind == method)
+                        .ok_or_else(|| CoreError::Validation {
+                            field: "method".to_owned(),
+                            reason: format!("method `{method}` not in catalog for `{harness}`"),
+                        })?;
+                let preview = match method {
+                    InstallMethodKind::Npm
+                    | InstallMethodKind::Homebrew
+                    | InstallMethodKind::HomebrewCask
+                    | InstallMethodKind::Cargo
+                    | InstallMethodKind::Pipx
+                    | InstallMethodKind::Uv => {
+                        crate::toride_bridge::preview_update(entry, &method)?
+                    }
+                    InstallMethodKind::Mise => CommandTokens {
+                        executable: "mise".to_owned(),
+                        args: vec!["upgrade".to_owned(), method_entry.package_name.clone()],
+                    },
+                    InstallMethodKind::Direct | InstallMethodKind::External => CommandTokens {
+                        executable: "open".to_owned(),
+                        args: vec![entry.docs.clone()],
+                    },
+                };
+                (UpdateRoute::Method, method, method_entry, preview)
+            }
+            Provenance::VendorUpdater { self_update } => {
+                // Only the detection's own path is ever run, and only absolute.
+                if !best.path.is_absolute() {
+                    return Err(CoreError::InstallProvenanceUnknown {
+                        harness: harness.as_str().to_owned(),
+                        path: Some(best.path.clone()),
+                        reason: format!(
+                            "found by `{}` at a relative path, so the vendor updater cannot \
+                             be run by absolute path",
+                            best.source
+                        ),
+                        instructions: format!(
+                            "update it the way it was installed, see {}",
+                            entry.docs
+                        ),
+                    });
+                }
+                let method_entry = entry
+                    .methods
+                    .iter()
+                    .find(|m| {
+                        !matches!(
+                            m.kind,
+                            InstallMethodKind::Direct | InstallMethodKind::External
+                        )
+                    })
+                    .or_else(|| entry.methods.first())
+                    .ok_or_else(|| CoreError::Validation {
+                        field: "methods".to_owned(),
+                        reason: format!("`{harness}` declares no install method"),
+                    })?;
+                (
+                    UpdateRoute::VendorUpdater,
+                    method_entry.kind.clone(),
+                    method_entry,
+                    CommandTokens {
+                        executable: best.path.to_string_lossy().into_owned(),
+                        args: self_update.args,
+                    },
+                )
+            }
+            Provenance::None => {
+                return Err(CoreError::InstallProvenanceUnknown {
+                    harness: harness.as_str().to_owned(),
+                    path: Some(best.path.clone()),
+                    reason: format!(
+                        "found by `{}` and no install receipt names it, so no package manager \
+                         may update it",
+                        best.source
+                    ),
+                    instructions: format!("update it the way it was installed, see {}", entry.docs),
+                });
+            }
+        };
     command_preview.validate()?;
 
     let available_version =
@@ -1036,26 +1116,40 @@ pub fn plan_update(
     let support_note = catalog_entry.map_or("unknown harness".to_owned(), |e| {
         format!("{} support: {}", e.display_name, e.support)
     });
-    let (cur_compat, new_compat, reason) = if let Some(avail) = available_version.as_deref() {
-        update_compat_for_versions(current_version.as_deref(), avail)
-    } else {
+    // The vendor route takes the registry's answer as a reference only: the
+    // vendor publishes minutes apart from the registry, and its updater
+    // alone decides the target, so that answer never blocks the update.
+    let vendor_reference = |unknown: &str| {
         (
-            false,
-            false,
-            "available version unknown, cannot assess compat".to_owned(),
+            true,
+            true,
+            format!("vendor updater picks the target; registry says {unknown}"),
         )
     };
+    let compat = |unknown: &str| match available_version.as_deref() {
+        Some(avail) if route == UpdateRoute::Method => {
+            update_compat_for_versions(current_version.as_deref(), avail)
+        }
+        Some(avail) => {
+            let (_, _, reference) = update_compat_for_versions(current_version.as_deref(), avail);
+            (
+                true,
+                true,
+                format!("vendor updater picks the target; registry says {reference}"),
+            )
+        }
+        None if route == UpdateRoute::VendorUpdater => vendor_reference("nothing"),
+        None => (false, false, unknown.to_owned()),
+    };
+    let (cur_compat, new_compat, reason) =
+        compat("available version unknown, cannot assess compat");
     if let Some(reg) = registry {
         for inst in reg.instances() {
             if inst.harness.as_str() != harness.as_str() {
                 continue;
             }
             let inst_name = inst.name.as_str().to_owned();
-            let (_c, n, r) = if let Some(avail) = available_version.as_deref() {
-                update_compat_for_versions(current_version.as_deref(), avail)
-            } else {
-                (false, false, "available version unknown".to_owned())
-            };
+            let (_c, n, r) = compat("available version unknown");
             compat_impacts.push(CompatImpact {
                 instance: inst_name,
                 harness: harness.as_str().to_owned(),
@@ -1096,6 +1190,7 @@ pub fn plan_update(
 
     Ok(UpdatePlan {
         harness: harness.as_str().to_owned(),
+        route,
         method,
         package_name: method_entry.package_name.clone(),
         current_version,
@@ -1133,13 +1228,19 @@ enum Provenance {
         method: InstallMethodKind,
         receipt: Option<InstallReceipt>,
     },
+    /// No manager is proven, but the binary sits where the vendor's own
+    /// installer puts it, so the vendor's updater may run. Never a receipt.
+    VendorUpdater {
+        self_update: crate::install_catalog::SelfUpdate,
+    },
     /// No manager is proven, so none may touch the binary.
     None,
 }
 
-/// A manager listing outranks the receipt, the receipt outranks guessing;
-/// the listing counts whether it found the binary or was folded into the hit.
+/// A manager listing outranks the receipt, the receipt outranks the path
+/// shape, and the shape is only a guess: it never overrides either proof.
 fn resolve_provenance(
+    entry: &InstallCatalogEntry,
     home: &Path,
     harness: &HarnessId,
     detection: &Detection,
@@ -1149,15 +1250,22 @@ fn resolve_provenance(
     let by_listing = std::iter::once(&detection.source)
         .chain(detection.also_found_by.iter())
         .find_map(detection_source_to_method);
-    let method = by_listing.or(by_receipt);
-    Ok(match method {
+    Ok(match by_listing.or(by_receipt) {
         Some(method) => Provenance::Method { method, receipt },
-        None => Provenance::None,
+        None => match crate::install_catalog::self_update_for_path(entry, &detection.path)
+            .filter(|self_update| self_update.executable == detection.executable)
+        {
+            Some(self_update) => Provenance::VendorUpdater {
+                self_update: self_update.clone(),
+            },
+            None => Provenance::None,
+        },
     })
 }
 
 /// How `detection` was installed, or the typed refusal that says to `verb`
-/// the harness the way it was installed.
+/// the harness the way it was installed. A vendor updater is no method, so
+/// it never lets a package manager at the binary.
 fn require_provenance(
     entry: &InstallCatalogEntry,
     home: &Path,
@@ -1165,9 +1273,9 @@ fn require_provenance(
     detection: &Detection,
     verb: &str,
 ) -> Result<(InstallMethodKind, Option<InstallReceipt>), CoreError> {
-    match resolve_provenance(home, harness, detection)? {
-        Provenance::Method { method, receipt } => Ok((method, receipt)),
-        Provenance::None => Err(CoreError::InstallProvenanceUnknown {
+    let proven = resolve_provenance(entry, home, harness, detection)?;
+    let Provenance::Method { method, receipt } = proven else {
+        return Err(CoreError::InstallProvenanceUnknown {
             harness: harness.as_str().to_owned(),
             path: Some(detection.path.clone()),
             reason: format!(
@@ -1176,8 +1284,9 @@ fn require_provenance(
                 detection.source
             ),
             instructions: format!("{verb} it the way it was installed, see {}", entry.docs),
-        }),
-    }
+        });
+    };
+    Ok((method, receipt))
 }
 
 /// What an executed update did (PKG-07).
@@ -1261,6 +1370,22 @@ pub fn execute_update_with_runner(
             }),
         });
     }
+    plan.command_preview.validate()?;
+    let harness_id = HarnessId::new(&plan.harness).map_err(|e| CoreError::Validation {
+        field: "harness".to_owned(),
+        reason: format!("invalid harness id: {e}"),
+    })?;
+    let catalog = InstallCatalog::embedded()?;
+    let entry = catalog
+        .get(&harness_id)
+        .ok_or_else(|| CoreError::Validation {
+            field: "harness".to_owned(),
+            reason: format!("harness `{harness_id}` not in install catalog"),
+        })?;
+    let from = detected_version(entry, detect_opts);
+    if plan.route == UpdateRoute::VendorUpdater {
+        return execute_vendor_update(plan, entry, from, detect_opts, redact, runner);
+    }
     // PKG-10: external/manual methods are a typed state, not a fake `echo`
     // command the executor could trip over.
     if matches!(
@@ -1275,19 +1400,6 @@ pub fn execute_update_with_runner(
             ),
         });
     }
-    plan.command_preview.validate()?;
-    let harness_id = HarnessId::new(&plan.harness).map_err(|e| CoreError::Validation {
-        field: "harness".to_owned(),
-        reason: format!("invalid harness id: {e}"),
-    })?;
-    let catalog = InstallCatalog::embedded()?;
-    let entry = catalog
-        .get(&harness_id)
-        .ok_or_else(|| CoreError::Validation {
-            field: "harness".to_owned(),
-            reason: format!("harness `{harness_id}` not in install catalog"),
-        })?;
-    let from = detected_version(entry, detect_opts);
     // A bare version is a caret requirement, the same predicate install
     // uses: an install it admits is already current.
     if let (Some(available), Some(current)) = (plan.available_version.as_deref(), from.as_deref())
@@ -1323,6 +1435,126 @@ pub fn execute_update_with_runner(
     }
     let to = verify_post_update(plan, entry, detect_opts)?;
     Ok(UpdateOutcome::Updated { from, to })
+}
+
+/// The vendor-updater route: the installed binary, by absolute path, under
+/// the process rules, with no receipt written. The post-check re-reads the
+/// binary: equal is already current, lower is a downgrade, and an unreadable
+/// version is a failure. The registry's answer is not required here.
+fn execute_vendor_update(
+    plan: &UpdatePlan,
+    entry: &InstallCatalogEntry,
+    from: Option<String>,
+    detect_opts: &DetectOptions,
+    redact: bool,
+    runner: &dyn ProcessRunner,
+) -> Result<UpdateOutcome, CoreError> {
+    // Only the detected binary may run: absolute, and the one the catalog
+    // says self-updates. A plan is data, so this is re-proved here.
+    let target = plan.current_path.as_deref().filter(|p| p.is_absolute());
+    let Some(target) = target else {
+        return Err(CoreError::InstallProvenanceUnknown {
+            harness: plan.harness.clone(),
+            path: plan.current_path.clone(),
+            reason: "the vendor updater runs only the detected binary by absolute path".to_owned(),
+            instructions: format!("update it the way it was installed, see {}", plan.docs),
+        });
+    };
+    if plan.command_preview.executable != target.to_string_lossy() {
+        return Err(CoreError::Validation {
+            field: "update".to_owned(),
+            reason: "vendor update must run the detected binary itself".to_owned(),
+        });
+    }
+    let Some(self_update) = crate::install_catalog::self_update_for_path(entry, target) else {
+        return Err(CoreError::InstallProvenanceUnknown {
+            harness: plan.harness.clone(),
+            path: plan.current_path.clone(),
+            reason: format!(
+                "{} does not sit where `{}`'s own installer puts it",
+                target.display(),
+                entry.harness
+            ),
+            instructions: format!("update it the way it was installed, see {}", plan.docs),
+        });
+    };
+    if plan.command_preview.args != self_update.args {
+        return Err(CoreError::Validation {
+            field: "update".to_owned(),
+            reason: "vendor update arguments must be the catalog's".to_owned(),
+        });
+    }
+    let out = runner.run(
+        &plan.command_preview.executable,
+        &plan.command_preview.args,
+        &structured_opts(redact),
+    )?;
+    if !out.success {
+        let display = display_command(
+            &plan.command_preview.executable,
+            &plan.command_preview.args,
+            redact,
+        );
+        return Err(CoreError::Verification {
+            path: target.to_path_buf(),
+            kind: "update_exit".to_owned(),
+            reason: format!(
+                "update command `{display}` failed with {:?}: {}",
+                out.exit_code,
+                out.stderr.trim()
+            ),
+        });
+    }
+    let probed = detected_version(entry, detect_opts).ok_or_else(|| CoreError::Verification {
+        path: target.to_path_buf(),
+        kind: "version".to_owned(),
+        reason: format!(
+            "post-update version probe failed for `{}` at {}",
+            plan.harness,
+            target.display()
+        ),
+    })?;
+    let probed_ver = parse_semver(&probed).ok_or_else(|| CoreError::Verification {
+        path: target.to_path_buf(),
+        kind: "version".to_owned(),
+        reason: format!("post-update version `{probed}` is not a valid semver"),
+    })?;
+    let Some(previous) = from else {
+        return Err(CoreError::Verification {
+            path: target.to_path_buf(),
+            kind: "version".to_owned(),
+            reason: format!(
+                "pre-update version probe failed for `{}` at {}",
+                plan.harness,
+                target.display()
+            ),
+        });
+    };
+    let prev_ver = parse_semver(&previous).ok_or_else(|| CoreError::Verification {
+        path: target.to_path_buf(),
+        kind: "version".to_owned(),
+        reason: format!("pre-update version `{previous}` is not a valid semver"),
+    })?;
+    match probed_ver.cmp(&prev_ver) {
+        std::cmp::Ordering::Greater => Ok(UpdateOutcome::Updated {
+            from: Some(previous),
+            to: probed,
+        }),
+        std::cmp::Ordering::Equal => Ok(UpdateOutcome::AlreadyUpToDate { version: probed }),
+        std::cmp::Ordering::Less => Err(CoreError::Verification {
+            path: target.to_path_buf(),
+            kind: "version".to_owned(),
+            reason: format!("post-update version `{probed}` is a downgrade from `{previous}`"),
+        }),
+    }
+}
+
+/// Parse one detected version strictly so unparsable strings fail closed
+/// instead of being compared as caret ranges.
+fn parse_semver(raw: &str) -> Option<semver::Version> {
+    let trimmed = raw.trim();
+    let clean = trimmed.strip_prefix('v').unwrap_or(trimmed).trim();
+    semver::Version::parse(clean).ok()
 }
 
 /// The strict post-update check (PKG-07): no detection, no detected version
@@ -2874,6 +3106,7 @@ mod tests {
 
         let update = UpdatePlan {
             harness: "claude-code".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Mise,
             package_name: "claude-code".to_owned(),
             current_version: Some("1.2.3".to_owned()),
@@ -3120,6 +3353,7 @@ mod tests {
     fn update_execute_refuses_external_methods_typed() {
         let plan = UpdatePlan {
             harness: "claude-code".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Direct,
             package_name: "claude".to_owned(),
             current_version: None,
@@ -3518,6 +3752,7 @@ mod tests {
         };
         let plan = UpdatePlan {
             harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Npm,
             package_name: "@openai/codex".to_owned(),
             current_version: Some("1.2.3".to_owned()),
@@ -3630,6 +3865,7 @@ mod tests {
         // The update command "succeeded", but nothing can prove the outcome.
         let plan = UpdatePlan {
             harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Npm,
             package_name: "@openai/codex".to_owned(),
             current_version: Some("1.2.3".to_owned()),
@@ -3683,6 +3919,7 @@ mod tests {
         };
         let plan = UpdatePlan {
             harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Npm,
             package_name: "@openai/codex".to_owned(),
             current_version: None,
@@ -3796,6 +4033,7 @@ mod tests {
         let opts = path_only_opts(&tmp, &home);
         let stale = |current_version: &str| UpdatePlan {
             harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Npm,
             package_name: "@openai/codex".to_owned(),
             current_version: Some(current_version.to_owned()),
@@ -4262,6 +4500,7 @@ mod tests {
     fn npm_update_plan(binary: PathBuf, requires_admin: bool) -> UpdatePlan {
         UpdatePlan {
             harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Npm,
             package_name: "@openai/codex".to_owned(),
             current_version: Some("2.0.0".to_owned()),
@@ -4690,5 +4929,224 @@ mod tests {
             &uninstall.docs,
         );
         assert!(spy.recorded().is_empty(), "no uninstall command may run");
+    }
+
+    /// Fixture for a vendor-installed `claude` symlink into
+    /// `.local/share/claude/versions/1.2.3/claude`.
+    #[cfg(unix)]
+    fn write_vendor_claude_fixture(tmp: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::symlink;
+
+        let version_dir = tmp.join(".local/share/claude/versions/1.2.3");
+        let bin_dir = tmp.join(".local/bin");
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target = write_version_exe(&version_dir, "claude", "1.2.3");
+        let launcher = bin_dir.join("claude");
+        symlink(&target, &launcher).unwrap();
+        (bin_dir, launcher)
+    }
+
+    #[cfg(unix)]
+    fn version_probe_output(ver: &str) -> ProcessOutput {
+        ProcessOutput::new(format!("claude {ver}\n"), String::new(), Some(0))
+    }
+
+    /// Vendor self-updater flow with `FakeRunner`: launcher symlink matches the
+    /// canonical vendor path, runs `<absolute path> update` with `clear_env`,
+    /// verifies higher / equal / lower / unparsable / missing post-update
+    /// versions, and writes no receipt.
+    #[cfg(unix)]
+    #[test]
+    fn vendor_self_updater_flow_verifies_versions_and_writes_no_receipt() {
+        use std::sync::Arc;
+
+        use crate::process::fake_runner::FakeRunner;
+
+        let tmp = make_temp_dir("vendor-self-update");
+        let home = make_temp_dir("home-vendor-self-update");
+        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
+        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
+        let (bin_dir, launcher) = write_vendor_claude_fixture(&tmp);
+        let launcher_str = launcher.to_string_lossy().into_owned();
+        let harness = HarnessId::new("claude-code").unwrap();
+
+        let detect_fake = FakeRunner::new();
+        detect_fake.expect(
+            &launcher_str,
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(version_probe_output("1.2.3")),
+        );
+        let mut opts = path_only_opts(&bin_dir, &home);
+        opts.runner = Some(Arc::new(detect_fake.clone()));
+
+        let plan = plan_update(&harness, &opts, None, false, None, &home).unwrap();
+        assert_eq!(plan.route, UpdateRoute::VendorUpdater);
+        assert_eq!(plan.command_preview.executable, launcher_str);
+        assert!(Path::new(&plan.command_preview.executable).is_absolute());
+        assert_eq!(plan.command_preview.args, vec!["update".to_owned()]);
+        assert!(!plan.blocked);
+
+        let run_case = |before: &str, after: Option<&str>| {
+            detect_fake.expect(
+                &launcher_str,
+                ["--version"],
+                ExecuteOpts::default(),
+                Ok(version_probe_output(before)),
+            );
+            if let Some(after_ver) = after {
+                detect_fake.expect(
+                    &launcher_str,
+                    ["--version"],
+                    ExecuteOpts::default(),
+                    Ok(ProcessOutput::new(
+                        format!("{after_ver}\n"),
+                        String::new(),
+                        Some(0),
+                    )),
+                );
+            }
+            let runner = FakeRunner::new();
+            runner.expect(
+                &launcher_str,
+                ["update"],
+                structured_opts(false),
+                Ok(ProcessOutput::new(String::new(), String::new(), Some(0))),
+            );
+            let res = execute_update_with_runner(&plan, &opts, false, false, &runner);
+            (res, runner.calls())
+        };
+
+        // Higher version -> Updated { from, to }; records absolute path + clear_env.
+        let (higher, calls) = run_case("1.2.3", Some("claude 1.3.0"));
+        assert_eq!(
+            higher.unwrap(),
+            UpdateOutcome::Updated {
+                from: Some("1.2.3".to_owned()),
+                to: "1.3.0".to_owned(),
+            }
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].executable, launcher_str);
+        assert!(Path::new(&calls[0].executable).is_absolute());
+        assert_eq!(calls[0].args, vec!["update".to_owned()]);
+        assert!(calls[0].opts.clear_env);
+
+        // Same version -> AlreadyUpToDate.
+        let (same, _) = run_case("1.3.0", Some("claude 1.3.0"));
+        assert_eq!(
+            same.unwrap(),
+            UpdateOutcome::AlreadyUpToDate {
+                version: "1.3.0".to_owned(),
+            }
+        );
+
+        // Lower version, unparsable version, and failed probe -> Verification.
+        for bad_after in [Some("claude 1.2.0"), Some("not-a-version"), None] {
+            let (res, _) = run_case("1.3.0", bad_after);
+            let err = res.unwrap_err();
+            assert!(
+                matches!(err, CoreError::Verification { ref kind, .. } if kind == "version"),
+                "post-update `{bad_after:?}` must be Verification: {err}"
+            );
+        }
+
+        assert!(
+            !receipts_root(&home).exists(),
+            "vendor self-updater must never write a receipt under {}",
+            receipts_root(&home).display()
+        );
+    }
+
+    /// Precedence and S17 guarantees: a vendor-installed copy stays refused for
+    /// uninstall, a PATH-only binary with no matching shape stays refused, and
+    /// both a manager listing and a path-matched receipt outrank the shape.
+    #[cfg(unix)]
+    #[test]
+    fn vendor_self_updater_yields_to_proven_methods_and_keeps_s17_refusals() {
+        use std::sync::Arc;
+
+        use crate::process::fake_runner::FakeRunner;
+
+        let tmp = make_temp_dir("vendor-precedence");
+        let home = make_temp_dir("home-vendor-precedence");
+        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
+        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
+        let (bin_dir, launcher) = write_vendor_claude_fixture(&tmp);
+        let launcher_str = launcher.to_string_lossy().into_owned();
+        let harness = HarnessId::new("claude-code").unwrap();
+        let entry = InstallCatalog::embedded().unwrap().get(&harness).unwrap();
+
+        let detect_fake = FakeRunner::new();
+        detect_fake.expect(
+            &launcher_str,
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(version_probe_output("1.2.3")),
+        );
+        let mut opts = path_only_opts(&bin_dir, &home);
+        opts.runner = Some(Arc::new(detect_fake.clone()));
+
+        // Uninstall stays InstallProvenanceUnknown on a vendor-installed copy.
+        assert!(matches!(
+            plan_uninstall(&harness, &opts, None, &home),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
+
+        // A PATH-only detection with no matching shape is still refused by S17.
+        let plain_dir = tmp.join("plain-bin");
+        fs::create_dir_all(&plain_dir).unwrap();
+        let plain_bin = write_version_exe(&plain_dir, "claude", "1.2.3");
+        let plain_fake = FakeRunner::new();
+        plain_fake.expect(
+            plain_bin.to_string_lossy().as_ref(),
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(version_probe_output("1.2.3")),
+        );
+        let mut plain_opts = path_only_opts(&plain_dir, &home);
+        plain_opts.runner = Some(Arc::new(plain_fake));
+        assert!(matches!(
+            plan_update(&harness, &plain_opts, None, false, None, &home),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
+
+        // A manager listing outranks the vendor path shape.
+        let listed = Detection::new(
+            "claude-code",
+            "claude",
+            launcher.clone(),
+            DetectionSource::Npm,
+            crate::detect::DetectionConfidence::High,
+        );
+        assert!(matches!(
+            resolve_provenance(entry, &home, &harness, &listed).unwrap(),
+            Provenance::Method {
+                method: InstallMethodKind::Npm,
+                ..
+            }
+        ));
+
+        // A path-matched receipt outranks the vendor path shape.
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(
+                InstallMethodKind::Npm,
+                "@anthropic-ai/claude-code",
+                &launcher,
+            ),
+        )
+        .unwrap();
+        detect_fake.expect(
+            &launcher_str,
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(version_probe_output("1.2.3")),
+        );
+        let receipt_plan = plan_update(&harness, &opts, None, false, Some("1.4.0"), &home).unwrap();
+        assert_eq!(receipt_plan.route, UpdateRoute::Method);
+        assert_eq!(receipt_plan.method, InstallMethodKind::Npm);
     }
 }

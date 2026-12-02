@@ -814,6 +814,7 @@ mod tests {
                 }],
                 paths: vec!["/usr/local/bin/my-exe".to_owned()],
             },
+            self_update: None,
             requires_admin: false,
             checksum: None,
             conflicts: vec!["other-harness".to_owned()],
@@ -1107,6 +1108,7 @@ mod tests {
             version_source: String::new(),
             constraints: PlatformConstraints::default(),
             detect: DetectHints::default(),
+            self_update: None,
             requires_admin: false,
             checksum: None,
             conflicts: Vec::new(),
@@ -1249,5 +1251,57 @@ mod tests {
                 Available { .. } => panic!("{method} must never report availability"),
             }
         }
+    }
+
+    /// No planned argument for any embedded catalog entry on any supported
+    /// platform enables install-time package scripts.
+    #[test]
+    fn embedded_catalog_plans_never_enable_install_scripts() {
+        const SCRIPT_FLAGS: &[&str] = &["--trust", "--allow-build", "--allow-scripts"];
+        let catalog = InstallCatalog::embedded().unwrap();
+        let probe = available_probe();
+        let mut planned_any = 0usize;
+        for entry in &catalog.entries {
+            let harness = HarnessId::new(&entry.harness).unwrap();
+            for method in &entry.methods {
+                for os in ["linux", "macos", "windows"] {
+                    for arch in ["x86_64", "aarch64"] {
+                        if !entry.supports_platform(os, arch) {
+                            continue;
+                        }
+                        let req = InstallRequest::new(harness.clone(), method.kind.clone());
+                        let Ok(plan) =
+                            plan_install_for_entry_with_probe(&req, entry, os, arch, &probe)
+                        else {
+                            continue;
+                        };
+                        planned_any += 1;
+                        for arg in &plan.command_preview.args {
+                            for flag in SCRIPT_FLAGS {
+                                assert!(
+                                    arg != flag && !arg.starts_with(&format!("{flag}=")),
+                                    "`{}` via `{}` on {os}-{arch} planned forbidden script flag \
+                                     `{arg}`",
+                                    entry.harness,
+                                    method.kind
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(self_update) = &entry.self_update {
+                for arg in &self_update.args {
+                    for flag in SCRIPT_FLAGS {
+                        assert!(
+                            arg != flag && !arg.starts_with(&format!("{flag}=")),
+                            "`{}` self_update carried forbidden script flag `{arg}`",
+                            entry.harness
+                        );
+                    }
+                }
+            }
+        }
+        assert!(planned_any > 0, "expected at least one planned command");
     }
 }

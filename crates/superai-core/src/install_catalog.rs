@@ -243,6 +243,109 @@ impl DetectHints {
     }
 }
 
+/// The vendor's own updater for a binary its installer placed: matched by
+/// the shape of the canonical install path, then run as the installed
+/// binary itself with these arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfUpdate {
+    /// Path fragments (with `/` separators) the canonical binary path must
+    /// contain; any one of them matches.
+    pub path_contains: Vec<String>,
+    /// The installed executable to run; one of the entry's `executables`.
+    pub executable: String,
+    /// Arguments for the updater, e.g. `["update"]`.
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+impl SelfUpdate {
+    /// Validate against the entry's `executables`: at least one shape, each
+    /// non-empty, relative, free of NUL, control characters and `..`; and the
+    /// command must be one of the installed binaries.
+    pub fn validate(&self, executables: &[String]) -> Result<(), CoreError> {
+        if self.path_contains.is_empty() {
+            return Err(CoreError::Validation {
+                field: "self_update.path_contains".to_owned(),
+                reason: "at least one path shape is required".to_owned(),
+            });
+        }
+        for shape in &self.path_contains {
+            let trimmed = shape.strip_suffix('/').unwrap_or(shape);
+            let windows_drive =
+                matches!(shape.as_bytes(), [b, b':', ..] if b.is_ascii_alphabetic());
+            let valid = !shape.is_empty()
+                && !trimmed.is_empty()
+                && !shape.starts_with('/')
+                && !shape.starts_with('\\')
+                && !Path::new(shape).is_absolute()
+                && !windows_drive
+                && !shape.contains('\\')
+                && !shape.chars().any(char::is_control)
+                && !trimmed
+                    .split('/')
+                    .any(|component| component.is_empty() || component == "." || component == "..");
+            if !valid {
+                return Err(CoreError::Validation {
+                    field: "self_update.path_contains".to_owned(),
+                    reason: format!(
+                        "path shape `{shape}` must be relative, non-empty, free of control \
+                         characters and `..`, and use `/` separators"
+                    ),
+                });
+            }
+        }
+        if !executables.contains(&self.executable) {
+            return Err(CoreError::Validation {
+                field: "self_update.executable".to_owned(),
+                reason: format!(
+                    "`{}` is not one of the entry's executables; the updater must be the \
+                     installed binary",
+                    self.executable
+                ),
+            });
+        }
+        CommandTokens {
+            executable: self.executable.clone(),
+            args: self.args.clone(),
+        }
+        .validate()
+    }
+}
+
+fn canonical_matches_shape(canonical_slash: &str, shape: &str) -> bool {
+    if shape.is_empty() {
+        return false;
+    }
+    let needle = format!("/{shape}");
+    let trailing_slash = shape.ends_with('/');
+    canonical_slash.match_indices(&needle).any(|(idx, _)| {
+        if trailing_slash {
+            return true;
+        }
+        matches!(
+            canonical_slash.as_bytes().get(idx + needle.len()),
+            None | Some(b'/')
+        )
+    })
+}
+
+/// The entry's `self_update` when the canonical form of `path` matches one of
+/// its path shapes at segment boundaries (case-sensitive). Links resolve first;
+/// an unresolvable path matches nothing.
+pub fn self_update_for_path<'a>(
+    entry: &'a InstallCatalogEntry,
+    path: &Path,
+) -> Option<&'a SelfUpdate> {
+    let self_update = entry.self_update.as_ref()?;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let rendered = canonical.to_string_lossy().replace('\\', "/");
+    self_update
+        .path_contains
+        .iter()
+        .any(|shape| canonical_matches_shape(&rendered, shape))
+        .then_some(self_update)
+}
+
 /// One harness's install registry entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallCatalogEntry {
@@ -269,6 +372,9 @@ pub struct InstallCatalogEntry {
     /// Detection hints: commands and paths.
     #[serde(default)]
     pub detect: DetectHints,
+    /// Optional vendor self-updater matched by canonical install path.
+    #[serde(default)]
+    pub self_update: Option<SelfUpdate>,
     /// Whether installation requires admin/elevated privileges.
     #[serde(default)]
     pub requires_admin: bool,
@@ -325,6 +431,9 @@ impl InstallCatalogEntry {
         }
         self.constraints.validate()?;
         self.detect.validate()?;
+        if let Some(self_update) = &self.self_update {
+            self_update.validate(&self.executables)?;
+        }
         if let Some(checksum) = self.checksum.as_deref() {
             let is_sha256 = checksum.trim().len() == 64
                 && checksum.trim().chars().all(|c| c.is_ascii_hexdigit());
@@ -516,6 +625,7 @@ mod tests {
                 }],
                 paths: vec!["/usr/local/bin/test-exe".to_owned()],
             },
+            self_update: None,
             requires_admin: false,
             checksum: None,
             conflicts: Vec::new(),
@@ -856,5 +966,116 @@ mod tests {
         InstallCatalog::from_json_str(bad).unwrap_err();
         let empty = "[]";
         InstallCatalog::from_json_str(empty).unwrap_err();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_update_matches_through_symlink_and_rejects_unrelated_directories() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = crate::test_util::temp_dir_unique("self-update-match");
+        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
+        let catalog = InstallCatalog::embedded().unwrap();
+        let claude = catalog
+            .get(&HarnessId::new("claude-code").unwrap())
+            .expect("claude-code is in the embedded catalog");
+
+        let target_dir = tmp.join(".local/share/claude/versions/1.2.3");
+        let bin_dir = tmp.join(".local/bin");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let target = target_dir.join("claude");
+        std::fs::write(&target, "#!/bin/sh\n").unwrap();
+        let launcher = bin_dir.join("claude");
+        symlink(&target, &launcher).unwrap();
+
+        let matched = self_update_for_path(claude, &launcher)
+            .expect("launcher symlink into .local/share/claude/versions/ must match");
+        assert_eq!(matched.executable, "claude");
+        assert_eq!(matched.args, vec!["update".to_owned()]);
+
+        // The same words inside unrelated directory names must not match.
+        for unrelated in [
+            tmp.join("my.local/share/claude/versions/1.2.3/claude"),
+            tmp.join(".local/share/claude/versions-other/1.2.3/claude"),
+            tmp.join("not-.local-share-claude-versions/claude"),
+            tmp.join(".LOCAL/share/claude/versions/1.2.3/claude"),
+        ] {
+            std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+            std::fs::write(&unrelated, "#!/bin/sh\n").unwrap();
+            assert!(
+                self_update_for_path(claude, &unrelated).is_none(),
+                "unrelated path {} must not match self_update",
+                unrelated.display()
+            );
+        }
+
+        assert!(
+            self_update_for_path(claude, &tmp.join("does-not-exist/claude")).is_none(),
+            "unresolvable path must not match"
+        );
+    }
+
+    #[test]
+    fn self_update_validation_refuses_bad_shapes_and_foreign_executables() {
+        let mut good = minimal_entry("su-good");
+        good.self_update = Some(SelfUpdate {
+            path_contains: vec![".local/share/test-exe/versions/".to_owned()],
+            executable: "test-exe".to_owned(),
+            args: vec!["update".to_owned()],
+        });
+        good.validate().unwrap();
+
+        // Empty shape list.
+        let mut empty_list = minimal_entry("su-empty-list");
+        empty_list.self_update = Some(SelfUpdate {
+            path_contains: Vec::new(),
+            executable: "test-exe".to_owned(),
+            args: vec!["update".to_owned()],
+        });
+        assert!(empty_list.validate().is_err());
+
+        // Bad shapes: empty, `..`, absolute (Unix and Windows), control/NUL.
+        for bad_shape in [
+            "",
+            "..",
+            "../.local/share/claude",
+            ".local/../claude",
+            "/.local/share/claude/versions/",
+            "/usr/local/bin/test-exe",
+            "C:/Users/me/.local/bin/test-exe",
+            "\\local\\bin\\test-exe",
+            ".local/share/\0/claude",
+            ".local/share/\n/claude",
+        ] {
+            let mut entry = minimal_entry("su-bad-shape");
+            entry.self_update = Some(SelfUpdate {
+                path_contains: vec![bad_shape.to_owned()],
+                executable: "test-exe".to_owned(),
+                args: vec!["update".to_owned()],
+            });
+            assert!(
+                entry.validate().is_err(),
+                "shape `{bad_shape}` must be refused"
+            );
+        }
+
+        // Executable outside the entry's executables.
+        let mut foreign_exe = minimal_entry("su-foreign-exe");
+        foreign_exe.self_update = Some(SelfUpdate {
+            path_contains: vec![".local/share/test-exe/versions/".to_owned()],
+            executable: "curl".to_owned(),
+            args: vec!["update".to_owned()],
+        });
+        assert!(foreign_exe.validate().is_err());
+
+        // Shell metacharacters in args.
+        let mut bad_args = minimal_entry("su-bad-args");
+        bad_args.self_update = Some(SelfUpdate {
+            path_contains: vec![".local/share/test-exe/versions/".to_owned()],
+            executable: "test-exe".to_owned(),
+            args: vec!["update; id".to_owned()],
+        });
+        assert!(bad_args.validate().is_err());
     }
 }

@@ -19,11 +19,16 @@
       "commands": [{"executable": "claude", "args": ["--version"]}],
       "paths": ["/usr/local/bin/claude", "/opt/homebrew/bin/claude", "/home/linuxbrew/.linuxbrew/bin/claude"]
     },
+    "self_update": {
+      "path_contains": [".local/share/claude/versions/"],
+      "executable": "claude",
+      "args": ["update"]
+    },
     "requires_admin": false,
     "checksum": null,
     "conflicts": [],
     "docs": "https://code.claude.com/docs",
-    "last_verified": "2026-08-26"
+    "last_verified": "2026-12-02"
   },
   {
     "harness": "codex-cli",

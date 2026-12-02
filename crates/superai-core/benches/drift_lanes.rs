@@ -314,6 +314,7 @@ fn bench_detect_fixtures(
             arch: vec!["any".to_owned()],
         },
         detect: DetectHints::default(),
+        self_update: None,
         requires_admin: false,
         checksum: None,
         conflicts: Vec::new(),
