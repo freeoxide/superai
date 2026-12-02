@@ -7766,7 +7766,7 @@ wire_api = "chat"
             assert_eq!(preview.redacted, "[REDACTED]");
             assert_eq!(preview.sink, sink);
         }
-        assert_eq!(written.destination, providers.display().to_string());
+        assert_eq!(PathBuf::from(written.destination), providers);
         let after = read_providers(&instance);
         assert_eq!(after["openAiApiKey"], sentinel);
         assert_eq!(after["openAiBaseUrl"], "https://api.example.com/v1");
