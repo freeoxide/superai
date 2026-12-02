@@ -968,6 +968,27 @@ mod tests {
         InstallCatalog::from_json_str(empty).unwrap_err();
     }
 
+    /// Matching compares the canonical form's bytes exactly, segment by
+    /// segment: the same words in another case match nothing.
+    #[test]
+    fn self_update_shape_matching_is_case_sensitive() {
+        let shape = ".local/share/claude/versions/";
+        assert!(canonical_matches_shape(
+            "/home/me/.local/share/claude/versions/1.2.3/claude",
+            shape
+        ));
+        for folded in [
+            "/home/me/.LOCAL/share/claude/versions/1.2.3/claude",
+            "/home/me/.local/share/CLAUDE/versions/1.2.3/claude",
+            "/home/me/.local/share/claude/VERSIONS/1.2.3/claude",
+        ] {
+            assert!(
+                !canonical_matches_shape(folded, shape),
+                "{folded} must not match `{shape}`"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn self_update_matches_through_symlink_and_rejects_unrelated_directories() {
@@ -994,12 +1015,12 @@ mod tests {
         assert_eq!(matched.executable, "claude");
         assert_eq!(matched.args, vec!["update".to_owned()]);
 
-        // The same words inside unrelated directory names must not match.
+        // The same words inside unrelated directory names must not match. Case
+        // is not varied here: a case-folding filesystem makes it the same directory.
         for unrelated in [
             tmp.join("my.local/share/claude/versions/1.2.3/claude"),
             tmp.join(".local/share/claude/versions-other/1.2.3/claude"),
             tmp.join("not-.local-share-claude-versions/claude"),
-            tmp.join(".LOCAL/share/claude/versions/1.2.3/claude"),
         ] {
             std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
             std::fs::write(&unrelated, "#!/bin/sh\n").unwrap();

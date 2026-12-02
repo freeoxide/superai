@@ -5,7 +5,9 @@
 use std::fs::File;
 use std::path::Path;
 
-use crate::error::{ConfigError, Result};
+#[cfg(unix)]
+use crate::error::ConfigError;
+use crate::error::Result;
 
 /// Who besides the owner can reach a file, judged by its own mode bits alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

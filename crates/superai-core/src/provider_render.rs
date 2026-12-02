@@ -2897,7 +2897,7 @@ pub fn commit_provider_change(
 /// be read. The document lives only until the transaction lands.
 enum BackedUp {
     Before {
-        entry: BackupEntry,
+        entry: Box<BackupEntry>,
         document: Box<Value>,
     },
     Unusable(String),
@@ -2929,7 +2929,7 @@ fn read_backup(
         Err(_) => return unusable(&format!("does not parse as {kind}")),
     };
     BackedUp::Before {
-        entry,
+        entry: Box::new(entry),
         document: Box::new(document),
     }
 }
@@ -3181,7 +3181,7 @@ fn plan_unwire(
             .entry(recorded.clone())
             .or_insert_with(|| read_backup(&restore.path, surface.kind, recorded));
         let (entry, before) = match source {
-            BackedUp::Before { entry, document } => (&*entry, &**document),
+            BackedUp::Before { entry, document } => (&**entry, &**document),
             BackedUp::Unusable(reason) => {
                 warnings.push(format!(
                     "`{selector}`: backup `{}` of `{}` {reason}; left as it is",

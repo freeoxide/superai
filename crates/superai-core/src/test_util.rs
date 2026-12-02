@@ -48,6 +48,7 @@ pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
 
 /// Set in the child [`also_under_loose_umask`] spawns, so the child runs the
 /// test body instead of spawning again.
+#[cfg(unix)]
 const LOOSE_UMASK_CHILD: &str = "SUPERAI_TEST_LOOSE_UMASK_CHILD";
 
 /// Run the test named `test`, this caller by full name, once more in a child

@@ -2184,6 +2184,7 @@ mod tests {
 
     /// A superai receipt for an install of `package` through `method` that
     /// landed at `binary`.
+    #[cfg(unix)]
     fn receipt_of(method: InstallMethodKind, package: &str, binary: &Path) -> InstallReceipt {
         InstallReceipt {
             method,
@@ -4352,7 +4353,8 @@ mod tests {
 
     #[test]
     fn pipx_and_uv_detections_prove_their_methods() {
-        let home = make_temp_dir("home-pipx-uv-prov");
+        let home = crate::test_util::temp_dir_unique("home-pipx-uv-prov");
+        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let harness = HarnessId::new("aider").unwrap();
         let entry = InstallCatalog::embedded()
             .unwrap()
@@ -4380,7 +4382,6 @@ mod tests {
             require_provenance(entry, &home, &harness, &uv_hit, "uninstall").unwrap(),
             (InstallMethodKind::Uv, None)
         );
-        drop(fs::remove_dir_all(home));
     }
 
     /// Fake package manager: a `#!/bin/sh` script with the given body.
@@ -5344,8 +5345,10 @@ mod tests {
 
     /// A probe that answers every package with the same version, so a plan
     /// can be built without a registry.
+    #[cfg(unix)]
     struct LatestProbe;
 
+    #[cfg(unix)]
     impl crate::install_plan::VersionProbe for LatestProbe {
         fn check_availability(
             &self,
