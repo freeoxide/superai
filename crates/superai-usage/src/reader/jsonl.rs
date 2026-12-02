@@ -89,14 +89,24 @@ pub fn claude_projects_roots(
     dedup_roots(roots)
 }
 
+fn codex_base_dir(codex_home: Option<&str>, home: &Path) -> PathBuf {
+    match codex_home.map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(dir) => Path::new(dir).to_path_buf(),
+        None => home.join(".codex"),
+    }
+}
+
 /// Codex rollout roots (`CodexBar`'s `CostUsageScanner`): `CODEX_HOME/sessions`
 /// else `~/.codex/sessions`, plus the `archived_sessions` sibling.
 pub fn codex_sessions_roots(codex_home: Option<&str>, home: &Path) -> Vec<PathBuf> {
-    let base = match codex_home.map(str::trim).filter(|dir| !dir.is_empty()) {
-        Some(dir) => Path::new(dir).to_path_buf(),
-        None => home.join(".codex"),
-    };
+    let base = codex_base_dir(codex_home, home);
     vec![base.join("sessions"), base.join("archived_sessions")]
+}
+
+/// Codex sign-in file path: `CODEX_HOME/auth.json` when `CODEX_HOME` is set
+/// and non-blank, else `~/.codex/auth.json`.
+pub fn codex_auth_path(codex_home: Option<&str>, home: &Path) -> PathBuf {
+    codex_base_dir(codex_home, home).join("auth.json")
 }
 
 /// Environment selectors for pi/omp session roots; each field is the

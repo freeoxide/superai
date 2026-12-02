@@ -13,7 +13,7 @@ mod tests {
     use serde_json as _;
     use superai_core as _;
     use superai_usage::reader::jsonl::{
-        PiSelectors, claude_projects_roots, codex_sessions_roots, pi_session_roots,
+        PiSelectors, claude_projects_roots, codex_auth_path, codex_sessions_roots, pi_session_roots,
     };
     use thiserror as _;
     use ureq as _;
@@ -151,6 +151,31 @@ mod tests {
                 home.join(".codex").join("sessions"),
                 home.join(".codex").join("archived_sessions")
             ]
+        );
+    }
+
+    #[test]
+    fn codex_auth_path_follows_codex_home_and_falls_back_to_dot_codex() {
+        let home = temp_dir("codex-auth-home");
+        assert_eq!(
+            codex_auth_path(Some("/opt/codex"), &home),
+            PathBuf::from("/opt/codex/auth.json")
+        );
+        assert_eq!(
+            codex_auth_path(Some("  /opt/codex  "), &home),
+            PathBuf::from("/opt/codex/auth.json")
+        );
+        assert_eq!(
+            codex_auth_path(Some("   "), &home),
+            home.join(".codex").join("auth.json")
+        );
+        assert_eq!(
+            codex_auth_path(Some(""), &home),
+            home.join(".codex").join("auth.json")
+        );
+        assert_eq!(
+            codex_auth_path(None, &home),
+            home.join(".codex").join("auth.json")
         );
     }
 

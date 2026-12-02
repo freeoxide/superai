@@ -22,9 +22,10 @@ mod tests {
         assert_no_sentinel_json,
     };
     use superai_usage::poller::{
-        PollError, PollLimits, PollSecret, clinepass_session, parse_clinepass_limits,
-        parse_deepseek_balance, parse_factory_limits, parse_kilo_credits, parse_minimax_remains,
-        parse_mistral_credits, parse_openrouter_responses, parse_warp_graphql, parse_zed_billing,
+        PollError, PollLimits, PollSecret, clinepass_session, codex_session,
+        parse_clinepass_limits, parse_codex_usage, parse_deepseek_balance, parse_factory_limits,
+        parse_kilo_credits, parse_minimax_remains, parse_mistral_credits,
+        parse_openrouter_responses, parse_warp_graphql, parse_zed_billing, poll_codex_plan,
         poll_deepseek, poll_factory, poll_mistral, poll_zed,
     };
     use thiserror as _;
@@ -418,5 +419,199 @@ mod tests {
         };
         assert_no_sentinel_display(&error, "redirect refusal error");
         assert_no_sentinel_debug(&error, "redirect refusal error debug");
+    }
+
+    const CODEX_REFRESH_SENTINEL: &str = "codex-abuse-refresh-token-77a2c1-fake";
+    const CODEX_ID_TOKEN_SENTINEL: &str = "codex-abuse-id-token-44e9b0-fake";
+
+    fn assert_no_codex_token_sentinels(text: &str, ctx: &str) {
+        for sentinel in [CODEX_REFRESH_SENTINEL, CODEX_ID_TOKEN_SENTINEL] {
+            assert!(!text.contains(sentinel), "codex sentinel leaked in {ctx}");
+        }
+    }
+
+    #[test]
+    fn codex_session_file_never_leaks_planted_tokens() {
+        let dir = temp_dir("codex-session");
+        let auth_file = dir.join("auth.json");
+        fs::write(
+            &auth_file,
+            json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": BEARER_SENTINEL,
+                    "account_id": ACCOUNT_ID_SENTINEL,
+                    "refresh_token": format!("{API_KEY_SENTINEL}:{CODEX_REFRESH_SENTINEL}"),
+                    "id_token": format!("{COOKIE_SENTINEL}:{CODEX_ID_TOKEN_SENTINEL}")
+                }
+            })
+            .to_string(),
+        )
+        .unwrap_or_else(|e| panic!("write: {e}"));
+
+        let session = codex_session(&auth_file, SESSION_CAP)
+            .unwrap_or_else(|e| panic!("session: {e:?}"))
+            .unwrap_or_else(|| panic!("planted codex auth.json must yield a session"));
+        assert_no_sentinel_debug(&session, "codex session debug");
+        assert_no_sentinel_debug(session.access(), "codex access debug");
+        assert_no_sentinel_display(session.access(), "codex access display");
+        assert_no_sentinel_json(session.access(), "codex access json");
+        assert_no_sentinel_debug(session.account(), "codex account debug");
+        assert_no_sentinel_display(session.account(), "codex account display");
+        assert_no_sentinel_json(session.account(), "codex account json");
+        for (ctx, rendered) in [
+            ("codex session debug", format!("{session:?}")),
+            ("codex access display", format!("{}", session.access())),
+            ("codex account display", format!("{}", session.account())),
+            (
+                "codex access json",
+                serde_json::to_string(session.access()).unwrap_or_default(),
+            ),
+            (
+                "codex account json",
+                serde_json::to_string(session.account()).unwrap_or_default(),
+            ),
+        ] {
+            assert_no_codex_token_sentinels(&rendered, ctx);
+        }
+
+        let no_account = dir.join("auth-no-account.json");
+        fs::write(
+            &no_account,
+            json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": BEARER_SENTINEL,
+                    "refresh_token": format!("{API_KEY_SENTINEL}:{CODEX_REFRESH_SENTINEL}"),
+                    "id_token": format!("{COOKIE_SENTINEL}:{CODEX_ID_TOKEN_SENTINEL}")
+                }
+            })
+            .to_string(),
+        )
+        .unwrap_or_else(|e| panic!("write: {e}"));
+        let error = codex_session(&no_account, SESSION_CAP).unwrap_err();
+        assert_no_sentinel_display(&error, "codex missing account_id display");
+        assert_no_sentinel_debug(&error, "codex missing account_id debug");
+        assert_no_codex_token_sentinels(&format!("{error}"), "codex missing account_id display");
+        assert_no_codex_token_sentinels(&format!("{error:?}"), "codex missing account_id debug");
+
+        let oversized = dir.join("auth-huge.json");
+        fs::write(
+            &oversized,
+            format!("{CODEX_REFRESH_SENTINEL}{CODEX_ID_TOKEN_SENTINEL}{BEARER_SENTINEL}").repeat(8),
+        )
+        .unwrap_or_else(|e| panic!("write: {e}"));
+        let error = codex_session(&oversized, 64).unwrap_err();
+        assert_no_sentinel_display(&error, "codex oversized auth display");
+        assert_no_sentinel_debug(&error, "codex oversized auth debug");
+        assert_no_codex_token_sentinels(&format!("{error}"), "codex oversized auth display");
+        assert_no_codex_token_sentinels(&format!("{error:?}"), "codex oversized auth debug");
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn codex_usage_parse_and_transport_never_leak_planted_tokens() {
+        let dir = temp_dir("codex-usage");
+        let auth_file = dir.join("auth.json");
+        fs::write(
+            &auth_file,
+            json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": BEARER_SENTINEL,
+                    "account_id": ACCOUNT_ID_SENTINEL,
+                    "refresh_token": CODEX_REFRESH_SENTINEL,
+                    "id_token": CODEX_ID_TOKEN_SENTINEL
+                }
+            })
+            .to_string(),
+        )
+        .unwrap_or_else(|e| panic!("write: {e}"));
+        let session = codex_session(&auth_file, SESSION_CAP)
+            .unwrap_or_else(|e| panic!("session: {e:?}"))
+            .unwrap_or_else(|| panic!("planted codex auth.json must yield a session"));
+
+        let snapshot = parse_codex_usage(
+            &json!({
+                "plan_type": format!("{API_KEY_SENTINEL}:{CODEX_REFRESH_SENTINEL}"),
+                "credits": {
+                    "has_credits": true,
+                    "balance": format!("{COOKIE_SENTINEL}:{CODEX_ID_TOKEN_SENTINEL}")
+                },
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 33.5,
+                        "limit_window_seconds": 18000,
+                        "reset_at": 1_760_378_400,
+                        "reset_after_seconds": 3600,
+                        "extra": BEARER_SENTINEL
+                    },
+                    "secondary_window": {
+                        "used_percent": 12.0,
+                        "limit_window_seconds": 604_800,
+                        "reset_at": 1_760_841_600,
+                        "reset_after_seconds": 86400,
+                        "extra": ACCOUNT_ID_SENTINEL
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap_or_else(|e| panic!("codex usage parse: {e:?}"));
+        assert_no_sentinel_debug(&snapshot, "codex usage snapshot debug");
+        assert_no_sentinel_json(&snapshot, "codex usage snapshot json");
+        assert_no_codex_token_sentinels(&format!("{snapshot:?}"), "codex usage snapshot debug");
+        assert_no_codex_token_sentinels(
+            &serde_json::to_string(&snapshot).unwrap_or_default(),
+            "codex usage snapshot json",
+        );
+
+        let parse_error = parse_codex_usage(
+            &json!({
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": format!("{BEARER_SENTINEL}:{CODEX_REFRESH_SENTINEL}"),
+                        "reset_at": format!("{COOKIE_SENTINEL}:{CODEX_ID_TOKEN_SENTINEL}")
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert_no_sentinel_display(&parse_error, "codex usage parse error display");
+        assert_no_sentinel_debug(&parse_error, "codex usage parse error debug");
+        assert_no_codex_token_sentinels(
+            &format!("{parse_error}"),
+            "codex usage parse error display",
+        );
+        assert_no_codex_token_sentinels(
+            &format!("{parse_error:?}"),
+            "codex usage parse error debug",
+        );
+
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind: {e}"));
+            listener
+                .local_addr()
+                .unwrap_or_else(|e| panic!("addr: {e}"))
+                .port()
+        };
+        let transport_err = poll_codex_plan(
+            &format!("http://127.0.0.1:{port}/backend-api/wham/usage"),
+            &session,
+            &limits(),
+        )
+        .unwrap_err();
+        assert_no_sentinel_display(&transport_err, "codex transport error display");
+        assert_no_sentinel_debug(&transport_err, "codex transport error debug");
+        assert_no_codex_token_sentinels(
+            &format!("{transport_err}"),
+            "codex transport error display",
+        );
+        assert_no_codex_token_sentinels(
+            &format!("{transport_err:?}"),
+            "codex transport error debug",
+        );
+        drop(fs::remove_dir_all(&dir));
     }
 }

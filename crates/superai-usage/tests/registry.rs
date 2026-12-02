@@ -66,6 +66,7 @@ mod tests {
     // provider the crate polls must declare where its usage truth lives.
     const POLLED_PROVIDERS: &[&str] = &[
         "cline-pass",
+        "codex",
         "deepseek",
         "factory",
         "kilo",

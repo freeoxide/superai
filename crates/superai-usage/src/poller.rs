@@ -1,7 +1,8 @@
 //! API-key usage pollers (USG-09, subplan 15) under the PRV-07 probe
 //! discipline: every poll is one explicit, bounded, redacted request that
 //! returns; nothing here schedules or repeats itself. Response shapes are
-//! ported from the CodexBar snapshot's provider docs and fetchers.
+//! ported from the CodexBar snapshot's provider docs and fetchers, except
+//! the Codex plan shape, which comes from magpie.
 
 use std::fs::File;
 use std::io::Read;
@@ -21,8 +22,8 @@ use crate::window::{LaneReading, RateWindow};
 /// URLs; no variant ever carries a credential or response-body bytes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PollError {
-    /// The request was not sent: bad URL, bad header value, or a refused
-    /// endpoint override.
+    /// The request was not sent: bad URL, bad header value, incomplete
+    /// session file, or a refused endpoint override.
     #[error("invalid poll request: {reason}")]
     Invalid {
         /// What was refused.
@@ -594,14 +595,7 @@ pub fn clinepass_providers_path(
     }
 }
 
-/// Read the Cline session, read-only, from `path`. A missing file and a
-/// malformed or credential-less one both yield `None`; a non-regular file is
-/// refused. Only the `cline` entry's `settings` is consulted, with Cline's
-/// own precedence (`auth.accessToken`, then `apiKey`, then `auth.apiKey`).
-pub fn clinepass_session(
-    path: &Path,
-    max_bytes: usize,
-) -> Result<Option<ClinePassSession>, PollError> {
+fn read_session_file(path: &Path, max_bytes: usize) -> Result<Option<String>, PollError> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(None);
     };
@@ -614,14 +608,37 @@ pub fn clinepass_session(
         });
     }
     let file = File::open(path).map_err(|_source| PollError::Transport { class: "io" })?;
+    if !file
+        .metadata()
+        .map_err(|_source| PollError::Transport { class: "io" })?
+        .is_file()
+    {
+        return Err(PollError::Invalid {
+            reason: format!("{} is not a regular file", path.display()),
+        });
+    }
     let mut text = String::new();
-    let mut capped = file.take((max_bytes + 1) as u64);
+    let mut capped = file.take((max_bytes as u64).saturating_add(1));
     capped
         .read_to_string(&mut text)
         .map_err(|_source| PollError::Transport { class: "io" })?;
     if text.len() > max_bytes {
         return Err(PollError::Oversized { limit: max_bytes });
     }
+    Ok(Some(text))
+}
+
+/// Read the Cline session, read-only, from `path`. A missing file and a
+/// malformed or credential-less one both yield `None`; a non-regular file is
+/// refused. Only the `cline` entry's `settings` is consulted, with Cline's
+/// own precedence (`auth.accessToken`, then `apiKey`, then `auth.apiKey`).
+pub fn clinepass_session(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<ClinePassSession>, PollError> {
+    let Some(text) = read_session_file(path, max_bytes)? else {
+        return Ok(None);
+    };
     Ok(parse_clinepass_session(&text))
 }
 
@@ -706,6 +723,138 @@ pub fn poll_clinepass(
 ) -> Result<ProviderUsageSnapshot, PollError> {
     let body = dispatch(&PollRequest::get(endpoint, bearer(secret)?), limits)?;
     parse_clinepass_limits(&body)
+}
+
+/// Access token and account id read from Codex's `auth.json`, kept inside
+/// [`PollSecret`] so no rendering reveals them.
+#[derive(Debug, Clone)]
+pub struct CodexPlanSession {
+    access: PollSecret,
+    account: PollSecret,
+}
+
+impl CodexPlanSession {
+    /// Access token sent as a bearer credential by [`poll_codex_plan`].
+    pub fn access(&self) -> &PollSecret {
+        &self.access
+    }
+
+    /// Account id sent in `chatgpt-account-id` by [`poll_codex_plan`].
+    pub fn account(&self) -> &PollSecret {
+        &self.account
+    }
+}
+
+/// Read the Codex sign-in, read-only, from `path`. Missing, unparsable,
+/// `auth_mode == "apikey"`, or token-less files yield `Ok(None)`; a
+/// non-regular file or an access token without `tokens.account_id` is refused.
+pub fn codex_session(path: &Path, max_bytes: usize) -> Result<Option<CodexPlanSession>, PollError> {
+    let Some(text) = read_session_file(path, max_bytes)? else {
+        return Ok(None);
+    };
+    parse_codex_session(&text)
+}
+
+fn parse_codex_session(text: &str) -> Result<Option<CodexPlanSession>, PollError> {
+    let Ok(root) = parse_json(text) else {
+        return Ok(None);
+    };
+    if !root.is_object() || text_field(&root, "auth_mode") == Some("apikey") {
+        return Ok(None);
+    }
+    let Some(tokens) = obj_field(&root, "tokens") else {
+        return Ok(None);
+    };
+    let Some(access) = text_field(tokens, "access_token") else {
+        return Ok(None);
+    };
+    let Some(account) = text_field(tokens, "account_id") else {
+        return Err(PollError::Invalid {
+            reason: "codex auth.json has an access token without tokens.account_id".to_owned(),
+        });
+    };
+    Ok(Some(CodexPlanSession {
+        access: PollSecret::new(access),
+        account: PollSecret::new(account),
+    }))
+}
+
+fn codex_window(raw: Option<&Value>) -> Result<LaneReading, PollError> {
+    let Some(window) = raw.filter(|value| !value.is_null()) else {
+        return Ok(LaneReading::Unavailable);
+    };
+    if !window.is_object() {
+        return Err(parse_err("codex rate window must be an object"));
+    }
+    let percent = number_field(window, "used_percent")
+        .ok_or_else(|| parse_err("used_percent must be a finite number"))?;
+    let window_minutes = match window.get("limit_window_seconds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => {
+            let Some(secs) = number.as_i64() else {
+                return Err(parse_err("limit_window_seconds must be an integer"));
+            };
+            if secs > 0 {
+                let mins = u32::try_from(secs / 60)
+                    .map_err(|_error| parse_err("limit_window_seconds is out of range"))?;
+                Some(mins)
+            } else {
+                None
+            }
+        }
+        Some(_) => return Err(parse_err("limit_window_seconds must be an integer or null")),
+    };
+    let resets_at = match window.get("reset_at") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(0) => None,
+            Some(secs) if secs > 0 => Some(
+                Timestamp::from_second(secs)
+                    .map_err(|_error| parse_err("reset_at is outside the timestamp range"))?,
+            ),
+            _ => return Err(parse_err("reset_at must be a non-negative integer")),
+        },
+        Some(_) => return Err(parse_err("reset_at must be an integer or null")),
+    };
+    let reset_description = match window.get("reset_after_seconds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => {
+            let Some(secs) = number.as_i64() else {
+                return Err(parse_err("reset_after_seconds must be an integer"));
+            };
+            (secs > 0).then(|| format!("resets in {secs}s"))
+        }
+        Some(_) => return Err(parse_err("reset_after_seconds must be an integer or null")),
+    };
+    Ok(lane(percent, window_minutes, resets_at, reset_description))
+}
+
+/// Parse the `/backend-api/wham/usage` response: `rate_limit.primary_window`
+/// and `rate_limit.secondary_window` fill the primary and secondary lanes with
+/// raw `used_percent`, and `tertiary` stays unavailable.
+pub fn parse_codex_usage(body: &str) -> Result<ProviderUsageSnapshot, PollError> {
+    let root = root_object(body)?;
+    let rate_limit =
+        obj_field(&root, "rate_limit").ok_or_else(|| parse_err("rate_limit must be an object"))?;
+    let mut snapshot = ProviderUsageSnapshot::empty("codex");
+    snapshot.primary = codex_window(rate_limit.get("primary_window"))?;
+    snapshot.secondary = codex_window(rate_limit.get("secondary_window"))?;
+    Ok(snapshot)
+}
+
+/// Poll `endpoint` (the documented
+/// `https://chatgpt.com/backend-api/wham/usage` URL) with the access token
+/// and account id from [`codex_session`].
+pub fn poll_codex_plan(
+    endpoint: &str,
+    session: &CodexPlanSession,
+    limits: &PollLimits,
+) -> Result<ProviderUsageSnapshot, PollError> {
+    let mut headers = bearer(&session.access)?;
+    require_secret(&session.account)?;
+    headers.push(("chatgpt-account-id", session.account.expose().to_owned()));
+    let body = dispatch(&PollRequest::get(endpoint, headers), limits)?;
+    parse_codex_usage(&body)
 }
 
 /// Parse the `/user/balance` response: per-currency `balance_infos`; USD is

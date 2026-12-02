@@ -52,11 +52,25 @@ Fixture example: `tests/fixtures/codex/sessions/2026/10/13/rollout-main.jsonl`.
 
 ## Auth material
 
-None. Rollouts carry token counts and model ids, no credentials. The registry
-row (`assets/usage-providers.json`, id `codex`) also records the provider's
-own endpoints (`https://chatgpt.com/backend-api/wham/usage` and
-`.../rate-limit-reset-credits`) and token file `~/.codex/auth.json`; those are
-registry data only, nothing in this repo polls them.
+Rollout scanning needs no credentials because rollout files carry token counts
+and model ids only.
+
+Plan-usage polling (`poll_codex_plan` in `crates/superai-usage/src/poller.rs`)
+reads the existing ChatGPT sign-in from `CODEX_HOME/auth.json` (default
+`~/.codex/auth.json`, resolved by `codex_auth_path`) through `codex_session`.
+The read is read-only and never refreshes or writes the file. It takes
+`tokens.access_token` and `tokens.account_id` into `CodexPlanSession` (both
+wrapped in `PollSecret`), returns `None` when `auth_mode` is `apikey` or no
+access token is present, and refuses symlinks, FIFOs, and access tokens without
+an `account_id`.
+
+`poll_codex_plan` sends one GET to `https://chatgpt.com/backend-api/wham/usage`
+with `Authorization: Bearer` and `chatgpt-account-id`, then parses
+`rate_limit.primary_window` and `rate_limit.secondary_window` with
+`parse_codex_usage`. The response shape in
+`tests/fixtures/usage-providers/codex-usage.json` is assumed from magpie's
+parser; no live account was polled. The second endpoint in the registry row
+(`.../rate-limit-reset-credits`) remains registry data only.
 
 ## Window strategy and reset semantics
 
@@ -79,6 +93,10 @@ artifacts make totals floors.
 
 - Reader and caps: `crates/superai-usage/src/reader/jsonl.rs`,
   `crates/superai-usage/src/reader.rs` (256 KiB record cap).
-- Fixtures: `crates/superai-usage/tests/fixtures/codex/`.
+- Poller and sign-in reader: `crates/superai-usage/src/poller.rs`
+  (`codex_session`, `parse_codex_usage`, `poll_codex_plan`).
+- Fixtures: `crates/superai-usage/tests/fixtures/codex/`,
+  `crates/superai-usage/tests/fixtures/usage-providers/codex-auth.json`,
+  `crates/superai-usage/tests/fixtures/usage-providers/codex-usage.json`.
 - Registry row: `crates/superai-usage/assets/usage-providers.json` (`codex`).
 - Harness config surface: [../harness-configs/codex-cli.md](../harness-configs/codex-cli.md).

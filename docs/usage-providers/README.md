@@ -37,6 +37,7 @@ starting index, not the source of record. All files verified 2026-10-13.
 | MiniMax | [minimax.md](minimax.md) |
 | Mistral | [mistral.md](mistral.md) |
 | ClinePass | [clinepass.md](clinepass.md) |
+| Codex plan usage | [codex-cli.md](codex-cli.md) |
 
 ## Rules every source here follows
 
