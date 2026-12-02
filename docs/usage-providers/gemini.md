@@ -26,11 +26,14 @@ bucket fills `primary`. `secondary` and `tertiary` stay unavailable.
 
 ## Auth material
 
-`gemini_session` reads `~/.gemini/oauth_creds.json` (resolved by
-`gemini_creds_path`) read-only and takes `access_token` (wrapped in
+`gemini_session` reads `$GEMINI_CLI_HOME/.gemini/oauth_creds.json` when
+`GEMINI_CLI_HOME` is set and non-blank, else `~/.gemini/oauth_creds.json`
+(resolved by `gemini_creds_path`), read-only, taking `access_token` (wrapped in
 `PollSecret`) plus an optional `project`. Refresh tokens are ignored and never
-leave the file. Missing, unparsable, or token-less files return `None`;
-symlinks, FIFOs, swapped inodes, and oversized files are refused.
+leave the file. `expiry_date` is not checked locally, so an expired stored
+token is sent as-is and surfaces as `PollError::Auth { status: 401 }`. Missing,
+unparsable, or token-less files return `None`; symlinks, FIFOs, swapped inodes,
+and oversized files are refused.
 
 ## Window strategy and reset semantics
 

@@ -612,6 +612,14 @@ fn same_regular_file(before: &std::fs::Metadata, after: &std::fs::Metadata) -> b
 }
 
 fn read_session_file(path: &Path, max_bytes: usize) -> Result<Option<String>, PollError> {
+    read_session_file_with_hook(path, max_bytes, || {})
+}
+
+fn read_session_file_with_hook(
+    path: &Path,
+    max_bytes: usize,
+    between_stat_and_open: impl FnOnce(),
+) -> Result<Option<String>, PollError> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(None);
     };
@@ -623,6 +631,7 @@ fn read_session_file(path: &Path, max_bytes: usize) -> Result<Option<String>, Po
             reason: format!("{} is not a regular file", path.display()),
         });
     }
+    between_stat_and_open();
     let file = File::open(path).map_err(|_source| PollError::Transport { class: "io" })?;
     let opened = file
         .metadata()
@@ -863,9 +872,14 @@ pub fn poll_codex_plan(
     parse_codex_usage(&body)
 }
 
-/// Gemini CLI sign-in file path: `~/.gemini/oauth_creds.json`.
-pub fn gemini_creds_path(home: &Path) -> PathBuf {
-    home.join(".gemini").join("oauth_creds.json")
+/// Gemini CLI sign-in file path: `$GEMINI_CLI_HOME/.gemini/oauth_creds.json`
+/// when `GEMINI_CLI_HOME` is set and non-blank, else `~/.gemini/oauth_creds.json`.
+pub fn gemini_creds_path(gemini_cli_home: Option<&str>, home: &Path) -> PathBuf {
+    let base = match gemini_cli_home.map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => home.to_path_buf(),
+    };
+    base.join(".gemini").join("oauth_creds.json")
 }
 
 /// Access token and optional Google Cloud project id read from Gemini CLI's
@@ -1851,6 +1865,31 @@ mod tests {
             "a swapped file with a different inode must fail the post-open identity check"
         );
         assert!(!same_regular_file(&first_meta, &dir_meta));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_session_file_refuses_a_symlink_swapped_between_stat_and_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "superai-poller-toctou-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("auth.json");
+        let decoy = dir.join("secret.json");
+        std::fs::write(&target, b"{\"ok\":true}").unwrap();
+        std::fs::write(&decoy, b"{\"secret\":true}").unwrap();
+
+        let result = read_session_file_with_hook(&target, 1024, || {
+            std::fs::remove_file(&target).unwrap();
+            std::os::unix::fs::symlink(&decoy, &target).unwrap();
+        });
+        assert!(
+            matches!(result, Err(PollError::Invalid { .. })),
+            "swapped symlink between stat and open must be refused, got {result:?}"
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 }

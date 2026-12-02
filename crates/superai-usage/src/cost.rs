@@ -474,7 +474,8 @@ fn is_snapshot_date(tail: &str) -> bool {
 impl RateTable {
     /// Rates for one provider/model pair, when priced. Exact model ids win
     /// first; otherwise another spelling within the same provider matches
-    /// through [`normalize_model_id`].
+    /// through [`normalize_model_id`] only when every colliding catalog entry
+    /// agrees on the exact same rates.
     pub fn lookup(&self, provider: &str, model: &str) -> Option<&ModelRates> {
         let models = self.providers.get(provider)?;
         if let Some(rates) = models.get(model) {
@@ -484,14 +485,18 @@ impl RateTable {
         if normalized.is_empty() {
             return None;
         }
-        if let Some(rates) = models.get(&normalized) {
-            return Some(rates);
+        let mut matched: Option<&ModelRates> = None;
+        for (key, rates) in models {
+            if normalize_model_id(key) != normalized {
+                continue;
+            }
+            match matched {
+                None => matched = Some(rates),
+                Some(first) if first == rates => {}
+                Some(_) => return None,
+            }
         }
-        models
-            .iter()
-            .filter(|(key, _)| normalize_model_id(key) == normalized)
-            .min_by_key(|(key, _)| (key.len(), key.as_str()))
-            .map(|(_, rates)| rates)
+        matched
     }
 
     /// Insert or replace one model's rates.

@@ -1224,7 +1224,19 @@ mod tests {
     #[test]
     fn gemini_session_reads_token_read_only_and_guards_non_regular_files() {
         let dir = temp_dir("gemini-session");
-        let expected_path = gemini_creds_path(&dir);
+        assert_eq!(
+            gemini_creds_path(Some("/opt/gemini-home"), &dir),
+            PathBuf::from("/opt/gemini-home/.gemini/oauth_creds.json")
+        );
+        assert_eq!(
+            gemini_creds_path(Some("  /opt/gemini-home  "), &dir),
+            PathBuf::from("/opt/gemini-home/.gemini/oauth_creds.json")
+        );
+        assert_eq!(
+            gemini_creds_path(Some("   "), &dir),
+            dir.join(".gemini").join("oauth_creds.json")
+        );
+        let expected_path = gemini_creds_path(None, &dir);
         assert_eq!(expected_path, dir.join(".gemini").join("oauth_creds.json"));
         std::fs::create_dir_all(expected_path.parent().expect("parent"))
             .unwrap_or_else(|e| panic!("mkdir: {e}"));

@@ -367,8 +367,13 @@ mod tests {
                 .is_none()
         );
         assert!(bundled.lookup("anthropic", "   ").is_none());
+    }
 
-        // Exact key wins when both an undated model and a dated snapshot carry distinct rates.
+    #[test]
+    fn colliding_aliases_return_none_on_disagreeing_rates_and_resolve_when_agreed() {
+        // Exact key wins when both an undated model and a dated snapshot carry
+        // distinct rates, while an uncatalogued alias stays unpriced rather
+        // than guessing between disagreeing rates.
         let mut custom = RateTable::bundled().unwrap();
         custom.insert(
             "anthropic",
@@ -389,14 +394,67 @@ mod tests {
                 .to_string(),
             "4"
         );
-        assert_eq!(
+        assert!(
             custom
+                .lookup("anthropic", "claude-sonnet-4-5-20251001")
+                .is_none(),
+            "disagreeing colliding keys must leave an unknown alias unpriced"
+        );
+
+        // Colliding vendor-prefixed entries under one aggregator provider keep
+        // their exact rates, never borrow another vendor's rate on an alias,
+        // and still resolve when every colliding entry agrees on rates.
+        let mut aggregator = RateTable::default();
+        let make_rate = |input: &str| ModelRates {
+            input: Usd::parse_rate_per_mtok(input).unwrap(),
+            output: Usd::parse_rate_per_mtok("10").unwrap(),
+            cache_read: None,
+            cache_write: None,
+            tiers: Vec::new(),
+        };
+        aggregator.insert("gateway", "openai/gpt-5.5", make_rate("5"));
+        aggregator.insert("gateway", "azure/gpt-5.5", make_rate("4"));
+        aggregator.insert("gateway", "aws-mantle/gpt-5.5", make_rate("5.5"));
+        assert_eq!(
+            aggregator
+                .lookup("gateway", "openai/gpt-5.5")
+                .unwrap()
+                .input
+                .to_string(),
+            "5"
+        );
+        assert_eq!(
+            aggregator
+                .lookup("gateway", "azure/gpt-5.5")
+                .unwrap()
+                .input
+                .to_string(),
+            "4"
+        );
+        assert!(
+            aggregator
+                .lookup("gateway", "openai/gpt-5.5-20260201")
+                .is_none(),
+            "must not guess another vendor's rate when colliding keys disagree"
+        );
+        assert!(
+            aggregator
+                .lookup("gateway", "aws-mantle/gpt-5.5-20260201")
+                .is_none(),
+            "must not guess another vendor's rate when colliding keys disagree"
+        );
+
+        let mut agreed = RateTable::default();
+        agreed.insert("anthropic", "claude-sonnet-4-5", make_rate("3"));
+        agreed.insert("anthropic", "claude-sonnet-4-5-20250929", make_rate("3"));
+        assert_eq!(
+            agreed
                 .lookup("anthropic", "claude-sonnet-4-5-20251001")
                 .unwrap()
                 .input
                 .to_string(),
             "3",
-            "canonical undated model must win over an unrelated dated snapshot"
+            "colliding entries with identical rates resolve unambiguously"
         );
     }
 }

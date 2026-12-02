@@ -93,7 +93,9 @@ exact keys first, then normalize within the same provider by lowercasing,
 stripping any vendor prefix, folding version separators (`.` or `p` between
 digits) and whitespace/underscores into `-`, and stripping trailing `YYYYMMDD`
 or `YYMMDD` snapshot dates so dated ids like `claude-sonnet-4-5-20250929` match
-`claude-sonnet-4-5`. No peak-hour pricing is applied.
+`claude-sonnet-4-5`. If multiple catalog keys normalize to the same id with
+different rates, the lookup returns unpriced rather than guessing. No peak-hour
+pricing is applied.
 
 ## Upstream links
 
