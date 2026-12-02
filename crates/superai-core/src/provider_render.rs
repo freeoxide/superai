@@ -250,10 +250,8 @@ fn name_or_id(display_name: &str, id: &str) -> String {
     }
 }
 
-/// The base the `@ai-sdk/anthropic` package sends `messages` from: the root
-/// Claude Code reaches by appending `/v1/messages`, with that `/v1`; a root
-/// that ends there already stays. `None` when a query or a fragment ends the
-/// path first.
+/// The root Claude Code appends `/v1/messages` to, carrying that `/v1` for
+/// `@ai-sdk/anthropic`; `None` when a query or a fragment ends the path first.
 fn anthropic_sdk_base(root: &str) -> Option<String> {
     if root.contains(['?', '#']) {
         return None;
@@ -298,11 +296,13 @@ fn opencode_package(
 }
 
 /// Why an id cannot name a provider entry: the engine splits a selector on
-/// dots, so a dot in the id would reach a key inside another provider's entry.
+/// dots and trims each part, so the id has to come back as one part, unchanged.
 fn entry_id_flaw(id: &str) -> Option<String> {
-    id.contains('.').then(|| {
+    let mut parts = superai_config::executor::key_parts(id);
+    let verbatim = parts.next() == Some(id) && parts.next().is_none();
+    (!verbatim).then(|| {
         format!(
-            "provider id `{id}` holds a dot, which separates the levels of a selector; as an entry name it would reach a key inside another provider's entry"
+            "provider id {id:?} cannot be an entry name: the engine splits a selector on dots and trims each part, so the id would address another provider's entry or a key inside it"
         )
     })
 }
@@ -1931,11 +1931,8 @@ fn plan_change(
     })
 }
 
-/// Remove the endpoint and model of the one openai-compatible provider on a
-/// Cline surface; `Err` when the file is on another provider or holds neither
-/// key, so no plan is left that a commit would refuse. No provider change
-/// writes the key beside them, and what Cline reads without `apiProvider` is
-/// not established: both stay, and the lines say so.
+/// Take the endpoint and model of Cline's openai-compatible provider; `Err` when the file is
+/// on another provider or holds neither. The key and `apiProvider` stay, and the lines say so.
 fn remove_cline_provider(
     current: &Value,
     surface_id: &str,
@@ -1976,6 +1973,8 @@ fn remove_cline_provider(
     if let Some(key) = value_at(current, "openAiApiKey") {
         diff.kept("openAiApiKey", key);
     }
+    // Cline stays on the provider `apiProvider` names: what it reads without
+    // that key is not established, so no removal takes it.
     if let Some(selected) = value_at(current, "apiProvider") {
         diff.kept("apiProvider", selected);
     }
@@ -4386,9 +4385,8 @@ mod tests {
         value["provider"][provider.id.as_str()].clone()
     }
 
-    /// `npm` follows the provider's protocol, and an anthropic-protocol
-    /// provider is pointed at the versioned root its package sends `messages`
-    /// from: the endpoint Claude Code takes, then `/v1`.
+    /// `npm` follows the provider's protocol; an anthropic one is pointed at the
+    /// versioned root its package sends `messages` from.
     #[test]
     fn opencode_npm_and_endpoint_follow_the_protocol() {
         let dir = tmp_dir("opencode-npm");
@@ -4444,9 +4442,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// The anthropic package sends `messages` from the root Claude Code reaches
-    /// by appending `/v1/messages`, so its base carries that `/v1` exactly once.
-    /// A root a query or a fragment ends first gives no base, so nothing renders.
+    /// The anthropic package sends `messages` from the root Claude Code appends
+    /// `/v1/messages` to, so its base carries that `/v1` once; with a query or fragment, none.
     #[test]
     fn the_anthropic_package_takes_the_versioned_root_as_its_base() {
         let dir = tmp_dir("opencode-anthropic-root");
@@ -4622,149 +4619,232 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// A table-strategy harness, a file of its own whose entry `glm` holds a key
-    /// a dotted id names once the engine splits it, that id, and whether the
-    /// harness takes a model list.
-    struct DottedIdCase {
+    /// A table-strategy harness, a file of its own with an entry `glm`, two ids
+    /// the engine does not reproduce verbatim, and whether it takes a model list.
+    struct AlienIdCase {
         adapter: Box<dyn Adapter>,
         seed: &'static str,
-        leaf: &'static str,
+        // One names a key inside `glm` once the selector is split; one trims to `glm`.
+        ids: [&'static str; 2],
         lists_models: bool,
     }
 
-    fn dotted_id_cases() -> [DottedIdCase; 4] {
+    fn alien_id_cases() -> [AlienIdCase; 4] {
         [
-            DottedIdCase {
+            AlienIdCase {
                 adapter: Box::new(crate::adapters::codex_cli::CodexCliAdapter::new().unwrap()),
                 seed: "[model_providers.glm]\nname = \"GLM\"\nbase_url = \"https://api.example.com/v1\"\nhttp_headers = { \"X-Trace\" = \"on\" }\n",
-                leaf: "glm.http_headers",
+                ids: ["glm.http_headers", " glm"],
                 lists_models: false,
             },
-            DottedIdCase {
+            AlienIdCase {
                 adapter: Box::new(crate::adapters::kimi_code::KimiCodeAdapter::new().unwrap()),
                 seed: "[providers.glm]\nbase_url = \"https://api.example.com/v1\"\n",
-                leaf: "glm.base_url",
+                ids: ["glm.base_url", "glm\u{a0}"],
                 lists_models: false,
             },
-            DottedIdCase {
+            AlienIdCase {
                 adapter: Box::new(crate::adapters::hermes::HermesAdapter::new().unwrap()),
                 seed: "providers:\n  glm:\n    base_url: https://api.example.com/v1\n",
-                leaf: "glm.base_url",
+                ids: ["glm.base_url", "\u{3000}glm"],
                 lists_models: false,
             },
-            DottedIdCase {
+            AlienIdCase {
                 adapter: Box::new(crate::adapters::opencode::OpenCodeAdapter::new().unwrap()),
                 seed: r#"{"provider": {"glm": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "https://api.example.com/v1"}}}}"#,
-                leaf: "glm.options",
+                ids: ["glm.options", " glm"],
                 lists_models: true,
             },
         ]
     }
 
-    /// The engine splits a selector on dots, so an id holding one would name a
-    /// key inside another provider's entry. Every table strategy that splices
-    /// the id into a selector refuses to render under it, and writes nothing.
-    #[test]
-    fn a_dotted_provider_id_renders_on_no_table_strategy() {
-        let dir = tmp_dir("dotted-id-render");
-        for case in dotted_id_cases() {
-            let adapter = case.adapter.as_ref();
-            let provider = universal_provider(case.leaf);
-            let instance = instance_in(&dir, adapter.id().as_str(), "dotted");
-            let apply = ProviderChange::AddOrUpdate {
-                provider: &provider,
-            };
-            let target = preview_provider_change(&instance, adapter, &apply).path;
-            std::fs::write(&target, case.seed).unwrap();
-
-            let RenderOutcome::Unsupported(reason) =
-                render_provider_into_adapter(&provider, None, adapter, &instance)
-            else {
-                panic!("{}: rendered under a dotted id", adapter.id())
-            };
-            assert!(
-                reason.reason.contains("holds a dot"),
-                "{}: {}",
+    /// Render under `provider` is refused with the entry-name reason, the preview
+    /// is unsupported, and the file at `target` still reads `seed`.
+    fn assert_no_render(
+        instance: &Instance,
+        adapter: &dyn Adapter,
+        provider: &ProviderDefinition,
+        target: &std::path::Path,
+        seed: &str,
+    ) {
+        let RenderOutcome::Unsupported(reason) =
+            render_provider_into_adapter(provider, None, adapter, instance)
+        else {
+            panic!(
+                "{}: rendered under {:?}",
                 adapter.id(),
-                reason.reason
-            );
-            let preview = preview_provider_change(&instance, adapter, &apply);
-            assert!(
-                !preview.supported && preview.edits.is_empty(),
-                "{}: {preview:?}",
-                adapter.id()
-            );
-            assert_eq!(
-                std::fs::read_to_string(&target).unwrap(),
-                case.seed,
-                "{}",
-                adapter.id()
-            );
+                provider.id.as_str()
+            )
+        };
+        assert!(
+            reason.reason.contains("cannot be an entry name"),
+            "{}: {}",
+            adapter.id(),
+            reason.reason
+        );
+        let preview =
+            preview_provider_change(instance, adapter, &ProviderChange::AddOrUpdate { provider });
+        assert!(
+            !preview.supported && preview.edits.is_empty(),
+            "{}: {preview:?}",
+            adapter.id()
+        );
+        assert_eq!(std::fs::read_to_string(target).unwrap(), seed);
+    }
+
+    /// `change` is refused before any operation, by the preview and by the
+    /// commit, and the file at `target` still reads `seed`.
+    fn assert_no_change(
+        instance: &Instance,
+        adapter: &dyn Adapter,
+        change: &ProviderChange<'_>,
+        target: &std::path::Path,
+        seed: &str,
+    ) {
+        let preview = preview_provider_change(instance, adapter, change);
+        assert!(
+            preview.edits.is_empty()
+                && preview
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("cannot be an entry name")),
+            "{change:?}: {preview:?}"
+        );
+        assert!(
+            matches!(
+                commit_provider_change(instance, adapter, change, &ProviderChangeOptions::default()),
+                Err(CoreError::Validation { field, .. }) if field == "provider"
+            ),
+            "{change:?} committed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            seed,
+            "{change:?}: `glm` and its keys stay"
+        );
+    }
+
+    /// The engine splits a selector on dots and trims each part, so an id it does
+    /// not reproduce as one part is refused by every table strategy: nothing renders.
+    #[test]
+    fn an_id_the_engine_would_not_reproduce_renders_on_no_table_strategy() {
+        let dir = tmp_dir("alien-id-render");
+        for case in alien_id_cases() {
+            let adapter = case.adapter.as_ref();
+            let instance = instance_in(&dir, adapter.id().as_str(), "alien");
+            for id in case.ids {
+                let provider = universal_provider(id);
+                let target = preview_provider_change(
+                    &instance,
+                    adapter,
+                    &ProviderChange::AddOrUpdate {
+                        provider: &provider,
+                    },
+                )
+                .path;
+                std::fs::write(&target, case.seed).unwrap();
+                assert_no_render(&instance, adapter, &provider, &target, case.seed);
+            }
         }
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// A removal or a model list under a dotted id is refused before any
-    /// operation is built, so the key inside the other entry stays.
-    #[test]
-    fn a_dotted_provider_id_removes_no_key_inside_another_entry() {
-        let dir = tmp_dir("dotted-id-removal");
-        for case in dotted_id_cases() {
-            let adapter = case.adapter.as_ref();
-            let dotted = ProviderId::new(case.leaf).unwrap();
-            let provider = universal_provider(case.leaf);
-            let instance = instance_in(&dir, adapter.id().as_str(), "dotted");
-            let target = preview_provider_change(
-                &instance,
-                adapter,
-                &ProviderChange::AddOrUpdate {
-                    provider: &provider,
-                },
-            )
-            .path;
-            std::fs::write(&target, case.seed).unwrap();
-
-            let removal = ProviderChange::RemoveProvider {
-                provider_id: &dotted,
+    /// A removal under `provider`'s id, and a model list where the harness takes
+    /// one, is refused before any operation; the file at `target` still reads `seed`.
+    fn assert_removes_nothing(
+        instance: &Instance,
+        adapter: &dyn Adapter,
+        provider: &ProviderDefinition,
+        lists_models: bool,
+        target: &std::path::Path,
+        seed: &str,
+    ) {
+        assert_no_change(
+            instance,
+            adapter,
+            &ProviderChange::RemoveProvider {
+                provider_id: &provider.id,
                 reassign_to: None,
-            };
-            let refused = |change: &ProviderChange<'_>| {
-                let preview = preview_provider_change(&instance, adapter, change);
-                assert!(
-                    preview.edits.is_empty()
-                        && preview
-                            .warnings
-                            .iter()
-                            .any(|warning| warning.contains("holds a dot")),
-                    "{}: {change:?}: {preview:?}",
-                    adapter.id()
-                );
-                assert!(
-                    matches!(
-                        commit_provider_change(
-                            &instance,
-                            adapter,
-                            change,
-                            &ProviderChangeOptions::default()
-                        ),
-                        Err(CoreError::Validation { field, .. }) if field == "provider"
-                    ),
-                    "{}: {change:?} committed",
-                    adapter.id()
-                );
-                assert_eq!(
-                    std::fs::read_to_string(&target).unwrap(),
+            },
+            target,
+            seed,
+        );
+        if lists_models {
+            assert_no_change(
+                instance,
+                adapter,
+                &ProviderChange::SyncModelList { provider },
+                target,
+                seed,
+            );
+        }
+    }
+
+    /// A removal or a model list under such an id is refused before any operation
+    /// is built, so the entry the id would have reached stays as it was.
+    #[test]
+    fn an_id_the_engine_would_not_reproduce_removes_nothing() {
+        let dir = tmp_dir("alien-id-removal");
+        for case in alien_id_cases() {
+            let adapter = case.adapter.as_ref();
+            let instance = instance_in(&dir, adapter.id().as_str(), "alien");
+            for id in case.ids {
+                let provider = universal_provider(id);
+                let target = preview_provider_change(
+                    &instance,
+                    adapter,
+                    &ProviderChange::AddOrUpdate {
+                        provider: &provider,
+                    },
+                )
+                .path;
+                std::fs::write(&target, case.seed).unwrap();
+                assert_removes_nothing(
+                    &instance,
+                    adapter,
+                    &provider,
+                    case.lists_models,
+                    &target,
                     case.seed,
-                    "{}: {change:?}: the key inside `glm` stays",
-                    adapter.id()
                 );
-            };
-            refused(&removal);
-            if case.lists_models {
-                refused(&ProviderChange::SyncModelList {
-                    provider: &provider,
-                });
             }
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An id the engine reproduces as one part lands in an entry of its own, where
+    /// the applied lines say it does.
+    #[test]
+    fn an_id_the_engine_reproduces_names_an_entry_of_its_own() {
+        let dir = tmp_dir("own-entry-id");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let seed = r#"{"provider": {"glm": {"npm": "@ai-sdk/openai-compatible"}}}"#;
+        for id in ["my-gateway", "my_gateway", "a b", "prov-δelta", "glm2"] {
+            let instance = instance_in(&dir, "opencode", "own");
+            let config = instance.config_root.as_path().join("opencode.json");
+            std::fs::write(&config, seed).unwrap();
+            let outcome = commit_add(&instance, &oc, &universal_provider(id));
+            let after: Value =
+                serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+            assert_eq!(
+                after["provider"][id]["npm"], "@ai-sdk/openai-compatible",
+                "{id:?}: {after}"
+            );
+            assert_eq!(
+                after["provider"]["glm"],
+                serde_json::json!({"npm": "@ai-sdk/openai-compatible"})
+            );
+            assert_eq!(
+                after["provider"].as_object().unwrap().len(),
+                2,
+                "{id:?}: {after}"
+            );
+            assert!(
+                outcome.applied.iter().any(|line| line
+                    == &format!("provider.{id}.npm: (absent) -> @ai-sdk/openai-compatible")),
+                "{id:?}: {:?}",
+                outcome.applied
+            );
         }
         drop(std::fs::remove_dir_all(&dir));
     }
@@ -5327,10 +5407,8 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// Current Codex builds speak responses alone, so a provider serving it, by
-    /// itself or through a variant, goes on that wire and against the endpoint
-    /// serving it; a chat-only provider keeps the chat wire. trae-agent declares
-    /// no Codex shape, so the same provider keeps the chat wire there.
+    /// Codex speaks responses alone, so a provider serving it, by itself or through a variant,
+    /// goes on that wire and endpoint; a chat-only provider and trae-agent keep the chat wire.
     #[test]
     fn codex_takes_the_responses_wire_from_the_endpoint_that_serves_it() {
         let dir = tmp_dir("codex-responses-wire");
@@ -5828,9 +5906,8 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// A pin a change leaves in place is listed with its value, so the user
-    /// sees a pin left over from an earlier provider. A removal takes the model
-    /// slots the removed provider wrote and keeps the pin of the user's.
+    /// A pin a change leaves in place is listed with its value; a removal takes the
+    /// model slots the removed provider wrote and keeps the pin of the user's.
     #[test]
     fn a_role_pin_left_in_place_is_listed_with_its_value() {
         let dir = tmp_dir("claude-roles-kept");
@@ -7265,9 +7342,8 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// Inspect reads back what the render wrote: the provider by its endpoint,
-    /// found under `openai_compatible` where Zed nests it, with a compatible
-    /// verdict. An entry the catalog does not hold is reported under its name.
+    /// Inspect finds the provider by its endpoint under `openai_compatible`, where
+    /// Zed nests it; an entry the catalog lacks is reported under its name.
     #[test]
     fn zed_inspect_sees_the_provider_its_render_wrote() {
         let dir = tmp_dir("zed-inspect");
@@ -7744,9 +7820,8 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// Removal takes the endpoint and model of the one openai-compatible
-    /// provider and nothing else: the key and the selected provider stay, and
-    /// the lines say so. With no key in the file, no line claims one stays.
+    /// Removal takes the endpoint and model and nothing else: the key and the selected
+    /// provider stay, and the lines say so. With no key, no line claims one stays.
     #[test]
     fn cline_removal_takes_the_endpoint_and_model_and_leaves_the_key() {
         let dir = tmp_dir("cline-removal");

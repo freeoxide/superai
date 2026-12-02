@@ -1037,8 +1037,7 @@ mod tests {
     }
 
     /// A catalog served only as messages gives the anthropic protocol on the base without
-    /// `/v1`, with no variant: Claude Code appends that itself, and `OpenCode`'s anthropic
-    /// package takes the same base with it, the root it sends `messages` from.
+    /// `/v1`; `OpenCode`'s anthropic package takes that base with the `/v1` Claude Code appends.
     #[test]
     fn a_catalog_served_only_as_messages_stays_on_the_messages_base() {
         let home = temp_dir_unique("provider-import-messages");
@@ -1099,9 +1098,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&roots));
     }
 
-    /// Codex speaks responses alone on current builds, and the definition carries a
-    /// responses endpoint beside its chat default: its entry goes on that wire, against the
-    /// `/v1` base.
+    /// Codex speaks responses alone, and the definition carries a responses endpoint beside
+    /// its chat default: its entry goes on that wire, against the `/v1` base.
     #[test]
     fn the_stored_definition_renders_for_codex_on_the_responses_wire() {
         let home = temp_dir_unique("provider-import-codex");

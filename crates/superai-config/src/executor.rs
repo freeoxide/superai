@@ -76,15 +76,18 @@ fn render_slot(op: &Operation, value: Option<&Value>) -> String {
     }
 }
 
+/// The parts of a key selector as the engine addresses them: split on dots,
+/// each part trimmed, empty parts dropped.
+pub fn key_parts(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split('.')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+}
+
 /// Canonical addressed form: dotted for `Key`/`TomlTable`, typed otherwise.
 fn selector_address(selector: &Selector) -> String {
     match selector {
-        Selector::Key(k) => k
-            .split('.')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("."),
+        Selector::Key(k) => key_parts(k).collect::<Vec<_>>().join("."),
         Selector::TomlTable(parts) => parts.join("."),
         other => other.to_typed_string(),
     }
@@ -251,12 +254,7 @@ fn key_target(selector: &Selector, path: &Path, op: &Operation) -> Result<(Vec<S
             ));
         }
     };
-    let segments: Vec<String> = raw
-        .split('.')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let segments: Vec<String> = key_parts(raw).map(str::to_owned).collect();
     let Some(leaf) = segments.last().cloned() else {
         return Err(ConfigError::unsupported_operation(
             path,

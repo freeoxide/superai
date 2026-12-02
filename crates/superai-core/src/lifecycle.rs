@@ -4202,8 +4202,7 @@ pub fn reconfigure_with_home(
     adapter.validate_instance(updated_instance)?;
 
     // Re-resolve capabilities and health without persisting mirrors (INS-06);
-    // reconfigure never fires a live network probe. A catalog that will not
-    // load resolves against nothing, and the diagnostics name it.
+    // reconfigure never fires a live network probe, and names a catalog that will not load.
     let (providers, catalog_unavailable) = match crate::provider::load_all_providers(home) {
         Ok(providers) => (providers, None),
         Err(e) => (Vec::new(), Some(e.to_string())),
@@ -7843,8 +7842,7 @@ mod tests {
     }
 
     /// INS-06: `ApplyProvider` writes a bundled provider into a Zed instance as an
-    /// `openai_compatible` entry, in the file the Zed that superai's wrapper launches
-    /// reads, and the result detects the provider it wrote.
+    /// `openai_compatible` entry where the wrapped Zed reads it, and the result detects it.
     #[test]
     fn reconfigure_applies_a_bundled_provider_to_a_zed_instance() {
         let tmp = unique_temp("reconfigure_zed_provider");
@@ -9417,8 +9415,7 @@ mod tests {
     }
 
     /// A reconfigure with no provider action of its own goes through under a catalog that
-    /// will not load, and its result names the catalog rather than reporting capabilities
-    /// against nothing without a word.
+    /// will not load, and its result names the catalog.
     #[test]
     fn a_reconfigure_result_names_a_catalog_that_will_not_load() {
         let tmp = unique_temp("reconfigure_catalog");
