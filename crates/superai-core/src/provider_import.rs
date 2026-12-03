@@ -742,10 +742,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&home));
     }
 
-    /// The stored definition serves the routes the models share and loads back equal; it came
-    /// from one request for the model list alone, which carried no credential.
     #[test]
-    fn the_stored_definition_loads_back_and_serves_the_shared_routes() {
+    fn the_stored_definition_loads_back_and_serves_all_three_protocols() {
         let home = temp_dir_unique("provider-import-store");
         let (gateway, imported) = imported_with_drops(&home);
         let provider = &imported.provider;
