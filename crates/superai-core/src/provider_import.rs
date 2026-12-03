@@ -86,9 +86,6 @@ pub enum ImportError {
     /// Every model was dropped, or the gateway lists none.
     #[error("gateway lists no model to import")]
     NoModels,
-    /// A definition has to name one set of protocols for all its models.
-    #[error("no protocol serves every listed model")]
-    NoCommonProtocol,
     /// A definition of this id is stored already; an import never writes over a file.
     #[error("provider `{id}` is imported already, at {path}")]
     AlreadyImported {
@@ -216,6 +213,7 @@ fn split_loopback_url(url: &str) -> Result<(String, &str), ImportError> {
     }
     if let Some(port) = port
         && (port.is_empty()
+            || port.starts_with('0')
             || !port.bytes().all(|b| b.is_ascii_digit())
             || !matches!(port.parse::<u16>(), Ok(n) if n > 0))
     {
@@ -323,54 +321,10 @@ struct Card {
     display_name: Option<String>,
     #[serde(default)]
     context_length: Option<u32>,
-    #[serde(default)]
-    supports: Vec<Route>,
 }
 
-/// The gateway routes that name a protocol here; any other route it lists is no protocol.
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum Route {
-    Messages,
-    ChatCompletions,
-    Responses,
-    #[serde(other)]
-    Other,
-}
-
-/// The routes every listed model is served on.
-#[derive(Clone, Copy)]
-struct Common {
-    messages: bool,
-    chat: bool,
-    responses: bool,
-}
-
-impl Common {
-    /// The routes one model's `supports` names.
-    fn serving(supports: &[Route]) -> Self {
-        Self {
-            messages: supports.contains(&Route::Messages),
-            chat: supports.contains(&Route::ChatCompletions),
-            responses: supports.contains(&Route::Responses),
-        }
-    }
-
-    /// The routes this one and `other` both name.
-    fn shared_with(self, other: Self) -> Self {
-        Self {
-            messages: self.messages && other.messages,
-            chat: self.chat && other.chat,
-            responses: self.responses && other.responses,
-        }
-    }
-}
-
-/// The models worth an entry, the routes they share, and the ids left out: a
-/// blank one, one with a control character, or one listed twice.
 struct Catalog {
     models: Vec<ModelInfo>,
-    routes: Common,
     dropped: Vec<String>,
 }
 
@@ -391,13 +345,8 @@ fn catalog(cards: Vec<Card>) -> Result<Catalog, ImportError> {
         };
         dropped.push(format!("model {:?} {flaw}", card.id));
     }
-    let routes = kept
-        .iter()
-        .map(|card| Common::serving(&card.supports))
-        .reduce(Common::shared_with)
-        .ok_or(ImportError::NoModels)?;
-    if !(routes.messages || routes.chat || routes.responses) {
-        return Err(ImportError::NoCommonProtocol);
+    if kept.is_empty() {
+        return Err(ImportError::NoModels);
     }
     let models = kept
         .into_iter()
@@ -419,15 +368,9 @@ fn catalog(cards: Vec<Card>) -> Result<Catalog, ImportError> {
             supports_reasoning: false,
         })
         .collect();
-    Ok(Catalog {
-        models,
-        routes,
-        dropped,
-    })
+    Ok(Catalog { models, dropped })
 }
 
-/// Chat on `/v1` is the primary protocol when shared, else responses, else messages on the
-/// base without `/v1` (Claude Code appends that itself); every other shared route is a variant.
 fn definition(
     url: &ModelsUrl,
     env_var: &str,
@@ -436,62 +379,34 @@ fn definition(
     let name = url.name.as_str();
     let messages_base = format!("{}/providers/{name}", url.origin);
     let openai_base = format!("{messages_base}/v1");
-    let Common {
-        messages,
-        chat,
-        responses,
-    } = catalog.routes;
-    let (base_url, protocol) = if chat {
-        (openai_base.clone(), Protocol::OpenAiChat)
-    } else if responses {
-        (openai_base.clone(), Protocol::OpenAiResponses)
-    } else {
-        (messages_base.clone(), Protocol::Anthropic)
-    };
     let variant = |name: &str, base_url: &str, protocol: Protocol| EndpointVariant {
         name: name.to_owned(),
         base_url: base_url.to_owned(),
         protocols: vec![protocol],
     };
-    let mut endpoints = Vec::new();
-    if messages && protocol != Protocol::Anthropic {
-        endpoints.push(variant("anthropic", &messages_base, Protocol::Anthropic));
-    }
-    if chat && protocol != Protocol::OpenAiChat {
-        endpoints.push(variant("chat", &openai_base, Protocol::OpenAiChat));
-    }
-    if responses && protocol != Protocol::OpenAiResponses {
-        endpoints.push(variant(
-            "responses",
-            &openai_base,
-            Protocol::OpenAiResponses,
-        ));
-    }
+    let endpoints = vec![
+        variant("anthropic", &messages_base, Protocol::Anthropic),
+        variant("responses", &openai_base, Protocol::OpenAiResponses),
+    ];
     let mut provider =
-        ProviderDefinition::new(ProviderId::new(&format!("llmproxy-{name}"))?, base_url);
+        ProviderDefinition::new(ProviderId::new(&format!("llmproxy-{name}"))?, openai_base);
     provider.display_name = String::from(name);
-    provider.protocol = protocol;
+    provider.protocol = Protocol::OpenAiChat;
     provider.auth_style = AuthStyle::Bearer;
     provider.auth.env_var_names = vec![env_var.to_owned()];
+    provider.local_gateway = true;
     catalog.models.clone_into(&mut provider.model_list);
     provider.endpoints = endpoints;
     provider.verified_at = import_day();
-    provider.health_probes = vec![model_list_probe(protocol)];
+    provider.health_probes = vec![model_list_probe()];
     Ok(provider)
 }
 
-/// The gateway's model list as a probe, with local intent: the probe gates refuse a loopback
-/// address without it. It carries no key: the probe agent may follow an environment proxy.
-fn model_list_probe(protocol: Protocol) -> ProbeDefinition {
+fn model_list_probe() -> ProbeDefinition {
     ProbeDefinition {
         id: "model-list".to_owned(),
         kind: HealthProbeKind::ModelList,
-        path_suffix: if protocol == Protocol::Anthropic {
-            "/v1/models"
-        } else {
-            "/models"
-        }
-        .to_owned(),
+        path_suffix: "/models".to_owned(),
         method: Some("GET".to_owned()),
         headers: BTreeMap::new(),
         body_template: None,
@@ -500,7 +415,7 @@ fn model_list_probe(protocol: Protocol) -> ProbeDefinition {
         max_response_bytes: None,
         accepted_status: vec![200],
         body_contains: Some("data".to_owned()),
-        allow_private_network: true,
+        allow_private_network: false,
         rate_cost_warning: None,
     }
 }
@@ -864,10 +779,11 @@ mod tests {
             provider.endpoint_for_protocol(Protocol::OpenAiResponses),
             Some(openai_base.as_str())
         );
+        assert!(provider.local_gateway);
         let [probe] = provider.health_probes.as_slice() else {
             panic!("one probe: {:?}", provider.health_probes);
         };
-        assert!(probe.allow_private_network && !probe.uses_auth);
+        assert!(!probe.allow_private_network && !probe.uses_auth);
         assert_eq!(probe.path_suffix, "/models");
 
         let head = &gateway.heads()[0];
@@ -1006,8 +922,6 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
-    /// The probe the definition carries lets plain http to loopback through the probe gates,
-    /// which allow no private network by default, and carries no key even when one is given.
     #[test]
     fn the_imported_probe_reaches_the_loopback_gateway() {
         let home = temp_dir_unique("provider-import-probe");
@@ -1015,6 +929,10 @@ mod tests {
         let [probe] = imported.provider.health_probes.as_slice() else {
             panic!("one probe: {:?}", imported.provider.health_probes);
         };
+
+        let offline = crate::health::health_probe(&imported.provider, &HealthConfig::default());
+        assert!(offline.valid, "{}", offline.reason);
+        assert!(!offline.allow_private_network);
 
         let key = RedactedString::new("sentinel-key-9f3a");
         let result = execute_probe(
@@ -1024,7 +942,7 @@ mod tests {
             Some(&key),
         );
         assert!(result.base.valid, "{}", result.base.reason);
-        assert!(result.base.allow_private_network);
+        assert!(!result.base.allow_private_network);
         let heads = gateway.heads();
         assert_eq!(heads.len(), 2, "{heads:?}");
         assert!(
@@ -1036,70 +954,119 @@ mod tests {
         drop(std::fs::remove_dir_all(&home));
     }
 
-    /// A catalog served only as messages gives the anthropic protocol on the base without
-    /// `/v1`; `OpenCode`'s anthropic package takes that base with the `/v1` Claude Code appends.
     #[test]
-    fn a_catalog_served_only_as_messages_stays_on_the_messages_base() {
-        let home = temp_dir_unique("provider-import-messages");
-        let roots = temp_dir_unique("provider-import-messages-roots");
-        let gateway = MockGateway::start(
-            ok(&model_list(&json!([card(
-                "claude-x",
-                &["messages"],
-                Some(1000)
-            )]))),
-            1,
-        );
-        let imported =
-            import_provider(&gateway.origin, "alpha", "LLMPROXY_ALPHA_KEY", &home).unwrap();
-        let provider = &imported.provider;
-        let base = format!("{}/providers/alpha", gateway.origin);
-        assert_eq!(provider.base_url, base);
-        assert_eq!(provider.protocol, Protocol::Anthropic);
-        assert!(provider.endpoints.is_empty());
-        assert_eq!(provider.health_probes[0].path_suffix, "/v1/models");
-        assert_eq!(
-            provider.endpoint_for_protocol(Protocol::OpenAiChat),
-            None,
-            "nothing here speaks chat"
-        );
+    fn the_local_gateway_probe_refuses_redirects_off_plain_http_loopback() {
+        let home = temp_dir_unique("provider-import-probe-redirect-bounds");
+        let (_, imported) = imported(&home, 1);
+        let probe = &imported.provider.health_probes[0];
 
-        let claude = ClaudeCodeAdapter::new().unwrap();
-        let RenderOutcome::Supported(render) = render_provider_into_adapter(
-            provider,
-            None,
-            &claude,
-            &instance_in(&roots, "claude-code"),
-        ) else {
-            panic!("claude-code refused the definition");
+        let mut alt_heads = None;
+        let hop_127_0_0_2 = if let Ok(listener) = TcpListener::bind(("127.0.0.2", 0)) {
+            let addr = listener.local_addr().unwrap();
+            let heads = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&heads);
+            std::thread::spawn(move || {
+                listen(
+                    listener,
+                    1,
+                    |stream| stream.write_all(ok(r#"{"data":[]}"#).as_bytes()),
+                    recorded,
+                );
+            });
+            alt_heads = Some(heads);
+            format!("http://{addr}/hop")
+        } else {
+            "http://127.0.0.2:3456/hop".to_owned()
         };
-        assert_eq!(
-            set_value(&render, "env.ANTHROPIC_BASE_URL"),
-            Some(&Value::String(base.clone()))
-        );
-        let opencode = OpenCodeAdapter::new().unwrap();
-        let RenderOutcome::Supported(render) = render_provider_into_adapter(
-            provider,
-            None,
-            &opencode,
-            &instance_in(&roots, "opencode"),
-        ) else {
-            panic!("opencode refused the definition");
-        };
-        let entry = merged(&render, "provider.llmproxy-alpha").unwrap();
-        assert_eq!(entry["npm"], "@ai-sdk/anthropic");
-        let options = merged(&render, "provider.llmproxy-alpha.options").unwrap();
-        assert_eq!(
-            options["baseURL"],
-            format!("{base}/v1"),
-            "the package appends /messages, so the gateway's `/v1` belongs in the base"
-        );
+
+        for target in [
+            hop_127_0_0_2,
+            "http://10.255.255.1:9/latest/meta-data/".to_owned(),
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/".to_owned(),
+            "https://127.0.0.1:3456/hop".to_owned(),
+            "http://localhost:3456/hop".to_owned(),
+            "https://api.example.com/hop".to_owned(),
+        ] {
+            let redirector = MockGateway::start(
+                answer(
+                    "302 Found",
+                    &[&format!("Location: {target}"), "Content-Length: 0"],
+                    "",
+                ),
+                1,
+            );
+            let mut prov = imported.provider.clone();
+            prov.base_url = format!("{}/providers/alpha/v1", redirector.origin);
+            let res = execute_probe(&prov, probe, &HealthConfig::default(), None);
+            assert!(!res.base.valid, "{target} redirect must be refused");
+            assert!(!res.base.allow_private_network);
+            assert!(
+                res.base.reason.contains("127.0.0.1"),
+                "{target}: {}",
+                res.base.reason
+            );
+        }
+
+        if let Some(heads) = alt_heads {
+            assert!(
+                heads.lock().unwrap().is_empty(),
+                "127.0.0.2 listener must never be contacted"
+            );
+        }
         drop(std::fs::remove_dir_all(&home));
-        drop(std::fs::remove_dir_all(&roots));
     }
 
-    /// Codex speaks responses alone, and the definition carries a responses endpoint beside
-    /// its chat default: its entry goes on that wire, against the `/v1` base.
+    #[test]
+    fn the_local_gateway_allowance_does_not_open_moved_or_unmarked_definitions() {
+        let home = temp_dir_unique("provider-import-probe-moved");
+        let (_, imported) = imported(&home, 1);
+        let probe = &imported.provider.health_probes[0];
+
+        for moved_base in [
+            "http://10.255.255.1:9/latest/meta-data",
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.2:3456/providers/alpha/v1",
+            "https://127.0.0.1:3456/providers/alpha/v1",
+            "http://localhost:3456/providers/alpha/v1",
+        ] {
+            let mut moved = imported.provider.clone();
+            moved.base_url = moved_base.to_owned();
+            let err = moved.validate().unwrap_err().to_string();
+            assert!(err.contains("local_gateway"), "{moved_base}: {err}");
+            assert!(
+                !crate::health::health_probe(&moved, &HealthConfig::default()).valid,
+                "{moved_base} must fail health_probe"
+            );
+            let res = execute_probe(&moved, probe, &HealthConfig::default(), None);
+            assert!(!res.base.valid, "{moved_base} must fail execute_probe");
+        }
+
+        let mut unmarked = imported.provider.clone();
+        unmarked.local_gateway = false;
+        assert!(!crate::health::health_probe(&unmarked, &HealthConfig::default()).valid);
+        assert!(
+            !execute_probe(&unmarked, probe, &HealthConfig::default(), None)
+                .base
+                .valid
+        );
+
+        let err = crate::health::validate_base_url_for_probe(
+            "http://127.0.0.1:3456/providers/alpha/v1",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("private host"), "{err}");
+        let err = crate::template_fetch::validate_fetch_url(
+            "http://127.0.0.1:3456/providers/alpha/v1/models",
+            "loopback-check",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("https"), "{err}");
+        drop(std::fs::remove_dir_all(&home));
+    }
+
     #[test]
     fn the_stored_definition_renders_for_codex_on_the_responses_wire() {
         let home = temp_dir_unique("provider-import-codex");
@@ -1123,8 +1090,6 @@ mod tests {
         drop(std::fs::remove_dir_all(&roots));
     }
 
-    /// Import `alpha` from a gateway listing `cards` into a home of its own.
-    /// What the import left under the home comes back with its result.
     fn import_cards(
         cards: &Value,
     ) -> (
@@ -1142,47 +1107,87 @@ mod tests {
         )
     }
 
-    /// A definition names one set of protocols, so it gets the routes every
-    /// listed model is served on; with none shared, or none left, it refuses.
     #[test]
-    fn the_protocols_are_the_routes_every_listed_model_is_served_on() {
-        let (left, import) = import_cards(&json!([
-            card("a", &["messages", "chat_completions"], None),
-            card("b", &["chat_completions", "responses"], None),
-        ]));
-        let (origin, provider) = import.unwrap();
-        assert_eq!(left, ["llmproxy-alpha.json"]);
-        assert_eq!(provider.protocol, Protocol::OpenAiChat);
-        assert_eq!(provider.base_url, format!("{origin}/providers/alpha/v1"));
-        assert!(provider.endpoints.is_empty(), "messages is not shared");
+    fn every_import_exposes_all_three_protocols_regardless_of_card_supports() {
+        let shapes = [
+            json!([{"id": "static-a"}, {"id": "static-b"}]),
+            json!([card("full", ALL, Some(128_000)), {"id": "no-supports"}]),
+            json!([
+                card("chat-a", ALL, Some(128_000)),
+                card("embed-a", &["embeddings"], None),
+            ]),
+            json!([
+                card("discovered-a", &["chat_completions", "messages"], None),
+                card("discovered-b", &["chat_completions", "messages"], None),
+            ]),
+            json!([card("claude-x", &["messages"], Some(1000))]),
+        ];
 
-        // A dropped card narrows nothing.
-        let (_, import) = import_cards(&json!([
-            card("a", &["messages"], None),
-            card("a", &["responses"], None),
-        ]));
-        let (origin, provider) = import.unwrap();
-        assert_eq!(provider.protocol, Protocol::Anthropic);
-        assert_eq!(provider.base_url, format!("{origin}/providers/alpha"));
+        for cards in &shapes {
+            let (left, import) = import_cards(cards);
+            let (origin, provider) = import.unwrap();
+            let messages_base = format!("{origin}/providers/alpha");
+            let openai_base = format!("{messages_base}/v1");
 
-        for (cards, expected) in [
-            (
-                json!([
-                    card("a", &["messages"], None),
-                    card("b", &["responses"], None)
-                ]),
-                "no protocol serves every listed model",
-            ),
-            (
-                json!([card("a", &["embeddings"], None)]),
-                "no protocol serves",
-            ),
-            (json!([]), "lists no model"),
-            (json!([card(" ", &["messages"], None)]), "lists no model"),
-        ] {
+            assert_eq!(left, ["llmproxy-alpha.json"]);
+            assert!(provider.local_gateway);
+            assert_eq!(provider.protocol, Protocol::OpenAiChat);
+            assert_eq!(provider.base_url, openai_base);
+            assert_eq!(
+                provider.endpoint_for_protocol(Protocol::OpenAiChat),
+                Some(openai_base.as_str())
+            );
+            assert_eq!(
+                provider.endpoint_for_protocol(Protocol::Anthropic),
+                Some(messages_base.as_str())
+            );
+            assert_eq!(
+                provider.endpoint_for_protocol(Protocol::OpenAiResponses),
+                Some(openai_base.as_str())
+            );
+            assert_eq!(provider.health_probes[0].path_suffix, "/models");
+            assert!(!provider.health_probes[0].allow_private_network);
+        }
+
+        let roots = temp_dir_unique("provider-import-discovered-render");
+        let (_, import) = import_cards(&json!([card(
+            "discovered-a",
+            &["chat_completions", "messages"],
+            None
+        )]));
+        let (origin, provider) = import.unwrap();
+        let claude = ClaudeCodeAdapter::new().unwrap();
+        let RenderOutcome::Supported(claude_render) = render_provider_into_adapter(
+            &provider,
+            None,
+            &claude,
+            &instance_in(&roots, "claude-code"),
+        ) else {
+            panic!("claude-code refused discovered provider");
+        };
+        assert_eq!(
+            set_value(&claude_render, "env.ANTHROPIC_BASE_URL"),
+            Some(&Value::String(format!("{origin}/providers/alpha")))
+        );
+        let codex = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let RenderOutcome::Supported(codex_render) = render_provider_into_adapter(
+            &provider,
+            None,
+            &codex,
+            &instance_in(&roots, "codex-cli"),
+        ) else {
+            panic!("codex-cli refused discovered provider");
+        };
+        assert_eq!(
+            merged(&codex_render, "model_providers.llmproxy-alpha").unwrap()["wire_api"],
+            "responses"
+        );
+        drop(std::fs::remove_dir_all(&roots));
+
+        for cards in [json!([]), json!([card(" ", &["messages"], None)])] {
             let (left, import) = import_cards(&cards);
             let err = import.unwrap_err();
-            assert!(err.to_string().contains(expected), "{err}");
+            assert!(err.to_string().contains("lists no model"), "{err}");
             assert!(left.is_empty(), "a refused import stored {left:?}");
         }
     }
@@ -1223,6 +1228,7 @@ mod tests {
             "http://127.0.0.1:3456#f",
             "http://127.0.0.1:3456\n",
             "http://127.0.0.1:0",
+            "http://127.0.0.1:080",
             "http://127.0.0.1:70000",
             "http://127.0.0.1:",
             "HTTP://127.0.0.1:3456",

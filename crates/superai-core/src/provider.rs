@@ -370,6 +370,9 @@ pub struct ProviderDefinition {
     /// Health probe definitions (PRV-06).
     #[serde(default)]
     pub health_probes: Vec<ProbeDefinition>,
+    /// Marks a loopback-only local gateway; probes allow plain http on `127.0.0.1` only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_gateway: bool,
     /// Date the definition was last verified against vendor docs,
     /// `YYYY-MM-DD` (PRV-01).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,6 +402,7 @@ impl ProviderDefinition {
             capability_refs: Vec::new(),
             capabilities: Vec::new(),
             health_probes: Vec::new(),
+            local_gateway: false,
             verified_at: None,
         }
     }
@@ -416,28 +420,7 @@ impl ProviderDefinition {
                 ),
             });
         }
-        if self.base_url.trim().is_empty() {
-            return Err(CoreError::Validation {
-                field: "base_url".to_owned(),
-                reason: format!("provider `{}` base_url must not be empty", self.id),
-            });
-        }
-        let (valid, reason) = is_valid_base_url(&self.base_url);
-        if !valid {
-            return Err(CoreError::Validation {
-                field: "base_url".to_owned(),
-                reason: format!("provider `{}` base_url invalid: {reason}", self.id),
-            });
-        }
-        if self.base_url.chars().any(char::is_control) {
-            return Err(CoreError::Validation {
-                field: "base_url".to_owned(),
-                reason: format!(
-                    "provider `{}` base_url must not contain control characters",
-                    self.id
-                ),
-            });
-        }
+        self.validate_base_url()?;
         if let Some(verified) = self.verified_at.as_deref()
             && !is_iso_date(verified)
         {
@@ -507,6 +490,41 @@ impl ProviderDefinition {
             });
         }
         self.validate_model_roles()?;
+        Ok(())
+    }
+
+    fn validate_base_url(&self) -> Result<()> {
+        if self.base_url.trim().is_empty() {
+            return Err(CoreError::Validation {
+                field: "base_url".to_owned(),
+                reason: format!("provider `{}` base_url must not be empty", self.id),
+            });
+        }
+        let (valid, reason) = is_valid_base_url(&self.base_url);
+        if !valid {
+            return Err(CoreError::Validation {
+                field: "base_url".to_owned(),
+                reason: format!("provider `{}` base_url invalid: {reason}", self.id),
+            });
+        }
+        if self.base_url.chars().any(char::is_control) {
+            return Err(CoreError::Validation {
+                field: "base_url".to_owned(),
+                reason: format!(
+                    "provider `{}` base_url must not contain control characters",
+                    self.id
+                ),
+            });
+        }
+        if self.local_gateway && !crate::health::is_plain_http_loopback(&self.base_url) {
+            return Err(CoreError::Validation {
+                field: "base_url".to_owned(),
+                reason: format!(
+                    "provider `{}` is marked local_gateway so base_url must be plain http on 127.0.0.1",
+                    self.id
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -618,6 +636,15 @@ impl ProviderDefinition {
                     field: "endpoints.base_url".to_owned(),
                     reason: format!(
                         "provider `{}` endpoint `{}` base_url invalid: {reason}",
+                        self.id, variant.name
+                    ),
+                });
+            }
+            if self.local_gateway && !crate::health::is_plain_http_loopback(&variant.base_url) {
+                return Err(CoreError::Validation {
+                    field: "endpoints.base_url".to_owned(),
+                    reason: format!(
+                        "provider `{}` is marked local_gateway so endpoint `{}` base_url must be plain http on 127.0.0.1",
                         self.id, variant.name
                     ),
                 });
@@ -827,6 +854,15 @@ impl ProviderDefinition {
                     field: "health_probes.uses_auth".to_owned(),
                     reason: format!(
                         "provider `{}` probe `{}` references auth but provider auth_style is none",
+                        self.id, probe.id
+                    ),
+                });
+            }
+            if self.local_gateway && probe.allow_private_network {
+                return Err(CoreError::Validation {
+                    field: "health_probes.allow_private_network".to_owned(),
+                    reason: format!(
+                        "provider `{}` is marked local_gateway and must not enable allow_private_network on probe `{}`",
                         self.id, probe.id
                     ),
                 });
@@ -3342,6 +3378,78 @@ status: active
         );
         def.verified_at = Some("2026-08-31".to_owned());
         def.validate().unwrap();
+    }
+
+    #[test]
+    fn local_gateway_requires_plain_http_loopback_and_forbids_private_probe_flag() {
+        let mut gw = ProviderDefinition::new(
+            ProviderId::new("local-gw").unwrap(),
+            "http://127.0.0.1:3456/providers/alpha/v1",
+        );
+        gw.local_gateway = true;
+        gw.endpoints.push(EndpointVariant {
+            name: "anthropic".to_owned(),
+            base_url: "http://127.0.0.1:3456/providers/alpha".to_owned(),
+            protocols: vec![Protocol::Anthropic],
+        });
+        gw.health_probes.push(ProbeDefinition {
+            id: "models".to_owned(),
+            kind: crate::health::HealthProbeKind::ModelList,
+            path_suffix: "/models".to_owned(),
+            method: Some("GET".to_owned()),
+            headers: BTreeMap::new(),
+            body_template: None,
+            uses_auth: false,
+            timeout_ms: None,
+            max_response_bytes: None,
+            accepted_status: vec![200],
+            body_contains: Some("data".to_owned()),
+            allow_private_network: false,
+            rate_cost_warning: None,
+        });
+        gw.validate().unwrap();
+
+        let serialized = serde_json::to_string(&gw).unwrap();
+        assert!(
+            serialized.contains("\"local_gateway\":true"),
+            "{serialized}"
+        );
+        let round_trip: ProviderDefinition = serde_json::from_str(&serialized).unwrap();
+        assert!(round_trip.local_gateway);
+
+        let remote = ProviderDefinition::new(
+            ProviderId::new("remote-prov").unwrap(),
+            "https://api.example.com",
+        );
+        assert!(
+            !serde_json::to_string(&remote)
+                .unwrap()
+                .contains("local_gateway")
+        );
+
+        for bad_base in [
+            "https://127.0.0.1:3456/v1",
+            "http://127.0.0.2:3456/v1",
+            "http://10.0.0.1:3456/v1",
+            "http://169.254.169.254/latest",
+            "http://localhost:3456/v1",
+            "https://api.example.com/v1",
+        ] {
+            let mut bad = gw.clone();
+            bad.base_url = bad_base.to_owned();
+            let err = bad.validate().unwrap_err().to_string();
+            assert!(err.contains("local_gateway"), "{bad_base}: {err}");
+        }
+
+        let mut bad_variant = gw.clone();
+        bad_variant.endpoints[0].base_url = "http://10.0.0.2:3456/providers/alpha".to_owned();
+        let err = bad_variant.validate().unwrap_err().to_string();
+        assert!(err.contains("local_gateway"), "{err}");
+
+        let mut bad_probe = gw;
+        bad_probe.health_probes[0].allow_private_network = true;
+        let err = bad_probe.validate().unwrap_err().to_string();
+        assert!(err.contains("allow_private_network"), "{err}");
     }
 
     #[test]
