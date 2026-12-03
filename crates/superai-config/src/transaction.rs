@@ -4443,6 +4443,20 @@ mod tests {
         denied
     }
 
+    /// Whether the chmod actually denies this process (root bypasses).
+    #[cfg(unix)]
+    fn perm_denies_dir_write_probe(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.join("probe-write");
+        let denied = std::fs::File::create(&probe).is_err();
+        if !denied {
+            std::fs::remove_file(&probe).unwrap();
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        denied
+    }
+
     /// What to do with the parent when `ParentSync` fires (rename landed,
     /// right before the parent fsync).
     #[cfg(unix)]
@@ -4693,6 +4707,27 @@ mod tests {
         drop(std::fs::remove_dir_all(&root));
     }
 
+    /// A taken temp name is the only refusal the loop retries; any other
+    /// error from the exclusive create is returned unchanged.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stage_temp_file_surfaces_non_collision_errors_untouched() {
+        let root = tmp_root();
+        // The temp name runs 24 bytes past the target's, and Linux caps a
+        // file name at 255.
+        let over_long = root.join("a".repeat(255));
+        let err = stage_temp_file(&over_long, b"payload", None).unwrap_err();
+        match &err {
+            ConfigError::Io { source, .. } => assert_eq!(
+                source.kind(),
+                std::io::ErrorKind::InvalidFilename,
+                "the refused create must surface, got {err}"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        drop(std::fs::remove_dir_all(&root));
+    }
+
     /// A write that leaves a secret in a file other users can read is
     /// reported by the single-file boundary and by a transaction alike. A
     /// private file, a file without a secret and a fresh file report nothing.
@@ -4935,6 +4970,54 @@ mod tests {
         assert!(
             !staged.exists(),
             "the staged temp is removed after the copy"
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// The copy fallback is only for a rename that crosses devices; any other
+    /// refusal is returned unchanged and the target keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn commit_staged_file_surfaces_a_refused_rename_without_copying() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_root();
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let target = locked.join("cfg.json");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let staged = root.join("staged.tmp");
+        std::fs::write(&staged, b"new").unwrap();
+        let commit = || {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let result = commit_staged_file(&target, &staged, None, None);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            result
+        };
+        if !perm_denies_dir_write_probe(&locked) {
+            // DAC_OVERRIDE (e.g. root): the mode cannot refuse the rename, so
+            // here only the landing can be pinned.
+            commit().expect("a rename nobody refuses lands the staged bytes");
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            drop(std::fs::remove_dir_all(&root));
+            return;
+        }
+        match commit() {
+            Err(ConfigError::Io { path, source }) => {
+                assert_eq!(path, target, "the refusal is reported against the target");
+                assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("expected the refused rename, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"old",
+            "nothing may be copied over the target"
+        );
+        assert_eq!(
+            std::fs::read(&staged).unwrap(),
+            b"new",
+            "the staged file stays where it was"
         );
         drop(std::fs::remove_dir_all(&root));
     }
