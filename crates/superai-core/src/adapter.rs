@@ -1025,8 +1025,8 @@ pub enum ProviderShape {
     /// Codex CLI: a `model_providers.<id>` table holding `name`, `base_url`, `env_key`,
     /// `wire_api` and static headers. No `model_catalog_json` file is written: undocumented shape.
     CodexModelProviders,
-    /// Zed: a `language_models.openai_compatible.<id>` object holding
-    /// `api_url` and an `available_models` array of models named by `name`.
+    /// Zed: a `language_models.openai_compatible.<id>` object of `api_url` and
+    /// `available_models`, plus `agent.default_model`.
     ZedOpenAiCompatible,
     /// Cline: the flat `apiProvider`, `openAiBaseUrl` and `openAiModelId` keys
     /// of `providers.json`. No render writes the key beside them.

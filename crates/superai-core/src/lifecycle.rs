@@ -7891,11 +7891,7 @@ mod tests {
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, r#"{"theme": "one dark"}"#).unwrap();
 
-        let minimax = crate::provider::load_bundled_providers()
-            .unwrap()
-            .into_iter()
-            .find(|provider| provider.id.as_str() == "minimax")
-            .unwrap();
+        let minimax = bundled("minimax");
         let entry = "language_models.openai_compatible.minimax";
         let with_window: Vec<&str> = minimax
             .model_list
@@ -7916,43 +7912,70 @@ mod tests {
             .find(|diff| diff.surface == "zed/settings.json")
             .expect("the provider diff");
         assert_eq!(diff.path.as_path(), config, "{diff:?}");
-        assert!(
-            diff.lexical_redacted.contains(&format!(
-                "{entry}.api_url: (absent) -> {}",
-                minimax.base_url
-            )) && diff.lexical_redacted.contains(&format!(
-                "{entry}.available_models[name={}]",
-                with_window[0]
-            )),
-            "{diff:?}"
-        );
+        for expected in [
+            format!("{entry}.api_url: (absent) -> {}", minimax.base_url),
+            "agent.default_model.provider: (absent) -> minimax".to_owned(),
+            "agent.default_model.model: (absent) -> MiniMax-M2".to_owned(),
+            format!("{entry}.available_models[name={}]", with_window[0]),
+        ] {
+            assert!(diff.lexical_redacted.contains(&expected), "{diff:?}");
+        }
 
         let result = reconfigure(&registry_path, "work", &adapter, &request).unwrap();
         assert_detected(&result, "minimax");
-        assert!(
-            !root.join("settings.json").exists(),
-            "nothing lands at the root of the instance"
-        );
+        assert!(!root.join("settings.json").exists());
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(!text.contains("sk-"), "no secret embedded: {text}");
         let after: serde_json::Value = serde_json::from_str(&text).unwrap();
         let entry = &after["language_models"]["openai_compatible"]["minimax"];
         assert_eq!(entry["api_url"], minimax.base_url);
+        assert_eq!(
+            after["agent"]["default_model"],
+            serde_json::json!({"provider": "minimax", "model": "MiniMax-M2"})
+        );
         let items = entry["available_models"].as_array().unwrap();
+        assert_zed_model_items(items, &minimax.model_list, &with_window);
+        assert_eq!(after["theme"], "one dark", "foreign keys survive");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    fn assert_zed_model_items(
+        items: &[serde_json::Value],
+        catalog: &[crate::provider::ModelInfo],
+        expected_ids: &[&str],
+    ) {
         let listed: Vec<&str> = items
             .iter()
             .map(|item| item["name"].as_str().unwrap())
             .collect();
-        assert_eq!(listed, with_window);
+        assert_eq!(listed, expected_ids);
+        let mut saw_reasoning = false;
+        let mut saw_plain = false;
         for item in items {
-            assert_eq!(
-                item.as_object().unwrap().keys().collect::<Vec<_>>(),
-                ["name", "display_name", "max_tokens"],
-                "an item carries the window and nothing else: {item}"
-            );
+            let name = item["name"].as_str().unwrap();
+            let model = catalog
+                .iter()
+                .find(|m| m.id == name)
+                .expect("listed model exists in catalog");
+            let keys: Vec<&String> = item.as_object().unwrap().keys().collect();
+            if model.supports_reasoning {
+                saw_reasoning = true;
+                assert_eq!(
+                    keys,
+                    ["name", "display_name", "max_tokens", "reasoning_effort"],
+                    "reasoning model carries effort: {item}"
+                );
+                assert_eq!(item["reasoning_effort"], "high");
+            } else {
+                saw_plain = true;
+                assert_eq!(
+                    keys,
+                    ["name", "display_name", "max_tokens"],
+                    "non-reasoning model omits effort: {item}"
+                );
+            }
         }
-        assert_eq!(after["theme"], "one dark", "foreign keys survive");
-        drop(std::fs::remove_dir_all(&tmp));
+        assert!(saw_reasoning && saw_plain, "fixture covers both branches");
     }
 
     /// A bundled provider definition by id.

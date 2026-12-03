@@ -78,8 +78,8 @@ enum RenderStrategy {
     /// A declared `provider.<id>` map of `npm`/`name`/`options` entries
     /// ([`ProviderShape::OpenCodeProviderMap`]).
     ProviderMap,
-    /// A `language_models.openai_compatible.<id>` object of `api_url` and an
-    /// `available_models` array ([`ProviderShape::ZedOpenAiCompatible`]).
+    /// A `language_models.openai_compatible.<id>` object of `api_url` and
+    /// `available_models`, plus `agent.default_model` ([`ProviderShape::ZedOpenAiCompatible`]).
     ZedOpenAiCompatible,
     /// The flat `apiProvider`, `openAiBaseUrl` and `openAiModelId` keys of
     /// Cline's `providers.json` ([`ProviderShape::ClineOpenAiCompatible`]).
@@ -857,20 +857,41 @@ fn render_provider_with_surfaces(
                     ));
                     continue;
                 };
-                // No `reasoning_effort`: provider data says whether a model
-                // reasons, not at which of Zed's levels.
+                let mut item = serde_json::Map::new();
+                item.insert("name".to_owned(), Value::String(model.id.clone()));
+                item.insert(
+                    "display_name".to_owned(),
+                    Value::String(name_or_id(
+                        model.display_name.as_deref().unwrap_or_default(),
+                        &model.id,
+                    )),
+                );
+                item.insert("max_tokens".to_owned(), Value::from(window));
+                // Zed offers its thinking toggle only when `reasoning_effort` is
+                // set and not `none`; models without explicit levels default to `high`.
+                if model.supports_reasoning {
+                    item.insert(
+                        "reasoning_effort".to_owned(),
+                        Value::String("high".to_owned()),
+                    );
+                }
                 operations.push(item_op(
                     &models_path,
-                    serde_json::json!({
-                        "name": model.id,
-                        "display_name": name_or_id(
-                            model.display_name.as_deref().unwrap_or_default(),
-                            &model.id
-                        ),
-                        "max_tokens": window,
-                    }),
+                    Value::Object(item),
                     "name",
                     &owned_keys,
+                ));
+            }
+            if (owned("agent") || owned("agent.default_model"))
+                && let Some(model) = model_default
+            {
+                operations.push(merge_op(
+                    "agent.default_model",
+                    serde_json::json!({
+                        "provider": provider.id.as_str(),
+                        "model": model,
+                    }),
+                    owned_keys,
                 ));
             }
         }
@@ -1134,6 +1155,80 @@ fn model_slot_role<'a>(adapter: &dyn Adapter, selector: &'a str) -> Option<&'a s
         .then_some(selector))
 }
 
+fn match_endpoint_in(endpoint: &str, providers: &[ProviderDefinition]) -> DetectedProvider {
+    let normalized = normalize_endpoint_for_match(endpoint);
+    let matched = providers.iter().find(|p| {
+        normalize_endpoint_for_match(&p.base_url) == normalized
+            || p.endpoints
+                .iter()
+                .any(|v| normalize_endpoint_for_match(&v.base_url) == normalized)
+    });
+    DetectedProvider {
+        id: matched.map(|p| p.id.to_string()),
+        protocol: matched.map(|p| p.protocol),
+        endpoint: crate::health::redact_url(endpoint),
+    }
+}
+
+/// Extract Zed's `agent.default_model` (`{provider, model}`) into `model_roles`
+/// and prefer its provider when resolving `detected`.
+fn inspect_zed_default_model(
+    root: &Value,
+    surface_id: &str,
+    providers: &[ProviderDefinition],
+    model_roles: &mut Vec<ModelRole>,
+    detected: &mut Option<DetectedProvider>,
+) -> bool {
+    let Some(default_model) = root
+        .get("agent")
+        .and_then(|agent| agent.get("default_model"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    let mut found_any = false;
+    if let Some(provider_value) = default_model.get("provider").and_then(Value::as_str) {
+        found_any = true;
+        model_roles.push(ModelRole {
+            role: "model_provider".to_owned(),
+            selector: "agent.default_model.provider".to_owned(),
+            value: provider_value.to_owned(),
+            surface: surface_id.to_owned(),
+        });
+        let entry_match = root
+            .get("language_models")
+            .and_then(|lm| lm.get("openai_compatible"))
+            .and_then(|oc| oc.get(provider_value))
+            .and_then(entry_endpoint)
+            .map(|endpoint| {
+                let mut found = match_endpoint_in(endpoint, providers);
+                found.id.get_or_insert_with(|| provider_value.to_owned());
+                found
+            });
+        let catalog_match = providers
+            .iter()
+            .find(|p| p.id.as_str().eq_ignore_ascii_case(provider_value))
+            .map(|p| DetectedProvider {
+                id: Some(p.id.to_string()),
+                protocol: Some(p.protocol),
+                endpoint: crate::health::redact_url(&p.base_url),
+            });
+        if let Some(active) = entry_match.or(catalog_match) {
+            *detected = Some(active);
+        }
+    }
+    if let Some(model_value) = default_model.get("model").and_then(Value::as_str) {
+        found_any = true;
+        model_roles.push(ModelRole {
+            role: "model".to_owned(),
+            selector: "agent.default_model.model".to_owned(),
+            value: model_value.to_owned(),
+            surface: surface_id.to_owned(),
+        });
+    }
+    found_any
+}
+
 /// Inspect the effective provider state (PRV-05): reads every writable
 /// surface FRESH, reports credential PRESENCE only, never writes.
 #[expect(
@@ -1181,20 +1276,7 @@ pub fn inspect_effective_provider(
             && surface.id == CLINE_PROVIDERS
             && value.get("apiProvider").and_then(Value::as_str) == Some(CLINE_OPENAI_COMPATIBLE);
         let mut surface_has_provider_value = false;
-        let match_endpoint = |endpoint: &str| -> Option<DetectedProvider> {
-            let normalized = normalize_endpoint_for_match(endpoint);
-            let matched = providers.iter().find(|p| {
-                normalize_endpoint_for_match(&p.base_url) == normalized
-                    || p.endpoints
-                        .iter()
-                        .any(|v| normalize_endpoint_for_match(&v.base_url) == normalized)
-            });
-            Some(DetectedProvider {
-                id: matched.map(|p| p.id.to_string()),
-                protocol: matched.map(|p| p.protocol),
-                endpoint: crate::health::redact_url(endpoint),
-            })
-        };
+        let match_endpoint = |endpoint: &str| Some(match_endpoint_in(endpoint, providers));
         for sel in &surface.owned_selectors {
             let lower = sel.to_ascii_lowercase();
             let segments: Vec<&str> = sel.split('.').collect();
@@ -1248,6 +1330,18 @@ pub fn inspect_effective_provider(
                         endpoint: crate::health::redact_url(&p.base_url),
                     });
                 }
+            }
+            if adapter.provider_shape() == Some(ProviderShape::ZedOpenAiCompatible)
+                && sel == "agent"
+                && inspect_zed_default_model(
+                    &value,
+                    &surface.id,
+                    providers,
+                    &mut model_roles,
+                    &mut detected,
+                )
+            {
+                surface_has_provider_value = true;
             }
             // Table-shaped owned selectors carry per-provider entries, found by
             // their endpoint here or one table deeper, where Zed nests its own.
@@ -1735,6 +1829,9 @@ fn plan_change(
                                 selector: Selector::Key(key),
                                 value,
                             } => {
+                                if strategy == RenderStrategy::ZedOpenAiCompatible {
+                                    ensure_object_path(&current, key, &surface.id)?;
+                                }
                                 let Some(leaves) = value.as_object() else {
                                     continue;
                                 };
@@ -1782,30 +1879,49 @@ fn plan_change(
                     reason: format!("model `{model}` is retired; refusing to make it the default"),
                 });
             }
-            let model_selector = match strategy {
-                RenderStrategy::ProvidersTable => "default_model",
-                RenderStrategy::ClineOpenAiCompatible => "openAiModelId",
-                _ => "model",
-            };
-            if !owned(model_selector) {
-                return Err(CoreError::UnsupportedOperation {
-                    harness: adapter.id().to_string(),
-                    operation: "switch_default_model".to_owned(),
-                    reason: format!("harness owns no `{model_selector}` selector"),
-                });
-            }
-            let value = match strategy {
-                RenderStrategy::ProviderMap => {
-                    Value::String(match map_model(provider, "model id", &model_entry.id) {
-                        Ok(model) => model,
-                        Err(reason) => {
-                            return Err(map_refused(adapter, "switch_default_model", reason));
-                        }
-                    })
+            if strategy == RenderStrategy::ZedOpenAiCompatible {
+                if !owned("agent") && !owned("agent.default_model") {
+                    return Err(CoreError::UnsupportedOperation {
+                        harness: adapter.id().to_string(),
+                        operation: "switch_default_model".to_owned(),
+                        reason: "harness owns no `agent` selector".to_owned(),
+                    });
                 }
-                _ => Value::String(model_entry.id.clone()),
-            };
-            record(&mut ops, &mut diff, model_selector, value, &owned_keys);
+                ensure_object_path(&current, "agent.default_model", &surface.id)?;
+                push_zed_default_model(
+                    provider.id.as_str(),
+                    &model_entry.id,
+                    &current,
+                    owned_keys,
+                    &mut ops,
+                    &mut diff,
+                );
+            } else {
+                let model_selector = match strategy {
+                    RenderStrategy::ProvidersTable => "default_model",
+                    RenderStrategy::ClineOpenAiCompatible => "openAiModelId",
+                    _ => "model",
+                };
+                if !owned(model_selector) {
+                    return Err(CoreError::UnsupportedOperation {
+                        harness: adapter.id().to_string(),
+                        operation: "switch_default_model".to_owned(),
+                        reason: format!("harness owns no `{model_selector}` selector"),
+                    });
+                }
+                let value = match strategy {
+                    RenderStrategy::ProviderMap => {
+                        Value::String(match map_model(provider, "model id", &model_entry.id) {
+                            Ok(model) => model,
+                            Err(reason) => {
+                                return Err(map_refused(adapter, "switch_default_model", reason));
+                            }
+                        })
+                    }
+                    _ => Value::String(model_entry.id.clone()),
+                };
+                record(&mut ops, &mut diff, model_selector, value, &owned_keys);
+            }
         }
         ProviderChange::SyncModelList { provider } => {
             let refused = |reason: &str| CoreError::UnsupportedOperation {
@@ -2025,6 +2141,47 @@ fn plan_change(
                         }
                     }
                 }
+                if strategy == RenderStrategy::ZedOpenAiCompatible
+                    && (owned("agent") || owned("agent.default_model"))
+                {
+                    let provider_sel = "agent.default_model.provider";
+                    let value = value_at(&current, provider_sel);
+                    if value.and_then(Value::as_str) == Some(provider_id.as_str()) {
+                        match reassign_to {
+                            Some(next) => {
+                                let Some(model) = next
+                                    .defaults
+                                    .default_model
+                                    .as_deref()
+                                    .filter(|m| !m.trim().is_empty())
+                                else {
+                                    return Err(CoreError::Validation {
+                                        field: "reassign_to".to_owned(),
+                                        reason: format!(
+                                            "reassignment provider `{}` declares no default model for `agent.default_model`",
+                                            next.id
+                                        ),
+                                    });
+                                };
+                                ensure_object_path(&current, "agent.default_model", &surface.id)?;
+                                push_zed_default_model(
+                                    next.id.as_str(),
+                                    model,
+                                    &current,
+                                    owned_keys.clone(),
+                                    &mut ops,
+                                    &mut diff,
+                                );
+                            }
+                            None => {
+                                dangling.push(format!(
+                                    "{provider_sel}={}",
+                                    describe_field(provider_sel, value).0
+                                ));
+                            }
+                        }
+                    }
+                }
                 if !dangling.is_empty() {
                     return Err(CoreError::Validation {
                         field: "remove_provider".to_owned(),
@@ -2119,6 +2276,57 @@ fn not_an_array(path: &str, surface_id: &str) -> CoreError {
     }
 }
 
+/// Ensure `path` and its ancestors on `current` are absent or objects before a merge.
+fn ensure_object_path(current: &Value, path: &str, surface_id: &str) -> Result<()> {
+    let mut node = current;
+    let mut walked = String::new();
+    for segment in path.split('.') {
+        if !walked.is_empty() {
+            walked.push('.');
+        }
+        walked.push_str(segment);
+        let Some(next) = node.as_object().and_then(|map| map.get(segment)) else {
+            return Ok(());
+        };
+        if !next.is_object() {
+            return Err(CoreError::Validation {
+                field: path.to_owned(),
+                reason: format!(
+                    "`{walked}` on `{surface_id}` is not an object; refusing to replace it"
+                ),
+            });
+        }
+        node = next;
+    }
+    Ok(())
+}
+
+/// Append a merge into Zed's `agent.default_model` and record its leaf diff lines.
+fn push_zed_default_model(
+    provider_id: &str,
+    model_id: &str,
+    current: &Value,
+    owned_keys: Vec<String>,
+    ops: &mut Vec<EngineOperation>,
+    diff: &mut EditLines,
+) {
+    let op = merge_op(
+        "agent.default_model",
+        serde_json::json!({
+            "provider": provider_id,
+            "model": model_id,
+        }),
+        owned_keys,
+    );
+    let addressed = addressed_paths(&op);
+    if let EditOperation::Merge { value, .. } = &op.kind
+        && let Some(leaves) = value.as_object()
+    {
+        diff.merged("agent.default_model", leaves, current, &addressed);
+    }
+    ops.push(op);
+}
+
 /// The array, item and identity key an identity-item op carries.
 fn identity_item(op: &EngineOperation) -> Option<(&str, &Value, &str)> {
     match &op.kind {
@@ -2158,21 +2366,22 @@ fn merged_items(
         let Some(written) = item.as_object() else {
             continue;
         };
-        let mut merged = existing
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        let existing_obj = existing.and_then(Value::as_object);
+        // Keep a user-selected `reasoning_effort` (e.g. `low` or `none`).
+        let keep_effort = existing_obj
+            .and_then(|obj| obj.get("reasoning_effort"))
+            .is_some_and(|value| !value.is_null());
+        let mut effective = written.clone();
+        if keep_effort {
+            effective.shift_remove("reasoning_effort");
+        }
+        let mut merged = existing_obj.cloned().unwrap_or_default();
         merged.extend(
-            written
+            effective
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
-        diff.upserted(
-            target,
-            written,
-            identity_key,
-            existing.and_then(Value::as_object),
-        );
+        diff.upserted(target, &effective, identity_key, existing_obj);
         if !arrays.iter().any(|(seen, _)| *seen == target) {
             arrays.push((target, identity_key));
         }
@@ -7627,9 +7836,12 @@ wire_api = "chat"
 
     /// What a render reports over [`SEEDED_ZED`], in order. An item is named
     /// by its model and by the keys written into it; no value from the file.
-    const ZED_SEEDED_LINES: [&str; 5] = [
+    const ZED_SEEDED_LINES: [&str; 8] = [
         "language_models.openai_compatible.list-prov.api_url: https://old.example.com/v1 -> https://api.example.com/v1",
         "language_models.openai_compatible.list-prov: keeps custom_headers",
+        "agent.default_model.provider: (absent) -> list-prov",
+        "agent.default_model.model: (absent) -> glm-4.5",
+        "agent.default_model: keeps (none)",
         "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> name, display_name, max_tokens",
         "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps reasoning_effort, capabilities",
         "language_models.openai_compatible.list-prov.available_models: keeps my-model",
@@ -7665,15 +7877,19 @@ wire_api = "chat"
                     "available_models": [
                         {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000}
                     ]
-                }}}
+                }}},
+                "agent": {"default_model": {"provider": "list-prov", "model": "glm-4.5"}}
             }),
-            "the endpoint and one item per listed model, and nothing else"
+            "the endpoint, one item per listed model, and the default model"
         );
         assert_eq!(
             outcome.applied,
             [
                 "language_models.openai_compatible.list-prov.api_url: (absent) -> https://api.example.com/v1",
                 "language_models.openai_compatible.list-prov: keeps (none)",
+                "agent.default_model.provider: (absent) -> list-prov",
+                "agent.default_model.model: (absent) -> glm-4.5",
+                "agent.default_model: keeps (none)",
                 "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (absent) -> name, display_name, max_tokens",
                 "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps (none)",
                 "language_models.openai_compatible.list-prov.available_models: keeps (none)",
@@ -7686,7 +7902,7 @@ wire_api = "chat"
             outcome.warnings
         );
 
-        // With no model that has a window, the endpoint goes in alone.
+        // With no model that has a window, no `available_models` array is written.
         let mut windowless = zed_provider("list-prov");
         windowless.model_list[0].limits.context_tokens = Some(0);
         let instance = instance_in(&dir, "zed-acp", "windowless");
@@ -7695,9 +7911,12 @@ wire_api = "chat"
             load_surface_value(&outcome.path, DocumentKind::Json)
                 .unwrap()
                 .unwrap(),
-            serde_json::json!({"language_models": {"openai_compatible": {"list-prov": {
-                "api_url": "https://api.example.com/v1"
-            }}}})
+            serde_json::json!({
+                "language_models": {"openai_compatible": {"list-prov": {
+                    "api_url": "https://api.example.com/v1"
+                }}},
+                "agent": {"default_model": {"provider": "list-prov", "model": "glm-4.5"}}
+            })
         );
         for model in ["glm-4.5", "glm-4"] {
             assert!(
@@ -7759,6 +7978,10 @@ wire_api = "chat"
                     {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000, "reasoning_effort": "low", "capabilities": {"tools": false}}
                 ]
             })
+        );
+        assert_eq!(
+            after["agent"]["default_model"],
+            serde_json::json!({"provider": "list-prov", "model": "glm-4.5"})
         );
         let seeded: Value = serde_json::from_str(SEEDED_ZED).unwrap();
         for untouched in [
@@ -8045,31 +8268,21 @@ wire_api = "chat"
         );
 
         let provider = zed_provider("list-prov");
-        for (change, expected) in [
-            (
-                ProviderChange::SwitchDefaultModel {
-                    provider: &provider,
-                    model: "glm-4.5",
-                },
-                "harness owns no `model` selector",
-            ),
-            (
-                ProviderChange::SyncModelList {
-                    provider: &provider,
-                },
-                "another provider shape",
-            ),
-        ] {
-            let preview = preview_provider_change(&instance, &zed, &change);
-            assert!(!preview.supported, "{preview:?}");
-            assert!(
-                preview
-                    .unsupported_reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains(expected)),
-                "{preview:?}"
-            );
-        }
+        let preview = preview_provider_change(
+            &instance,
+            &zed,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(!preview.supported, "{preview:?}");
+        assert!(
+            preview
+                .unsupported_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("another provider shape")),
+            "{preview:?}"
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -8120,10 +8333,22 @@ wire_api = "chat"
                 endpoint: "https://api.example.com/v1".to_owned(),
             })
         );
-        assert!(
-            report.model_roles.is_empty(),
-            "the shape pins no default model: {:?}",
-            report.model_roles
+        assert_eq!(
+            report.model_roles,
+            [
+                ModelRole {
+                    role: "model_provider".to_owned(),
+                    selector: "agent.default_model.provider".to_owned(),
+                    value: "list-prov".to_owned(),
+                    surface: "zed/settings.json".to_owned(),
+                },
+                ModelRole {
+                    role: "model".to_owned(),
+                    selector: "agent.default_model.model".to_owned(),
+                    value: "glm-4.5".to_owned(),
+                    surface: "zed/settings.json".to_owned(),
+                },
+            ]
         );
         assert_eq!(report.winning_layer.as_deref(), Some("zed/settings.json"));
         assert_eq!(report.compatibility, CompatVerdict::Compatible);
@@ -8136,7 +8361,291 @@ wire_api = "chat"
         assert_eq!(found.id.as_deref(), Some("my-gateway"));
         assert_eq!(found.protocol, None);
         assert_eq!(found.endpoint, "https://other.example.com/v1");
+        assert!(report.model_roles.is_empty());
         assert_eq!(report.winning_layer.as_deref(), Some("zed/settings.json"));
+
+        // When `agent.default_model` selects an entry, inspect reports it over
+        // an earlier entry in `language_models.openai_compatible`.
+        let mut with_default: Value = serde_json::from_str(SEEDED_ZED).unwrap();
+        with_default["agent"] =
+            serde_json::json!({"default_model": {"provider": "list-prov", "model": "glm-4.5"}});
+        seed_zed(&instance, &with_default.to_string());
+        let report = inspect_effective_provider(&instance, &zed, providers).unwrap();
+        assert_eq!(
+            report.detected_provider,
+            Some(DetectedProvider {
+                id: Some("list-prov".to_owned()),
+                protocol: None,
+                endpoint: "https://old.example.com/v1".to_owned(),
+            })
+        );
+        assert_eq!(report.model_roles.len(), 2);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Reasoning models get `reasoning_effort: "high"` by default, non-reasoning
+    /// models omit the key, and an existing user choice (`low`, `none`) survives re-render.
+    #[test]
+    fn zed_writes_reasoning_effort_for_reasoning_models_and_keeps_user_choice() {
+        let dir = tmp_dir("zed-reasoning");
+        let zed = zed();
+        let mut provider = zed_provider("list-prov");
+        provider.model_list[0].supports_reasoning = true;
+        provider.model_list[1].limits.context_tokens = Some(64_000);
+        provider.model_list[1].supports_reasoning = false;
+        let mut second_reasoning = provider.model_list[0].clone();
+        second_reasoning.id = "glm-4.5-air".to_owned();
+        second_reasoning.display_name = Some("GLM-4.5 Air".to_owned());
+        provider.model_list.push(second_reasoning);
+
+        let instance = instance_in(&dir, "zed-acp", "fresh");
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(&provider, None, &zed, &instance)
+        else {
+            panic!("expected zed render");
+        };
+        let rendered_items: Vec<&Value> = render
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                EditOperation::AppendIdentityItem { value, .. } => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rendered_items[0]["reasoning_effort"], "high");
+        assert!(rendered_items[1].get("reasoning_effort").is_none());
+        assert_eq!(rendered_items[2]["reasoning_effort"], "high");
+
+        let outcome = commit_add(&instance, &zed, &provider);
+        let after = load_surface_value(&outcome.path, DocumentKind::Json)
+            .unwrap()
+            .unwrap();
+        let items = after["language_models"]["openai_compatible"]["list-prov"]["available_models"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items[0]["name"], "glm-4.5");
+        assert_eq!(items[0]["reasoning_effort"], "high");
+        assert_eq!(items[1]["name"], "glm-4");
+        assert!(items[1].get("reasoning_effort").is_none());
+        assert_eq!(items[2]["name"], "glm-4.5-air");
+        assert_eq!(items[2]["reasoning_effort"], "high");
+
+        // User tunes one model to `low`, turns another off with `none`, and clears a third.
+        let seeded = instance_in(&dir, "zed-acp", "tuned");
+        let config = seed_zed(
+            &seeded,
+            r#"{
+              "language_models": {"openai_compatible": {"list-prov": {
+                "api_url": "https://api.example.com/v1",
+                "available_models": [
+                  {"name": "glm-4.5", "max_tokens": 1000, "reasoning_effort": "low"},
+                  {"name": "glm-4.5-air", "max_tokens": 1000, "reasoning_effort": "none"},
+                  {"name": "glm-4", "max_tokens": 1000}
+                ]
+              }}}
+            }"#,
+        );
+        let preview = preview_provider_change(
+            &seeded,
+            &zed,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        assert!(
+            preview.edits.iter().any(|line| line
+                == "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps reasoning_effort"),
+            "{:?}",
+            preview.edits
+        );
+        commit_add(&seeded, &zed, &provider);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let items = after["language_models"]["openai_compatible"]["list-prov"]["available_models"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items[0]["reasoning_effort"], "low");
+        assert_eq!(items[1]["reasoning_effort"], "none");
+        assert!(items[2].get("reasoning_effort").is_none());
+
+        // An existing reasoning item with no `reasoning_effort` (or null) gets `high`.
+        let missing = instance_in(&dir, "zed-acp", "missing-effort");
+        let config = seed_zed(
+            &missing,
+            r#"{
+              "language_models": {"openai_compatible": {"list-prov": {
+                "available_models": [
+                  {"name": "glm-4.5", "max_tokens": 1000},
+                  {"name": "glm-4.5-air", "max_tokens": 1000, "reasoning_effort": null}
+                ]
+              }}}
+            }"#,
+        );
+        commit_add(&missing, &zed, &provider);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let items = after["language_models"]["openai_compatible"]["list-prov"]["available_models"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items[0]["reasoning_effort"], "high");
+        assert_eq!(items[1]["reasoning_effort"], "high");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// `agent.default_model` supports switching (with aliases), preserves
+    /// `agent.profiles` and foreign keys, and restores on unwire.
+    #[test]
+    fn zed_default_model_switches_preserves_profiles_and_unwires() {
+        let dir = tmp_dir("zed-default-model");
+        let zed = zed();
+        let mut provider = zed_provider("list-prov");
+        provider.model_list[1].alias = Some("fast".to_owned());
+
+        // A provider with no default model leaves `agent` absent.
+        let mut no_default = provider.clone();
+        no_default.defaults.default_model = None;
+        let plain = instance_in(&dir, "zed-acp", "no-default");
+        let outcome = commit_add(&plain, &zed, &no_default);
+        let after = load_surface_value(&outcome.path, DocumentKind::Json)
+            .unwrap()
+            .unwrap();
+        assert!(after.get("agent").is_none(), "{after}");
+
+        let instance = instance_in(&dir, "zed-acp", "lifecycle");
+        let seed = r#"{
+          "agent": {
+            "default_model": {"provider": "zed.dev", "model": "claude-sonnet-4", "custom": true},
+            "profiles": {"ask": {"name": "Ask"}}
+          }
+        }"#;
+        let config = seed_zed(&instance, seed);
+        commit_add(&instance, &zed, &provider);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["agent"],
+            serde_json::json!({
+                "default_model": {"provider": "list-prov", "model": "glm-4.5", "custom": true},
+                "profiles": {"ask": {"name": "Ask"}}
+            })
+        );
+
+        let switch = ProviderChange::SwitchDefaultModel {
+            provider: &provider,
+            model: "fast",
+        };
+        let preview = preview_provider_change(&instance, &zed, &switch);
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(
+            preview.edits,
+            [
+                "agent.default_model.provider: list-prov -> list-prov",
+                "agent.default_model.model: glm-4.5 -> glm-4",
+                "agent.default_model: keeps custom",
+            ]
+        );
+        commit_provider_change(&instance, &zed, &switch, &ProviderChangeOptions::default())
+            .unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(after["agent"]["default_model"]["model"], "glm-4");
+        assert_eq!(after["agent"]["default_model"]["custom"], true);
+        assert_eq!(after["agent"]["profiles"]["ask"]["name"], "Ask");
+
+        unwire(&instance, &zed, "list-prov").unwrap();
+        let restored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored, serde_json::from_str::<Value>(seed).unwrap());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removing a Zed provider guards dangling `agent.default_model`, supports
+    /// reassignment, and refuses a non-object `agent.default_model`.
+    #[test]
+    fn zed_removal_guards_dangling_default_model_and_supports_reassignment() {
+        let dir = tmp_dir("zed-dangling-default");
+        let zed = zed();
+        let provider = zed_provider("list-prov");
+        let instance = instance_in(&dir, "zed-acp", "removal");
+        let seed = r#"{"agent": {"default_model": {"provider": "zed.dev", "model": "m", "custom": true}}}"#;
+        let config = seed_zed(&instance, seed);
+        commit_add(&instance, &zed, &provider);
+
+        let removed_id = ProviderId::new("list-prov").unwrap();
+        let dangling_err = commit_provider_change(
+            &instance,
+            &zed,
+            &ProviderChange::RemoveProvider {
+                provider_id: &removed_id,
+                reassign_to: None,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
+        let msg = dangling_err.to_string();
+        assert!(msg.contains("dangling default references"), "{msg}");
+        assert!(
+            msg.contains("agent.default_model.provider=list-prov"),
+            "{msg}"
+        );
+
+        // Reassignment without a default model is refused cleanly.
+        let mut next = zed_provider("next-prov");
+        next.defaults.default_model = None;
+        let err = commit_provider_change(
+            &instance,
+            &zed,
+            &ProviderChange::RemoveProvider {
+                provider_id: &removed_id,
+                reassign_to: Some(&next),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Validation { field, .. } if field == "reassign_to"));
+
+        next.defaults.default_model = Some("glm-4.5".to_owned());
+        commit_provider_change(
+            &instance,
+            &zed,
+            &ProviderChange::RemoveProvider {
+                provider_id: &removed_id,
+                reassign_to: Some(&next),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert!(
+            after["language_models"]["openai_compatible"]
+                .get("list-prov")
+                .is_none()
+        );
+        assert_eq!(
+            after["agent"]["default_model"],
+            serde_json::json!({"provider": "next-prov", "model": "glm-4.5", "custom": true})
+        );
+
+        let bad = instance_in(&dir, "zed-acp", "bad-default");
+        let bad_seed = r#"{"agent": {"default_model": "legacy-string"}}"#;
+        let bad_cfg = seed_zed(&bad, bad_seed);
+        let add = ProviderChange::AddOrUpdate {
+            provider: &provider,
+        };
+        let preview = preview_provider_change(&bad, &zed, &add);
+        assert!(preview.edits.is_empty(), "{preview:?}");
+        assert!(
+            preview.warnings.iter().any(
+                |w| w.contains("`agent.default_model` on `zed/settings.json` is not an object")
+            ),
+            "{preview:?}"
+        );
+        assert!(matches!(
+            commit_provider_change(&bad, &zed, &add, &ProviderChangeOptions::default()),
+            Err(CoreError::Validation { field, .. }) if field == "agent.default_model"
+        ));
+        assert_eq!(std::fs::read_to_string(&bad_cfg).unwrap(), bad_seed);
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -9920,7 +10429,11 @@ wire_api = "chat"
             preview.edits,
             [
                 "language_models.openai_compatible.list-prov.api_url: https://api.example.com/v1 -> https://old.example.com/v1",
+                "agent.default_model.provider: list-prov -> (removed)",
+                "agent.default_model.model: glm-4.5 -> (removed)",
                 "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> (put back)",
+                "agent.default_model: (removed)",
+                "agent: (removed)",
             ]
         );
         unwire(&instance, &zed, "list-prov").unwrap();
@@ -9936,10 +10449,14 @@ wire_api = "chat"
             preview.edits,
             [
                 "language_models.openai_compatible.list-prov.api_url: https://api.example.com/v1 -> (removed)",
+                "agent.default_model.provider: list-prov -> (removed)",
+                "agent.default_model.model: glm-4.5 -> (removed)",
                 "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> (dropped)",
                 "language_models.openai_compatible.list-prov.available_models: (removed)",
                 "language_models.openai_compatible.list-prov: (removed)",
+                "agent.default_model: (removed)",
                 "language_models.openai_compatible: (removed)",
+                "agent: (removed)",
                 "language_models: (removed)",
             ],
             "{preview:?}"
@@ -10307,7 +10824,11 @@ wire_api = "chat"
             preview.edits,
             [
                 "language_models.openai_compatible.list-prov.api_url: https://api.example.com/v1 -> https://old.example.com/v1",
+                "agent.default_model.provider: list-prov -> (removed)",
+                "agent.default_model.model: glm-4.5 -> (removed)",
                 "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (absent) -> (put back)",
+                "agent.default_model: (removed)",
+                "agent: (removed)",
             ],
             "{preview:?}"
         );
