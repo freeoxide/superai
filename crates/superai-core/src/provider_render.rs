@@ -1918,8 +1918,7 @@ fn plan_change(
                     "provider".to_owned()
                 }
                 RenderStrategy::EnvKeys => {
-                    // Env-key surfaces carry no provider identity; removal
-                    // only clears keys currently pointing at the provider.
+                    // No entry to name: what goes is read from the write record below.
                     String::new()
                 }
                 RenderStrategy::ClineOpenAiCompatible => {
@@ -1930,19 +1929,12 @@ fn plan_change(
             let mut dangling: Vec<String> = Vec::new();
 
             if strategy == RenderStrategy::EnvKeys {
-                for sel in &surface.owned_selectors {
-                    let lower = sel.to_ascii_lowercase();
-                    if lower.contains("base_url") {
-                        diff.removed(sel, value_at(&current, sel));
-                        ops.push(remove_op(sel, owned_keys.clone()));
-                    }
-                }
-                // The surface carries no provider identity: a model pin goes only
-                // where the write record names the removed provider as its writer.
+                // No entry carries the provider's id: the endpoint and a model pin go
+                // only where the write record names the removed provider as their writer.
                 let (record, _) = crate::provider_writes::load(instance)?;
-                for selector in env_model_slots(adapter, owned("model")) {
-                    let Some(pin @ Value::String(_)) = value_at(&current, selector) else {
-                        continue;
+                let mut take = |selector: &str| {
+                    let Some(value @ Value::String(_)) = value_at(&current, selector) else {
+                        return;
                     };
                     let by_removed = record.writes.iter().any(|write| {
                         write.surface == surface.id
@@ -1951,16 +1943,26 @@ fn plan_change(
                             && write.provider.eq_ignore_ascii_case(provider_id.as_str())
                     });
                     if !by_removed {
-                        continue;
+                        return;
                     }
-                    diff.removed(selector, Some(pin));
-                    // The file is read again at the commit: a pin that changed
+                    diff.removed(selector, Some(value));
+                    // The file is read again at the commit: a value that changed
                     // since refuses the removal, and the refusal prints no value.
                     ops.push(
                         remove_op(selector, owned_keys.clone())
-                            .with_expected_old(Some(pin.clone()))
+                            .with_expected_old(Some(value.clone()))
                             .with_redaction_policy(RedactionPolicy::RedactValue),
                     );
+                };
+                let endpoints = surface
+                    .owned_selectors
+                    .iter()
+                    .filter(|selector| selector.to_ascii_lowercase().contains("base_url"));
+                for selector in endpoints {
+                    take(selector);
+                }
+                for selector in env_model_slots(adapter, owned("model")) {
+                    take(selector);
                 }
             } else if strategy == RenderStrategy::ClineOpenAiCompatible {
                 remove_cline_provider(&current, &surface.id, &owned_keys, &mut ops, &mut diff)?;
@@ -6323,7 +6325,8 @@ wire_api = "chat"
     }
 
     /// Every role the adapter declares is written to its own variable as the
-    /// model assigned to it; a role it does not declare gets no variable.
+    /// model assigned to it; a role it does not declare gets no variable. The
+    /// deprecated `ANTHROPIC_SMALL_FAST_MODEL` takes the haiku model too.
     #[test]
     fn claude_code_roles_land_in_env() {
         let dir = tmp_dir("claude-roles");
@@ -6349,11 +6352,59 @@ wire_api = "chat"
                 "ANTHROPIC_DEFAULT_OPUS_MODEL": "model-a",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL": "model-b",
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL": "model-b",
+                "ANTHROPIC_SMALL_FAST_MODEL": "model-b",
                 "ANTHROPIC_DEFAULT_FABLE_MODEL": "model-a",
                 "CLAUDE_CODE_SUBAGENT_MODEL": "model-b",
             }),
-            "one variable per declared role, and nothing else"
+            "one variable per declared role, the deprecated haiku one included, and nothing else"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The deprecated `ANTHROPIC_SMALL_FAST_MODEL` follows the `haiku` role: a
+    /// provider that names no haiku model leaves the user's value there, and one
+    /// that names it writes the same model as to its successor.
+    #[test]
+    fn the_deprecated_haiku_variable_follows_the_haiku_role() {
+        let dir = tmp_dir("claude-small-fast");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "small-fast");
+        let settings = instance.config_root.as_path().join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"env": {"ANTHROPIC_SMALL_FAST_MODEL": "user-small"}}"#,
+        )
+        .unwrap();
+
+        commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("tier-prov", &[("opus", "model-a")]),
+        );
+        let env = env_block(&settings);
+        assert_eq!(
+            env.get("ANTHROPIC_SMALL_FAST_MODEL"),
+            Some(&Value::String("user-small".to_owned())),
+            "a provider that names no haiku model leaves the value alone"
+        );
+        assert!(env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL").is_none());
+
+        commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("tier-prov", &[("haiku", "model-b")]),
+        );
+        let env = env_block(&settings);
+        for variable in [
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+        ] {
+            assert_eq!(
+                env.get(variable),
+                Some(&Value::String("model-b".to_owned())),
+                "{variable} takes the haiku model"
+            );
+        }
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -6541,6 +6592,10 @@ wire_api = "chat"
         );
         has(
             &outcome.applied,
+            "env.ANTHROPIC_SMALL_FAST_MODEL: keeps model-b",
+        );
+        has(
+            &outcome.applied,
             "env.CLAUDE_CODE_SUBAGENT_MODEL: keeps user-pick",
         );
         assert!(
@@ -6580,6 +6635,7 @@ wire_api = "chat"
             "model: model-a -> (removed)",
             "env.ANTHROPIC_DEFAULT_OPUS_MODEL: model-b -> (removed)",
             "env.ANTHROPIC_DEFAULT_HAIKU_MODEL: model-b -> (removed)",
+            "env.ANTHROPIC_SMALL_FAST_MODEL: model-b -> (removed)",
             "env.CLAUDE_CODE_SUBAGENT_MODEL: keeps user-pick",
         ];
         assert_eq!(preview.edits, expected);
@@ -6662,6 +6718,118 @@ wire_api = "chat"
             !shown.contains("user-retune-7f3a") && !shown.contains("model-a"),
             "the refusal tells values: {shown}"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A removal takes the endpoint only where the write record names the removed
+    /// provider as its writer: rendered over by a later provider, the endpoint
+    /// and the default stay, and the pin the earlier one left goes.
+    #[test]
+    fn a_removal_leaves_the_endpoint_a_later_provider_wrote() {
+        let dir = tmp_dir("claude-endpoint-kept");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "endpoint-kept");
+        let settings = instance.config_root.as_path().join("settings.json");
+        commit_add(
+            &instance,
+            &adapter,
+            &provider_with_roles("first-prov", &[("haiku", "model-a")]),
+        );
+        let mut later = provider_with_roles("second-prov", &[]);
+        later.endpoints[0].base_url = "https://second.example.com/anthropic".to_owned();
+        commit_add(&instance, &adapter, &later);
+
+        let removal = ProviderChange::RemoveProvider {
+            provider_id: &ProviderId::new("first-prov").unwrap(),
+            reassign_to: None,
+        };
+        let preview = preview_provider_change(&instance, &adapter, &removal);
+        assert!(preview.supported, "{preview:?}");
+        let edits = [
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL: model-a -> (removed)",
+            "env.ANTHROPIC_SMALL_FAST_MODEL: model-a -> (removed)",
+        ];
+        assert_eq!(preview.edits, edits, "{preview:?}");
+
+        let outcome = commit_provider_change(
+            &instance,
+            &adapter,
+            &removal,
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.applied, edits);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            serde_json::json!({
+                "env": {"ANTHROPIC_BASE_URL": "https://second.example.com/anthropic"},
+                "model": "model-a",
+            }),
+            "the later provider's endpoint and default stay"
+        );
+        let record = record_of(&instance);
+        let recorded: Vec<(&str, &str)> = record["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|write| {
+                (
+                    write["provider"].as_str().unwrap(),
+                    write["selector"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("second-prov", "env.ANTHROPIC_BASE_URL"),
+                ("second-prov", "model"),
+            ]
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// With nothing recorded as the removed provider's, a removal on an
+    /// env-key surface takes nothing: an endpoint written by hand stays, and
+    /// the commit refuses.
+    #[test]
+    fn a_removal_without_a_record_takes_nothing_the_user_wrote() {
+        let dir = tmp_dir("claude-removal-unrecorded");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "removal-unrecorded");
+        let settings = instance.config_root.as_path().join("settings.json");
+        let seed = r#"{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://hand.example.com",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "user-pick"
+  },
+  "model": "sonnet"
+}"#;
+        std::fs::write(&settings, seed).unwrap();
+        let removal = ProviderChange::RemoveProvider {
+            provider_id: &ProviderId::new("any-prov").unwrap(),
+            reassign_to: None,
+        };
+
+        let preview = preview_provider_change(&instance, &adapter, &removal);
+        assert!(
+            preview.edits.iter().all(|line| line.contains(": keeps ")),
+            "nothing is removed or written: {preview:?}"
+        );
+        assert!(
+            commit_provider_change(
+                &instance,
+                &adapter,
+                &removal,
+                &ProviderChangeOptions::default(),
+            )
+            .is_err(),
+            "a removal with nothing to take commits"
+        );
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), seed);
+        assert_eq!(entries_under(&instance), ["settings.json"]);
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -9821,6 +9989,108 @@ wire_api = "chat"
         );
         unwire(&instance, &cx, "glm-add").unwrap();
         assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A Claude Code instance with `seed` as its `settings.json` and a provider
+    /// that pins `opus` and `haiku` applied over it.
+    fn applied_env_keys(dir: &std::path::Path, name: &str, seed: &str) -> (Instance, PathBuf) {
+        let cc = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(dir, "claude-code", name);
+        let settings = instance.config_root.as_path().join("settings.json");
+        std::fs::write(&settings, seed).unwrap();
+        commit_add(
+            &instance,
+            &cc,
+            &provider_with_roles("tier-prov", &[("opus", "model-a"), ("haiku", "model-b")]),
+        );
+        (instance, settings)
+    }
+
+    fn settings_value(settings: &std::path::Path) -> Option<Value> {
+        load_surface_value(settings, DocumentKind::Jsonc).unwrap()
+    }
+
+    /// On an env-key surface a role pin the render overwrote goes back to the
+    /// user's value and every leaf the render created goes; the user's `env`
+    /// block stays.
+    #[test]
+    fn unwire_puts_a_role_pin_back_on_an_env_key_surface() {
+        let dir = tmp_dir("unwire-env-key");
+        let cc = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let seed = r#"{"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "user-pick"}}"#;
+        let (instance, settings) = applied_env_keys(&dir, "seeded", seed);
+
+        let preview = preview_unwire(&instance, &cc, "tier-prov");
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.warnings, Vec::<String>::new(), "{preview:?}");
+        assert_eq!(preview.surface_id, "settings.json");
+        assert_eq!(preview.path, settings);
+        assert_eq!(preview.redacted_fields, Vec::<String>::new());
+        let edits = [
+            "env.ANTHROPIC_BASE_URL: https://api.example.com/anthropic -> (removed)",
+            "env.ANTHROPIC_DEFAULT_OPUS_MODEL: model-a -> (removed)",
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL: model-b -> user-pick",
+            "env.ANTHROPIC_SMALL_FAST_MODEL: model-b -> (removed)",
+            "model: model-a -> (removed)",
+        ];
+        assert_eq!(preview.edits, edits, "{preview:?}");
+        assert_eq!(preview.backups.len(), 1, "{:?}", preview.backups);
+        assert_eq!(
+            settings_value(&settings),
+            Some(serde_json::json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://api.example.com/anthropic",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "model-a",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "model-b",
+                    "ANTHROPIC_SMALL_FAST_MODEL": "model-b",
+                },
+                "model": "model-a",
+            })),
+            "a preview writes nothing"
+        );
+
+        let outcome = unwire(&instance, &cc, "tier-prov").unwrap();
+        assert_eq!(outcome.applied, preview.edits);
+        assert_eq!(outcome.warnings, Vec::<String>::new());
+        assert_eq!(
+            settings_value(&settings),
+            serde_json::from_str::<Value>(seed).ok(),
+            "the user's pin is back and nothing of the provider is left"
+        );
+        assert_eq!(record_of(&instance)["writes"], serde_json::json!([]));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An `env` block the render created goes once its leaves are back, and the
+    /// user's own keys around it stay.
+    #[test]
+    fn unwire_takes_the_env_block_a_render_created() {
+        let dir = tmp_dir("unwire-env-created");
+        let cc = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let seed = r#"{"foreign": true}"#;
+        let (instance, settings) = applied_env_keys(&dir, "created", seed);
+
+        let preview = preview_unwire(&instance, &cc, "tier-prov");
+        assert_eq!(preview.warnings, Vec::<String>::new(), "{preview:?}");
+        let edits = [
+            "env.ANTHROPIC_BASE_URL: https://api.example.com/anthropic -> (removed)",
+            "env.ANTHROPIC_DEFAULT_OPUS_MODEL: model-a -> (removed)",
+            "env.ANTHROPIC_DEFAULT_HAIKU_MODEL: model-b -> (removed)",
+            "env.ANTHROPIC_SMALL_FAST_MODEL: model-b -> (removed)",
+            "model: model-a -> (removed)",
+            "env: (removed)",
+        ];
+        assert_eq!(preview.edits, edits, "{preview:?}");
+
+        let outcome = unwire(&instance, &cc, "tier-prov").unwrap();
+        assert_eq!(outcome.applied, preview.edits);
+        assert_eq!(
+            settings_value(&settings),
+            serde_json::from_str::<Value>(seed).ok(),
+            "the file is the user's again, the created block included"
+        );
+        assert_eq!(record_of(&instance)["writes"], serde_json::json!([]));
         drop(std::fs::remove_dir_all(&dir));
     }
 

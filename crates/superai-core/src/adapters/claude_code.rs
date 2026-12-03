@@ -52,6 +52,7 @@ pub const OWNED_SELECTORS: &[&str] = &[
     "env.ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "env.ANTHROPIC_DEFAULT_FABLE_MODEL",
     "env.CLAUDE_CODE_SUBAGENT_MODEL",
+    "env.ANTHROPIC_SMALL_FAST_MODEL",
     "apiKeyHelper",
     "env.CLAUDE_CODE_USE_BEDROCK",
     "env.CLAUDE_CODE_USE_VERTEX",
@@ -59,11 +60,13 @@ pub const OWNED_SELECTORS: &[&str] = &[
 ];
 
 /// Model roles Claude Code pins through a variable of its own, and the
-/// selector that carries each (claude-code.md §2.1).
+/// selector that carries each (claude-code.md §2.1). `haiku` is written to the
+/// deprecated `ANTHROPIC_SMALL_FAST_MODEL` as well, for a build that still reads it.
 const MODEL_ROLE_SELECTORS: &[(&str, &str)] = &[
     ("opus", "env.ANTHROPIC_DEFAULT_OPUS_MODEL"),
     ("sonnet", "env.ANTHROPIC_DEFAULT_SONNET_MODEL"),
     ("haiku", "env.ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+    ("haiku", "env.ANTHROPIC_SMALL_FAST_MODEL"),
     ("fable", "env.ANTHROPIC_DEFAULT_FABLE_MODEL"),
     ("subagent", "env.CLAUDE_CODE_SUBAGENT_MODEL"),
 ];
