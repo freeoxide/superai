@@ -428,14 +428,15 @@ pub fn stage_temp_file(
     content: &[u8],
     injector: Option<&dyn Injector>,
 ) -> Result<PathBuf> {
-    stage_temp_file_audited(target, content, injector).map(|(temp, _)| temp)
+    stage_temp_file_audited(target, content, None, injector).map(|(temp, _)| temp)
 }
 
 /// [`stage_temp_file`], and the warning the staged bytes owe when they hold a
-/// secret their mode lets other users at; the target carries that mode after the rename.
+/// secret and the open descriptor's mode lets other users reach it.
 pub(crate) fn stage_temp_file_audited(
     target: &Path,
     content: &[u8],
+    mode: Option<u32>,
     injector: Option<&dyn Injector>,
 ) -> Result<(PathBuf, Option<String>)> {
     if let Some(parent) = target.parent()
@@ -477,7 +478,7 @@ pub(crate) fn stage_temp_file_audited(
     };
     // Permissions land while empty (umask cannot widen them) through the held
     // fd, so a swapped name cannot misdirect the chmod.
-    if let Err(e) = apply_mode(&f, &final_temp, resolve_final_mode(target, None)) {
+    if let Err(e) = apply_mode(&f, &final_temp, resolve_final_mode(target, mode)) {
         remove_temp(&final_temp);
         return Err(e);
     }
@@ -641,6 +642,35 @@ pub fn commit_file(
     commit_file_expecting(id, target, content, kind, None)
 }
 
+#[derive(Clone, Copy)]
+struct CommitFileOptions<'a> {
+    expected: Option<&'a Snapshot>,
+    follow_roots: &'a [PathBuf],
+    file_mode: Option<u32>,
+}
+
+/// [`commit_file`] with explicit Unix permission bits applied to the staged fd
+/// before bytes are written and before the rename into place.
+pub fn commit_file_with_mode(
+    id: &str,
+    target: &Path,
+    content: &[u8],
+    kind: DocumentKind,
+    mode: u32,
+) -> Result<FileCommitReport> {
+    commit_file_inner(
+        id,
+        target,
+        content,
+        kind,
+        CommitFileOptions {
+            expected: None,
+            follow_roots: &[],
+            file_mode: Some(mode),
+        },
+    )
+}
+
 /// [`commit_file`] with a caller-supplied conflict token: any foreign change
 /// since that read aborts with `ConcurrentModification`.
 pub fn commit_file_expecting(
@@ -663,6 +693,31 @@ pub fn commit_file_expecting_with_roots(
     expected: Option<&Snapshot>,
     follow_roots: &[PathBuf],
 ) -> Result<FileCommitReport> {
+    commit_file_inner(
+        id,
+        target,
+        content,
+        kind,
+        CommitFileOptions {
+            expected,
+            follow_roots,
+            file_mode: None,
+        },
+    )
+}
+
+fn commit_file_inner(
+    id: &str,
+    target: &Path,
+    content: &[u8],
+    kind: DocumentKind,
+    opts: CommitFileOptions<'_>,
+) -> Result<FileCommitReport> {
+    let CommitFileOptions {
+        expected,
+        follow_roots,
+        file_mode,
+    } = opts;
     // Typed refusal before any staging work.
     if std::fs::symlink_metadata(target).is_ok_and(|m| m.is_dir()) {
         return Err(ConfigError::io(
@@ -695,6 +750,9 @@ pub fn commit_file_expecting_with_roots(
         }],
     )
     .with_symlink_follow_roots(follow_roots.to_vec());
+    if let Some(mode) = file_mode {
+        transaction = transaction.with_file_mode(mode);
+    }
     if let Err(e) = transaction.prepare() {
         cleanup_staged_temps(&transaction.staged_temps);
         return Err(e);
@@ -1192,6 +1250,8 @@ pub struct Transaction {
     journal_completed: Vec<PathBuf>,
     /// Non-fatal path-safety warnings surfaced through the outcome.
     warnings: Vec<String>,
+    /// Explicit Unix mode override applied to staged write descriptors.
+    file_mode: Option<u32>,
 }
 
 impl Transaction {
@@ -1211,7 +1271,15 @@ impl Transaction {
             journal_state: None,
             journal_completed: Vec::new(),
             warnings: Vec::new(),
+            file_mode: None,
         }
+    }
+
+    /// Set Unix mode bits on each staged file descriptor before writing bytes.
+    #[must_use = "the mode override is only enabled on the returned transaction"]
+    pub fn with_file_mode(mut self, mode: u32) -> Self {
+        self.file_mode = Some(mode);
+        self
     }
 
     /// Attach a failure injector observing the production boundaries (QAL-06).
@@ -1651,7 +1719,7 @@ impl Transaction {
     }
 
     fn stage_write(&self, target: &Path, content: &[u8]) -> Result<(PathBuf, Option<String>)> {
-        stage_temp_file_audited(target, content, self.injector.as_deref())
+        stage_temp_file_audited(target, content, self.file_mode, self.injector.as_deref())
     }
 
     /// Retarget `Write` steps on allowed symlinks to their referents (MUT-02)
@@ -4800,6 +4868,39 @@ mod tests {
             outcome.diagnostics_redacted
         );
         assert!(txn.warnings().iter().any(names_it));
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_file_with_mode_stages_private_fd_before_rename() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_root();
+        let target = root.join("secret.env");
+        std::fs::write(&target, b"OLD=1\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (staged, warning) =
+            stage_temp_file_audited(&target, b"API_KEY=sk-staged\n", Some(0o600), None).unwrap();
+        let staged_mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            staged_mode, 0o600,
+            "staged temp must be 0o600 before rename"
+        );
+        assert!(warning.is_none(), "{warning:?}");
+        remove_temp(&staged);
+
+        let report = commit_file_with_mode(
+            "private-env",
+            &target,
+            b"API_KEY=sk-private\n",
+            DocumentKind::Env,
+            0o600,
+        )
+        .unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let final_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(final_mode, 0o600, "committed target must land at 0o600");
         drop(std::fs::remove_dir_all(&root));
     }
 

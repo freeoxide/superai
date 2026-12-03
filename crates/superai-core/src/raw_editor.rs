@@ -93,6 +93,28 @@ pub fn commit_for_adapter(
     expected_digest: Option<&str>,
     adapter: &dyn Adapter,
 ) -> Result<CommitReport> {
+    commit_for_adapter_inner(path, new_content, expected_digest, adapter, None)
+}
+
+/// [`commit_for_adapter`] with explicit Unix mode bits applied to the staged fd
+/// before bytes are written and before the rename into place.
+pub fn commit_for_adapter_with_mode(
+    path: &Path,
+    new_content: &[u8],
+    expected_digest: Option<&str>,
+    adapter: &dyn Adapter,
+    mode: u32,
+) -> Result<CommitReport> {
+    commit_for_adapter_inner(path, new_content, expected_digest, adapter, Some(mode))
+}
+
+fn commit_for_adapter_inner(
+    path: &Path,
+    new_content: &[u8],
+    expected_digest: Option<&str>,
+    adapter: &dyn Adapter,
+    file_mode: Option<u32>,
+) -> Result<CommitReport> {
     // Version gate (RAW-07 / HAD version policy)
     let version = adapter.version_resolution();
     if !version.compatible {
@@ -165,7 +187,13 @@ pub fn commit_for_adapter(
     // HAD-05/HAD-03: era-conflict refusal + semantic schema rejection.
     surface_gates_for_adapter(path, new_content, adapter, &surfaces, &version, config_kind)?;
 
-    commit(path, new_content, expected_digest)
+    match file_mode {
+        Some(mode) => {
+            superai_config::raw_editor::commit_with_mode(path, new_content, expected_digest, mode)
+                .map_err(CoreError::Config)
+        }
+        None => commit(path, new_content, expected_digest),
+    }
 }
 
 /// Era-conflict and semantic-schema gates (HAD-05 step 5 + HAD-03); both

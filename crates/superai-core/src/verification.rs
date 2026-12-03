@@ -14,6 +14,7 @@ const FAKE_MARKERS: &[&str] = &[
     "fake",
     "example",
     "placeholder",
+    "preserve-me",
     "dummy",
     "not-real",
     "not_real",

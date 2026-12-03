@@ -1366,6 +1366,9 @@ pub struct ApiKeyPreview {
     pub destination: String,
     /// Redacted placeholder (never the raw key).
     pub redacted: String,
+    /// Non-fatal warnings reported by the commit boundary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Validate a raw API key (PRV-04): non-empty, no controls/NUL, 4 KiB cap;
@@ -1521,11 +1524,12 @@ pub fn preview_api_key_placement(
         auth_style: provider.auth_style.clone(),
         destination: dest,
         redacted: RedactedString::placeholder().to_owned(),
+        warnings: Vec::new(),
     })
 }
 
 /// Write an ephemeral key only to the harness-declared sink: backup when
-/// present, atomic write, 0o600 on unix; never registry/logs/wrapper literals.
+/// present, atomic write with 0o600 set on the staged fd; never registry/logs.
 pub fn commit_api_key(
     key: &RedactedString,
     provider: &ProviderDefinition,
@@ -1536,12 +1540,6 @@ pub fn commit_api_key(
     validate_api_key_value(provider, raw)?;
     let sink = resolve_api_key_sink(adapter)?;
     let dest_path = instance.config_root.as_path().join(&sink.surface_id);
-    let preview = ApiKeyPreview {
-        sink: sink.clone(),
-        auth_style: provider.auth_style.clone(),
-        destination: dest_path.display().to_string(),
-        redacted: RedactedString::placeholder().to_owned(),
-    };
     std::fs::create_dir_all(instance.config_root.as_path()).map_err(|e| {
         CoreError::InvalidPath {
             kind: "config_root".to_owned(),
@@ -1549,13 +1547,11 @@ pub fn commit_api_key(
             reason: format!("cannot create config root: {e}"),
         }
     })?;
-    match sink.kind {
+    let warnings = match sink.kind {
         ApiKeySinkKind::ConfigField => {
-            write_config_field(&dest_path, &sink.selector, raw, adapter)?;
+            write_config_field(&dest_path, &sink.selector, raw, adapter)?
         }
-        ApiKeySinkKind::EnvFile => {
-            write_env_file(&dest_path, &sink.selector, raw)?;
-        }
+        ApiKeySinkKind::EnvFile => write_env_file(&dest_path, &sink.selector, raw)?,
         ApiKeySinkKind::WrapperEnvRef | ApiKeySinkKind::Helper => {
             return Err(CoreError::UnsupportedOperation {
                 harness: adapter.id().to_string(),
@@ -1565,33 +1561,16 @@ pub fn commit_api_key(
                         .to_owned(),
             });
         }
-    }
+    };
     // The preview carries the redacted placeholder only; `raw` never leaves
     // this function except into the sink write.
-    harden_permissions(&dest_path)?;
-    Ok(preview)
-}
-
-/// Unix: tighten the sink file to owner-only (0o600). Windows has no mode
-/// bits; the atomic write already creates the file with user-only defaults.
-#[cfg(unix)]
-fn harden_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let perm = std::fs::Permissions::from_mode(0o600);
-    std::fs::set_permissions(path, perm).map_err(|e| CoreError::InvalidPath {
-        kind: "permissions".to_owned(),
-        value: path.display().to_string(),
-        reason: format!("cannot set 0o600: {e}"),
+    Ok(ApiKeyPreview {
+        sink,
+        auth_style: provider.auth_style.clone(),
+        destination: dest_path.display().to_string(),
+        redacted: RedactedString::placeholder().to_owned(),
+        warnings,
     })
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "no-op off unix; callers keep the Result contract"
-)]
-fn harden_permissions(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 fn write_config_field(
@@ -1599,7 +1578,7 @@ fn write_config_field(
     selector: &str,
     secret: &str,
     adapter: &dyn Adapter,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Read the existing document if present, else start an empty object;
     // unmodelled keys ride through untouched.
     let existing: Option<Value> = if dest.exists() {
@@ -1674,11 +1653,12 @@ fn write_config_field(
         value: dest.display().to_string(),
         reason: format!("cannot serialize json: {e}"),
     })?;
-    crate::raw_editor::commit_for_adapter(dest, &new_bytes, None, adapter)?;
-    Ok(())
+    let report =
+        crate::raw_editor::commit_for_adapter_with_mode(dest, &new_bytes, None, adapter, 0o600)?;
+    Ok(report.warnings)
 }
 
-fn write_env_file(dest: &Path, var: &str, secret: &str) -> Result<()> {
+fn write_env_file(dest: &Path, var: &str, secret: &str) -> Result<Vec<String>> {
     if var.trim().is_empty() || var.chars().any(char::is_control) || var.contains('=') {
         return Err(CoreError::Validation {
             field: "env_var".to_owned(),
@@ -1724,16 +1704,16 @@ fn write_env_file(dest: &Path, var: &str, secret: &str) -> Result<()> {
             reason: format!("cannot create parent: {e}"),
         })?;
     }
-    // The mutation boundary stages env content with comment/blank lines
-    // skipped, so preserved lexical material is never refused.
-    superai_config::transaction::commit_file(
+    // Stage with 0o600 on the open fd before bytes land or rename runs.
+    let report = superai_config::transaction::commit_file_with_mode(
         "provider-env",
         dest,
         new_content.as_bytes(),
         superai_config::document::DocumentKind::Env,
+        0o600,
     )
     .map_err(CoreError::Config)?;
-    Ok(())
+    Ok(report.warnings)
 }
 
 /// Load definitions from a file (JSON/YAML) or a directory (every
@@ -3521,6 +3501,63 @@ status: active
             value.get("key:providers").is_none(),
             "raw prefix must not become an object: {value}"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_key_writes_land_0600_atomically_and_surface_boundary_warnings() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tmp_dir("api-key-fd-mode-and-warnings");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = write_fake_claude(&bin_dir);
+        let adapter =
+            crate::adapters::claude_code::ClaudeCodeAdapter::with_configured_binary(fake_claude)
+                .unwrap();
+
+        // Pre-existing 0o644 JSON sink with identical content still tightens to 0o600
+        // via staged fd rename without post-rename chmod.
+        let json_dest = dir.join("settings.json");
+        let initial =
+            serde_json::json!({"providers": {"glm": {"apiKey": "sk-same-0123456789abcdef"}}});
+        std::fs::write(&json_dest, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+        std::fs::set_permissions(&json_dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let json_warnings = write_config_field(
+            &json_dest,
+            "key:providers.glm.apiKey",
+            "sk-same-0123456789abcdef",
+            &adapter,
+        )
+        .unwrap();
+        assert!(json_warnings.is_empty(), "{json_warnings:?}");
+        let json_mode = std::fs::metadata(&json_dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(json_mode, 0o600, "json sink must land at 0o600");
+
+        // Pre-existing 0o644 hard-linked .env lands at 0o600 AND surfaces its boundary warning.
+        let env_dest = dir.join(".env");
+        let env_link = dir.join(".env.hardlink");
+        std::fs::write(&env_dest, "OTHER=1\n").unwrap();
+        std::fs::set_permissions(&env_dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&env_dest, &env_link).unwrap();
+
+        let env_warnings =
+            write_env_file(&env_dest, "OPENAI_API_KEY", "sk-env-0123456789abcdef").unwrap();
+        let env_mode = std::fs::metadata(&env_dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(env_mode, 0o600, "env sink must land at 0o600");
+        assert!(
+            env_warnings.iter().any(|w| w.contains("hard link")),
+            "write_env_file must forward boundary warnings: {env_warnings:?}"
+        );
+        assert!(
+            !env_warnings
+                .iter()
+                .any(|w| w.contains("sk-env-0123456789abcdef")),
+            "warnings must never leak the key: {env_warnings:?}"
+        );
+
         drop(std::fs::remove_dir_all(&dir));
     }
 }

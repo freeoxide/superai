@@ -408,21 +408,56 @@ mod tests {
         }
 
         #[test]
-        fn exposure_warning_detects_hyphenated_api_key_headers() {
+        fn exposure_warning_detects_workspace_credential_markers() {
             let path = Path::new("/tmp/superai-headers.json");
             let audit = ModeAudit {
                 mode: 0o644,
                 readable_by_others: true,
                 writable_by_others: false,
             };
-            for bytes in [
-                br#"{"headers": {"x-api-key": "sk-hyphen-never-leak"}}"#.as_slice(),
-                br#"{"api-key": "sk-hyphen-never-leak"}"#.as_slice(),
-            ] {
-                let warning = exposure_warning(&audit, path, bytes)
-                    .expect("world-readable api-key header must warn");
+            let secret_cases: &[(&[u8], &str)] = &[
+                (
+                    br#"{"headers": {"x-api-key": "val-hyphen-01"}}"#,
+                    "val-hyphen-01",
+                ),
+                (br#"{"api-key": "val-apikey-02"}"#, "val-apikey-02"),
+                (b"SSH_PRIVATE_KEY=val-ssh-03\n", "val-ssh-03"),
+                (b"DEPLOY_KEY=val-deploy-04\n", "val-deploy-04"),
+                (b"COOKIE=val-cookie-05\n", "val-cookie-05"),
+                (b"PASSWD=val-passwd-06\n", "val-passwd-06"),
+                (br#"{"Set-Cookie": "val-setcookie-07"}"#, "val-setcookie-07"),
+                (br#"{"X-Credential": "val-cred-08"}"#, "val-cred-08"),
+                (br#"{"X-Passwd": "val-xpasswd-09"}"#, "val-xpasswd-09"),
+                (
+                    br#"{"Ocp-Apim-Subscription-Key": "val-ocp-10"}"#,
+                    "val-ocp-10",
+                ),
+                (br#"{"key": "sk-live-secret-11"}"#, "sk-live-secret-11"),
+                (br#"{"val": "sk-only-prefix-12"}"#, "sk-only-prefix-12"),
+                (
+                    br#"{"env": {"GITLAB_DEPLOY_KEY": "val-gitlab-13"}}"#,
+                    "val-gitlab-13",
+                ),
+                (br#"{"X-Auth": "val-xauth-14"}"#, "val-xauth-14"),
+            ];
+            for &(bytes, secret) in secret_cases {
+                let warning =
+                    exposure_warning(&audit, path, bytes).expect("credential marker must warn");
                 assert!(warning.contains("can read (mode 644)"), "{warning}");
-                assert!(!warning.contains("sk-hyphen-never-leak"), "{warning}");
+                assert!(!warning.contains(secret), "{warning}");
+            }
+
+            // Non-secret lookalikes stay silent.
+            for plain in [
+                br#"{"keybindings": "ctrl+k"}"#.as_slice(),
+                br#"{"mode": "ask-first", "task": "task-1"}"#.as_slice(),
+            ] {
+                assert_eq!(
+                    exposure_warning(&audit, path, plain),
+                    None,
+                    "unexpected warning for {}",
+                    String::from_utf8_lossy(plain)
+                );
             }
         }
 
