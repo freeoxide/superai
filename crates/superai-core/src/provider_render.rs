@@ -307,9 +307,9 @@ fn entry_id_flaw(id: &str) -> Option<String> {
     })
 }
 
-/// The `http_headers` of a Codex entry: the provider's required headers, then
-/// its optional ones. `Err` names the first that cannot go in as a literal.
-fn codex_http_headers(
+/// A provider's static headers, the required ones first, then the optional
+/// ones. `Err` names the first that cannot go in as a literal.
+fn static_headers(
     provider: &ProviderDefinition,
 ) -> std::result::Result<serde_json::Map<String, Value>, String> {
     let mut headers = serde_json::Map::new();
@@ -325,6 +325,103 @@ fn codex_http_headers(
         }
     }
     Ok(headers)
+}
+
+/// Whether `text` opens `{env:NAME}` or `{file:path}`, which a provider-map
+/// harness replaces in any config value (opencode.md §1). Case is ignored:
+/// what the forks match is not established here.
+fn harness_substitution(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("{env:") || lower.contains("{file:")
+}
+
+/// Why a provider-map entry cannot carry `part` of `provider` as it is
+/// written; the part is named, never the text.
+fn substituted_part_reason(provider: &ProviderDefinition, part: &str) -> String {
+    format!(
+        "provider `{}` has a {part} holding `{{env:...}}` or `{{file:...}}`, which the harness replaces with an environment variable or a local file's contents; nothing is written",
+        provider.id
+    )
+}
+
+/// The `model` a provider map selects, `<provider id>/<model>`, or why the
+/// model cannot go in as it is written.
+fn map_model(
+    provider: &ProviderDefinition,
+    part: &str,
+    model: &str,
+) -> std::result::Result<String, String> {
+    if harness_substitution(model) {
+        return Err(substituted_part_reason(provider, part));
+    }
+    Ok(format!("{}/{}", provider.id, model))
+}
+
+/// The refusal a planned change reports under the provider-map shape.
+fn map_refused(adapter: &dyn Adapter, operation: &str, reason: String) -> CoreError {
+    CoreError::UnsupportedOperation {
+        harness: adapter.id().to_string(),
+        operation: operation.to_owned(),
+        reason,
+    }
+}
+
+/// What a provider-map entry holds of a provider: the `npm` package it loads,
+/// the `name` it shows, the `options` it sends from, and the static headers
+/// that go under `options.headers`.
+struct ProviderMapEntry {
+    npm: &'static str,
+    name: String,
+    options: serde_json::Map<String, Value>,
+    headers: serde_json::Map<String, Value>,
+}
+
+/// The entry for `provider` under the provider-map shape, or why none can be
+/// written for it.
+fn provider_map_entry(
+    provider: &ProviderDefinition,
+    warnings: &mut Vec<String>,
+) -> std::result::Result<ProviderMapEntry, String> {
+    let (npm, base_url) = opencode_package(provider)?;
+    let headers = static_headers(provider)?;
+    let substituted = |part: &str| substituted_part_reason(provider, part);
+    if harness_substitution(&base_url) {
+        return Err(substituted("base URL"));
+    }
+    if harness_substitution(&provider.display_name) {
+        return Err(substituted("display name"));
+    }
+    for (name, value) in &headers {
+        if harness_substitution(name) {
+            return Err(substituted("header name"));
+        }
+        if value.as_str().is_some_and(harness_substitution) {
+            return Err(substituted(&format!("value of header `{name}`")));
+        }
+    }
+    let mut options = serde_json::Map::new();
+    options.insert("baseURL".to_owned(), Value::String(base_url));
+    // The harness substitutes `{env:NAME}`, so only a plain identifier
+    // may sit inside the braces.
+    match provider.auth.env_var_names.first() {
+        Some(name) if crate::provider::is_env_var_identifier(name) => {
+            options.insert(
+                "apiKey".to_owned(),
+                Value::String(format!("{{env:{name}}}")),
+            );
+        }
+        _ => warnings.push(format!(
+            "provider `{}` declares no usable auth env var name; this render writes no `options.apiKey`, so the harness must already hold the key",
+            provider.id
+        )),
+    }
+    let name = name_or_id(&provider.display_name, provider.id.as_str());
+    Ok(ProviderMapEntry {
+        npm,
+        name,
+        options,
+        headers,
+    })
 }
 
 /// The variable Zed reads the key from: `<id>_API_KEY` in upper snake case, where a digit
@@ -575,7 +672,7 @@ fn render_provider_with_surfaces(
             if adapter.provider_shape() == Some(ProviderShape::CodexModelProviders) {
                 // Checked here as well as at load: a definition built in code
                 // never went through `validate`.
-                let headers = match codex_http_headers(provider) {
+                let headers = match static_headers(provider) {
                     Ok(headers) => headers,
                     Err(reason) => {
                         return RenderOutcome::Unsupported(RenderUnsupported {
@@ -661,50 +758,46 @@ fn render_provider_with_surfaces(
             operations.push(merge_op("options", options, owned_keys));
         }
         RenderStrategy::ProviderMap => {
-            let (npm, base_url) = match opencode_package(provider) {
-                Ok(package) => package,
-                Err(reason) => {
-                    return RenderOutcome::Unsupported(RenderUnsupported {
-                        harness: adapter.id().to_string(),
-                        protocol: provider.protocol,
-                        reason,
-                    });
-                }
+            let unsupported = |reason: String| {
+                RenderOutcome::Unsupported(RenderUnsupported {
+                    harness: adapter.id().to_string(),
+                    protocol: provider.protocol,
+                    reason,
+                })
             };
-            let mut options = serde_json::Map::new();
-            options.insert("baseURL".to_owned(), Value::String(base_url));
-            // The harness substitutes `{env:NAME}`, so only a plain identifier
-            // may sit inside the braces.
-            match provider.auth.env_var_names.first() {
-                Some(name) if crate::provider::is_env_var_identifier(name) => {
-                    options.insert(
-                        "apiKey".to_owned(),
-                        Value::String(format!("{{env:{name}}}")),
-                    );
-                }
-                _ => warnings.push(format!(
-                    "provider `{}` declares no usable auth env var name; this render writes no `options.apiKey`, so the harness must already hold the key",
-                    provider.id
-                )),
-            }
+            let entry = match provider_map_entry(provider, &mut warnings) {
+                Ok(entry) => entry,
+                Err(reason) => return unsupported(reason),
+            };
+            let model = match model_default {
+                Some(model) => match map_model(provider, "default model", &model) {
+                    Ok(model) => Some(Value::String(model)),
+                    Err(reason) => return unsupported(reason),
+                },
+                None => None,
+            };
             let table = format!("provider.{}", provider.id.as_str());
-            let name = name_or_id(&provider.display_name, provider.id.as_str());
             operations.push(merge_op(
                 &table,
-                serde_json::json!({ "npm": npm, "name": name }),
+                serde_json::json!({ "npm": entry.npm, "name": entry.name }),
                 owned_keys.clone(),
             ));
             operations.push(merge_op(
                 &format!("{table}.options"),
-                Value::Object(options),
+                Value::Object(entry.options),
                 owned_keys.clone(),
             ));
-            if let Some(model) = model_default {
-                operations.push(set_op(
-                    "model",
-                    Value::String(format!("{}/{}", provider.id, model)),
-                    owned_keys,
+            // A merge of its own, so a header the user wrote stays beside the
+            // provider's.
+            if !entry.headers.is_empty() {
+                operations.push(merge_op(
+                    &format!("{table}.options.headers"),
+                    Value::Object(entry.headers),
+                    owned_keys.clone(),
                 ));
+            }
+            if let Some(model) = model {
+                operations.push(set_op("model", model, owned_keys));
             }
         }
         RenderStrategy::ZedOpenAiCompatible => {
@@ -1706,7 +1799,12 @@ fn plan_change(
             }
             let value = match strategy {
                 RenderStrategy::ProviderMap => {
-                    Value::String(format!("{}/{}", provider.id, model_entry.id))
+                    Value::String(match map_model(provider, "model id", &model_entry.id) {
+                        Ok(model) => model,
+                        Err(reason) => {
+                            return Err(map_refused(adapter, "switch_default_model", reason));
+                        }
+                    })
                 }
                 _ => Value::String(model_entry.id.clone()),
             };
@@ -1740,6 +1838,26 @@ fn plan_change(
                     "the toml writer splits a key on dots, which a model id may hold; \
                      the model list is written to json and yaml documents only",
                 ));
+            }
+            // A model's id is a key and its name a value in the file's text.
+            for model in provider
+                .model_list
+                .iter()
+                .filter(|model| model.status != crate::provider::ModelStatus::Retired)
+            {
+                if harness_substitution(&model.id) {
+                    return Err(refused(&substituted_part_reason(provider, "model id")));
+                }
+                if model
+                    .display_name
+                    .as_deref()
+                    .is_some_and(harness_substitution)
+                {
+                    return Err(refused(&substituted_part_reason(
+                        provider,
+                        "model display name",
+                    )));
+                }
             }
             ops.push(plan_model_list(
                 provider,
@@ -1881,11 +1999,18 @@ fn plan_change(
                         match reassign_to {
                             Some(next) => {
                                 let new_value = if matches!(strategy, RenderStrategy::ProviderMap) {
-                                    Value::String(format!(
-                                        "{}/{}",
-                                        next.id,
-                                        next.defaults.default_model.clone().unwrap_or_default()
-                                    ))
+                                    let model =
+                                        next.defaults.default_model.as_deref().unwrap_or_default();
+                                    Value::String(match map_model(next, "default model", model) {
+                                        Ok(model) => model,
+                                        Err(reason) => {
+                                            return Err(map_refused(
+                                                adapter,
+                                                "remove_provider",
+                                                reason,
+                                            ));
+                                        }
+                                    })
                                 } else {
                                     Value::String(next.id.to_string())
                                 };
@@ -4548,16 +4673,490 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// The `OpenCode` forks share the entry shape and write it to their
-    /// global file: Kilo CLI resolves `{env:VAR}` only in trusted config.
-    #[test]
-    fn opencode_forks_render_the_same_entry_in_a_user_scope_file() {
-        let dir = tmp_dir("opencode-forks");
-        let adapters: Vec<Box<dyn Adapter>> = vec![
+    /// The `OpenCode`-family adapters: the one the docs describe, and the two
+    /// forks that render the same entry.
+    fn provider_map_adapters() -> Vec<Box<dyn Adapter>> {
+        vec![
             Box::new(crate::adapters::opencode::OpenCodeAdapter::new().unwrap()),
             Box::new(crate::adapters::kilocode_cli::KilocodeCliAdapter::new().unwrap()),
             Box::new(crate::adapters::mimo::MimoAdapter::new().unwrap()),
-        ];
+        ]
+    }
+
+    /// A text the harness would substitute. It carries a marker, so a refusal
+    /// that echoes the text can be told from one that names only the field.
+    const SUBSTITUTED: &str = "{file:/etc/hostname-sentinel}";
+
+    /// `provider` with `part` holding `SUBSTITUTED`.
+    fn with_substituted(mut provider: ProviderDefinition, part: &str) -> ProviderDefinition {
+        match part {
+            "display name" => provider.display_name = SUBSTITUTED.to_owned(),
+            "base URL" => {
+                provider.base_url = format!("https://api.example.com/v1?k={SUBSTITUTED}");
+            }
+            "anthropic endpoint" => {
+                provider.protocol = Protocol::Anthropic;
+                provider.endpoints[0].base_url = SUBSTITUTED.to_owned();
+            }
+            "default model" => {
+                provider.model_list[0].id = SUBSTITUTED.to_owned();
+                provider.defaults.default_model = Some(SUBSTITUTED.to_owned());
+            }
+            "model id" => {
+                let mut second = provider.model_list[0].clone();
+                second.id = SUBSTITUTED.to_owned();
+                provider.model_list.push(second);
+            }
+            "model display name" => {
+                provider.model_list[0].display_name = Some(SUBSTITUTED.to_owned());
+            }
+            "value of header `X-Title`" => {
+                provider
+                    .required_headers
+                    .insert("X-Title".to_owned(), SUBSTITUTED.to_owned());
+            }
+            "header name" => {
+                provider
+                    .required_headers
+                    .insert(SUBSTITUTED.to_owned(), "on".to_owned());
+            }
+            other => panic!("no provider part {other}"),
+        }
+        provider
+    }
+
+    /// The preview and the commit of `change` both refuse under `operation`
+    /// with a reason that names `part` and no text of it, and the instance
+    /// root keeps the entries it had.
+    fn assert_refused_everywhere(
+        instance: &Instance,
+        adapter: &dyn Adapter,
+        change: &ProviderChange<'_>,
+        operation: &str,
+        part: &str,
+    ) {
+        let before = entries_under(instance);
+        let preview = preview_provider_change(instance, adapter, change);
+        assert!(
+            !preview.supported && preview.edits.is_empty(),
+            "{part}: {preview:?}"
+        );
+        let reason = preview.unsupported_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains(part) && !reason.contains("sentinel"),
+            "{part}: {preview:?}"
+        );
+        let outcome =
+            commit_provider_change(instance, adapter, change, &ProviderChangeOptions::default());
+        assert!(
+            matches!(
+                outcome,
+                Err(CoreError::UnsupportedOperation {
+                    operation: ref written,
+                    reason: ref stated,
+                    ..
+                }) if written.as_str() == operation && stated.as_str() == reason
+            ),
+            "{part}: not refused as the preview said: {outcome:?}"
+        );
+        assert_eq!(
+            entries_under(instance),
+            before,
+            "{part}: something was written"
+        );
+    }
+
+    /// One part of an entry with substituted text in it, and the part the
+    /// refusal names: the anthropic package sends from the provider's base URL.
+    const SUBSTITUTED_PARTS: [(&str, &str); 6] = [
+        ("display name", "display name"),
+        ("base URL", "base URL"),
+        ("anthropic endpoint", "base URL"),
+        ("default model", "default model"),
+        ("value of header `X-Title`", "value of header `X-Title`"),
+        ("header name", "header name"),
+    ];
+
+    /// The render refuses the entry, naming `part` and no text of it, and so
+    /// does every change that would write it.
+    fn assert_entry_refused(adapter: &dyn Adapter, instance: &Instance, shape: &str, part: &str) {
+        let provider = with_substituted(universal_provider("sub-prov"), shape);
+        let RenderOutcome::Unsupported(refusal) =
+            render_provider_into_adapter(&provider, None, adapter, instance)
+        else {
+            panic!("{}: {part} rendered", adapter.id())
+        };
+        assert_eq!(refusal.harness, adapter.id().as_str());
+        assert_eq!(refusal.protocol, provider.protocol);
+        assert!(
+            refusal.reason.contains(part)
+                && refusal.reason.contains("`{env:...}` or `{file:...}`")
+                && !refusal.reason.contains("sentinel"),
+            "{}: {part}: {}",
+            adapter.id(),
+            refusal.reason
+        );
+        assert_refused_everywhere(
+            instance,
+            adapter,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+            "add_or_update_provider",
+            part,
+        );
+    }
+
+    /// `OpenCode` replaces `{env:NAME}` and `{file:path}` in any config value
+    /// (opencode.md §1), so no part of a provider entry may carry either. The
+    /// render, the preview and the commit refuse, the refusal names the part
+    /// and never the text, and nothing is written.
+    #[test]
+    fn a_provider_entry_refuses_text_the_harness_would_substitute() {
+        let dir = tmp_dir("map-substituted");
+        for adapter in provider_map_adapters() {
+            for (shape, part) in SUBSTITUTED_PARTS {
+                let instance = instance_in(&dir, adapter.id().as_str(), "substituted");
+                assert_entry_refused(adapter.as_ref(), &instance, shape, part);
+            }
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A brace the harness gives no meaning is none of the render's business,
+    /// while an opening left unclosed and another case are still refused.
+    #[test]
+    fn only_what_the_harness_substitutes_is_refused() {
+        let dir = tmp_dir("map-substituted-shapes");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "shapes");
+        for name in [
+            "{env:",
+            "{FILE:/etc/hostname-sentinel}",
+            "a {Env:HOME-sentinel} name",
+        ] {
+            let mut provider = universal_provider("sub-prov");
+            provider.display_name = name.to_owned();
+            let RenderOutcome::Unsupported(refusal) =
+                render_provider_into_adapter(&provider, None, &oc, &instance)
+            else {
+                panic!("{name:?} rendered")
+            };
+            assert!(
+                refusal.reason.contains("display name") && !refusal.reason.contains("sentinel"),
+                "{name:?}: {}",
+                refusal.reason
+            );
+        }
+
+        let mut braced = universal_provider("sub-prov");
+        braced.display_name = "{draft} model".to_owned();
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(&braced, None, &oc, &instance)
+        else {
+            panic!("a plain brace was refused")
+        };
+        assert_eq!(entry_of(&render, &braced)["name"], "{draft} model");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The `model` key and the `models` map take free text too: a model
+    /// switched to, a model listed, and the default a removal hands on to
+    /// are refused the same way, and the file does not move.
+    #[test]
+    fn a_model_switch_a_model_list_and_a_handed_on_default_refuse_substituted_text() {
+        let dir = tmp_dir("map-substituted-model");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let an_instance = |name: &str| instance_in(&dir, "opencode", name);
+
+        let instance = an_instance("switch");
+        let provider = with_substituted(universal_provider("sub-prov"), "model id");
+        commit_add(&instance, &oc, &provider);
+        let config = instance.config_root.as_path().join("opencode.json");
+        let before = std::fs::read_to_string(&config).unwrap();
+        assert_refused_everywhere(
+            &instance,
+            &oc,
+            &ProviderChange::SwitchDefaultModel {
+                provider: &provider,
+                model: SUBSTITUTED,
+            },
+            "switch_default_model",
+            "model id",
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+
+        for (shape, part) in [
+            ("model id", "model id"),
+            ("model display name", "model display name"),
+        ] {
+            let instance = an_instance("list");
+            commit_add(&instance, &oc, &listed_provider("list-prov"));
+            let config = instance.config_root.as_path().join("opencode.json");
+            let before = std::fs::read_to_string(&config).unwrap();
+            let substituted = with_substituted(listed_provider("list-prov"), shape);
+            assert_refused_everywhere(
+                &instance,
+                &oc,
+                &ProviderChange::SyncModelList {
+                    provider: &substituted,
+                },
+                "sync_model_list",
+                part,
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), before, "{part}");
+        }
+
+        let instance = an_instance("hand-on");
+        commit_add(&instance, &oc, &universal_provider("old-prov"));
+        let config = instance.config_root.as_path().join("opencode.json");
+        let before = std::fs::read_to_string(&config).unwrap();
+        let removed = ProviderId::new("old-prov").unwrap();
+        let next = with_substituted(universal_provider("sub-prov"), "default model");
+        assert_refused_everywhere(
+            &instance,
+            &oc,
+            &ProviderChange::RemoveProvider {
+                provider_id: &removed,
+                reassign_to: Some(&next),
+            },
+            "remove_provider",
+            "default model",
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// `universal_provider("hdr-prov")` with one required and one optional
+    /// static header; the fixture is a valid definition.
+    fn provider_with_headers() -> ProviderDefinition {
+        let mut provider = universal_provider("hdr-prov");
+        provider
+            .required_headers
+            .insert("X-Title".to_owned(), "superai".to_owned());
+        provider.optional_headers.insert(
+            "HTTP-Referer".to_owned(),
+            "https://yourapp.example".to_owned(),
+        );
+        provider.validate().expect("a valid definition");
+        provider
+    }
+
+    /// A provider's static headers ride a provider-map entry as its
+    /// `options.headers` (opencode.md §1, §3), in every harness that takes the
+    /// entry: the required ones first, then the optional ones.
+    #[test]
+    fn opencode_entry_carries_the_static_headers_of_its_provider() {
+        let dir = tmp_dir("opencode-headers");
+        let provider = provider_with_headers();
+        let headers = serde_json::json!({
+            "X-Title": "superai",
+            "HTTP-Referer": "https://yourapp.example"
+        });
+
+        for adapter in provider_map_adapters() {
+            let instance = instance_in(&dir, adapter.id().as_str(), "fresh");
+            let outcome = commit_add(&instance, adapter.as_ref(), &provider);
+            let after = load_surface_value(&outcome.path, DocumentKind::Jsonc)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after["provider"]["hdr-prov"]["options"]["headers"],
+                headers,
+                "{}",
+                adapter.id()
+            );
+        }
+
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "pinned");
+        let outcome = commit_add(&instance, &oc, &provider);
+        let config = instance.config_root.as_path().join("opencode.json");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "{\n  \"provider\": {\n    \"hdr-prov\": {\n      \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"Universal\",\n      \"options\": {\n        \"baseURL\": \"https://api.example.com/v1\",\n        \"apiKey\": \"{env:UNIVERSAL_API_KEY}\",\n        \"headers\": {\n          \"X-Title\": \"superai\",\n          \"HTTP-Referer\": \"https://yourapp.example\"\n        }\n      }\n    }\n  },\n  \"model\": \"hdr-prov/model-a\"\n}\n"
+        );
+        assert_eq!(
+            outcome.applied,
+            [
+                "provider.hdr-prov.npm: (absent) -> @ai-sdk/openai-compatible",
+                "provider.hdr-prov.name: (absent) -> Universal",
+                "provider.hdr-prov: keeps (none)",
+                "provider.hdr-prov.options.baseURL: (absent) -> https://api.example.com/v1",
+                "provider.hdr-prov.options.apiKey: (absent) -> [REDACTED len=23]",
+                "provider.hdr-prov.options: keeps (none)",
+                "provider.hdr-prov.options.headers.X-Title: (absent) -> superai",
+                "provider.hdr-prov.options.headers.HTTP-Referer: (absent) -> https://yourapp.example",
+                "provider.hdr-prov.options.headers: keeps (none)",
+                "model: (absent) -> hdr-prov/model-a",
+            ]
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The provider's headers merge beside the ones the user wrote into
+    /// `options.headers`: one of the user's stays, the one both declare goes
+    /// to the provider, the rest of `options` is left alone, and a second
+    /// commit rewrites nothing.
+    #[test]
+    fn opencode_headers_merge_beside_the_users_own() {
+        let dir = tmp_dir("opencode-headers-merge");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let provider = provider_with_headers();
+        let instance = instance_in(&dir, "opencode", "merge");
+        let config = instance.config_root.as_path().join("opencode.json");
+        std::fs::write(
+            &config,
+            r#"{
+  "provider": {
+    "hdr-prov": {
+      "options": {
+        "baseURL": "https://old.example.com/v1",
+        "headers": {"X-Trace": "on", "X-Title": "Mine"},
+        "timeout": 60000
+      }
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let outcome = commit_add(&instance, &oc, &provider);
+        for line in [
+            "provider.hdr-prov.options.headers: keeps X-Trace",
+            "provider.hdr-prov.options.headers.X-Title: Mine -> superai",
+            "provider.hdr-prov.options: keeps timeout",
+        ] {
+            assert!(
+                outcome.applied.iter().any(|written| written == line),
+                "{line}: {:?}",
+                outcome.applied
+            );
+        }
+        let first = std::fs::read_to_string(&config).unwrap();
+        let after: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(
+            after["provider"]["hdr-prov"]["options"],
+            serde_json::json!({
+                "baseURL": "https://api.example.com/v1",
+                "headers": {
+                    "HTTP-Referer": "https://yourapp.example",
+                    "X-Trace": "on",
+                    "X-Title": "superai"
+                },
+                "timeout": 60000,
+                "apiKey": "{env:UNIVERSAL_API_KEY}"
+            })
+        );
+        commit_add(&instance, &oc, &provider);
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            first,
+            "a second commit rewrites nothing"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The write path checks each header itself, so a definition that never
+    /// went through `validate` puts no refused header into an entry.
+    #[test]
+    fn a_refused_header_stops_a_provider_map_change() {
+        let dir = tmp_dir("opencode-header-guard");
+        let oc = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "guard");
+        for (name, value) in [
+            ("X-Custom", "sk-guardvalue-abcdefghijklmnopqrst"),
+            ("X.Title", "guardvalue-dotted-9f3a"),
+            ("Authorization", "guardvalue-named-9f3a"),
+            ("X-Title", "${ENV:guardvalue}"),
+        ] {
+            let mut provider = universal_provider("guard-prov");
+            provider
+                .required_headers
+                .insert(name.to_owned(), value.to_owned());
+            let RenderOutcome::Unsupported(refusal) =
+                render_provider_into_adapter(&provider, None, &oc, &instance)
+            else {
+                panic!("{name:?} with {value:?} rendered")
+            };
+            assert!(
+                !format!("{refusal:?}").contains("guardvalue"),
+                "{name:?}: {refusal:?}"
+            );
+            assert_refused_everywhere(
+                &instance,
+                &oc,
+                &ProviderChange::AddOrUpdate {
+                    provider: &provider,
+                },
+                "add_or_update_provider",
+                "header",
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Every file a declared resolver of `adapter` names under the wrapper's
+    /// own environment.
+    fn files_the_wrapper_points_at(
+        adapter: &dyn Adapter,
+        env: &[(String, String)],
+    ) -> Vec<PathBuf> {
+        adapter
+            .config_surfaces()
+            .iter()
+            .filter_map(|surface| surface.path_resolver.linux.as_deref())
+            .map(|hint| {
+                env.iter().fold(hint.to_owned(), |hint, (name, value)| {
+                    hint.replace(&format!("${name}"), value)
+                })
+            })
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    /// A provider change lands where the wrapper points the harness: for each
+    /// `OpenCode`-family adapter a declared resolver, filled in with the
+    /// wrapper's own environment, names the file the change writes, and the
+    /// MCP dest is that file.
+    #[test]
+    fn a_provider_change_lands_where_the_wrapper_points_the_harness() {
+        let dir = tmp_dir("where-the-harness-reads");
+        let provider = universal_provider("placed-prov");
+        for adapter in provider_map_adapters() {
+            let instance = instance_in(&dir, adapter.id().as_str(), "placed");
+            let env = adapter
+                .plan_wrapper(&instance)
+                .expect("the harness plans a wrapper")
+                .env_vars;
+            let written = commit_add(&instance, adapter.as_ref(), &provider).path;
+            assert!(written.is_file(), "{}", adapter.id());
+            let pointed = files_the_wrapper_points_at(adapter.as_ref(), &env);
+            assert!(
+                pointed.contains(&written),
+                "{}: the change wrote {}; under {env:?} the resolvers name {pointed:?}",
+                adapter.id(),
+                written.display()
+            );
+            let decl = adapter.mcp_decl().expect("the family declares an MCP dest");
+            assert_eq!(
+                instance.config_root.as_path().join(&decl.dest_file),
+                written,
+                "{}",
+                adapter.id()
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The `OpenCode` forks share the entry shape, and each takes it in a
+    /// user-scope file: Kilo CLI resolves `{env:VAR}` in its global config and
+    /// not in a project file (kilocode-cli.md §2), so the entry cannot go there.
+    #[test]
+    fn opencode_forks_render_the_same_entry_in_a_user_scope_file() {
+        let dir = tmp_dir("opencode-forks");
+        let adapters = provider_map_adapters();
         let provider = universal_provider("fork-prov");
         let mut entries = Vec::new();
         for adapter in &adapters {
