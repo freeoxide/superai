@@ -8199,8 +8199,8 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// Removal takes the provider's own entry and nothing beside it. The
-    /// default model and the OpenCode-style model list are not this shape's.
+    /// Removal takes the provider's own entry and leaves its neighbours; the
+    /// OpenCode-style model list sync is refused for this shape.
     #[test]
     fn zed_removal_takes_the_entry_and_leaves_its_neighbours() {
         let dir = tmp_dir("zed-removal");
