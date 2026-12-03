@@ -4364,6 +4364,9 @@ fn apply_reconfigure_action(
                     ),
                 });
             }
+            for warning in tx.warnings() {
+                diagnostics.push(format!("template re-apply warning: {warning}"));
+            }
             let verify_bytes = std::fs::read(&settings_path).map_err(|e| {
                 CoreError::Config(ConfigError::Io {
                     path: settings_path.clone(),
@@ -4398,7 +4401,10 @@ fn apply_reconfigure_action(
                     field: "mcp.server".to_owned(),
                     reason: format!("invalid server id: {e}"),
                 })?;
-            crate::mcp::set_mcp_enabled(&path, &decl, &server_id, *enabled)?;
+            let outcome = crate::mcp::set_mcp_enabled(&path, &decl, &server_id, *enabled)?;
+            for warning in &outcome.warnings {
+                diagnostics.push(format!("mcp warning: {warning}"));
+            }
             applied.push(format!(
                 "mcp server `{server}` {}",
                 if *enabled { "enabled" } else { "disabled" }
@@ -9667,6 +9673,162 @@ mod tests {
         assert!(wrapper_path.as_path().exists());
         let mode = std::fs::metadata(&bin).unwrap().permissions().mode();
         assert_eq!(mode & 0o022, 0, "launcher directory mode {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_create_mirrored_refuses_missing_wrapper_dir_under_world_writable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = unique_temp("mirror_open_parent_missing_bin");
+        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
+        let registry_path = tmp.join("registry.json");
+        let adapter = make_adapter("claude-code");
+        let source_root = tmp.join("source_claude");
+        std::fs::create_dir_all(&source_root).unwrap();
+        std::fs::write(source_root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+
+        let open_parent = tmp.join("open_777");
+        std::fs::create_dir_all(&open_parent).unwrap();
+        std::fs::set_permissions(&open_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let missing_bin = open_parent.join("new_bin");
+        let target_root = tmp.join("target_work");
+        let wrapper_path = WrapperPath::new(&missing_bin.join("work").to_string_lossy()).unwrap();
+
+        let request = CreateRequest {
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source_root).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: Some(wrapper_path),
+            target_root: Some(AbsolutePath::from_path(&target_root).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+
+        let registry = Registry::load(&registry_path).unwrap();
+        let preview = preview_create_mirrored(&request, &registry, &adapter).unwrap();
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|c| c.code == "wrapper_destination" && c.message.contains("777")),
+            "{:?}",
+            preview.conflicts
+        );
+        let err = create_mirrored(&request, &registry_path, &adapter).unwrap_err();
+        assert!(err.to_string().contains("wrapper_destination"), "{err}");
+        assert!(
+            !missing_bin.exists(),
+            "missing wrapper dir must not be created under a world-writable parent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconfigure_surfaces_exposure_warnings_on_template_and_mcp_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = unique_temp("reconfigure_exposed_warnings");
+        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let settings = root.join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"model":"sonnet","env":{"ANTHROPIC_API_KEY":"sk-reapply-never-leak"}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mcp_path = root.join(".mcp.json");
+        std::fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"owned":{"command":"npx","args":["-y","srv"],"env":{"API_KEY":"sk-mcp-reconf-never-leak"}}}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mcp_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(Instance {
+                id: InstanceId::new("id-reconf-exposed").unwrap(),
+                name: InstanceName::new("work").unwrap(),
+                harness: HarnessId::new("claude-code").unwrap(),
+                config_root: AbsolutePath::from_path(&root).unwrap(),
+                binary: None,
+                wrapper: None,
+                isolation: Isolation::RelocatedRoot,
+                origin: InstanceOrigin::Created,
+                ownership: Ownership::SuperaiCreated,
+                template: None,
+                created_at: now_iso8601(),
+                adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+            })
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let tpl_req = ReconfigureRequest::new(vec![ReconfigureAction::ReapplyTemplate {
+            template: TemplateRef {
+                name: TemplateId::new("glm").unwrap(),
+                version: TemplateVersion::new("1.2.0").unwrap(),
+            },
+        }]);
+        let tpl_out = reconfigure(&registry_path, "work", &adapter, &tpl_req).unwrap();
+        assert!(
+            tpl_out
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("template re-apply warning") && d.contains("644")),
+            "{:?}",
+            tpl_out.diagnostics_redacted
+        );
+        assert!(
+            !tpl_out
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("sk-reapply-never-leak")),
+            "{:?}",
+            tpl_out.diagnostics_redacted
+        );
+
+        let mcp_req = ReconfigureRequest::new(vec![ReconfigureAction::SetMcpEnabled {
+            server: "owned".to_owned(),
+            enabled: false,
+        }]);
+        let mcp_out = reconfigure(&registry_path, "work", &adapter, &mcp_req).unwrap();
+        assert!(
+            mcp_out
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("mcp warning") && d.contains("644")),
+            "{:?}",
+            mcp_out.diagnostics_redacted
+        );
+        assert!(
+            !mcp_out
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("sk-mcp-reconf-never-leak")),
+            "{:?}",
+            mcp_out.diagnostics_redacted
+        );
+
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private_tpl = reconfigure(&registry_path, "work", &adapter, &tpl_req).unwrap();
+        assert!(
+            !private_tpl
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("template re-apply warning")),
+            "{:?}",
+            private_tpl.diagnostics_redacted
+        );
     }
 
     /// INS-04 step 4 end to end: adapter-declared shared assets are installed

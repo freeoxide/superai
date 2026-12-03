@@ -297,10 +297,13 @@ fn commit_jsonc(path: &Path, text: &str) -> Result<crate::transaction::FileCommi
 
 /// Back up, then write normalized JSON; refused with `LossyWrite` when the
 /// target carries comments or trailing commas (DOC-05).
-pub fn store(path: &Path, config: &Map<String, Value>) -> Result<()> {
+pub fn store(
+    path: &Path,
+    config: &Map<String, Value>,
+) -> Result<crate::transaction::FileCommitReport> {
     ensure_lossless_write(path)?;
     let text = jsonc_text(path, config)?;
-    commit_jsonc(path, &text).map(|_| ())
+    commit_jsonc(path, &text)
 }
 
 /// [`store`] for any root, returning the boundary's
@@ -314,7 +317,7 @@ pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::Fil
 
 /// Read fresh, apply `edit`, write back only if changed; no-ops stay
 /// byte-identical, changing edits pass the [`store`] gate.
-pub fn edit<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Map<String, Value>),
 {
@@ -322,13 +325,13 @@ where
     let original = config.clone();
     edit(&mut config);
     if config == original {
-        return Ok(());
+        return Ok(None);
     }
-    store(path, &config)
+    store(path, &config).map(Some)
 }
 
 /// [`edit`] over [`Value`]; same gate.
-pub fn edit_value<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit_value<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Value),
 {
@@ -336,9 +339,9 @@ where
     let original = value.clone();
     edit(&mut value);
     if value == original {
-        return Ok(());
+        return Ok(None);
     }
-    store_value(path, &value).map(|_| ())
+    store_value(path, &value).map(Some)
 }
 
 /// DOC-10 disclosure; files carrying JSONC material never reformat (their

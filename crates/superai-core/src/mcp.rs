@@ -755,7 +755,7 @@ fn commit_document(
     kind: DocumentKind,
     bytes: &[u8],
     expected: &superai_config::snapshot::Snapshot,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let engine_kind = match kind {
         DocumentKind::Json => superai_config::document::DocumentKind::StrictJson,
         DocumentKind::Jsonc => superai_config::document::DocumentKind::JsonC,
@@ -785,17 +785,16 @@ fn commit_document(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis())
     );
-    let commit = superai_config::transaction::commit_file_expecting(
+    let report = superai_config::transaction::commit_file_expecting(
         &op_id_str,
         path,
         bytes,
         engine_kind,
         Some(expected),
-    );
-    if let Err(e) = commit {
-        return Err(map_transaction_error(path, e));
-    }
-    verify_written_parses(path, kind)
+    )
+    .map_err(|e| map_transaction_error(path, e))?;
+    verify_written_parses(path, kind)?;
+    Ok(report.warnings)
 }
 
 fn commit_document_creating_dir(
@@ -805,7 +804,7 @@ fn commit_document_creating_dir(
     engine_kind: superai_config::document::DocumentKind,
     parent: &Path,
     expected: &superai_config::snapshot::Snapshot,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let current = superai_config::snapshot::snapshot(path);
     if superai_config::snapshot::is_modified(expected, &current) {
         let exp = expected.digest.as_deref().unwrap_or("missing");
@@ -866,7 +865,8 @@ fn commit_document_creating_dir(
             reason: failed.message.clone(),
         });
     }
-    verify_written_parses(path, kind)
+    verify_written_parses(path, kind)?;
+    Ok(txn.warnings().to_vec())
 }
 
 fn map_transaction_error(path: &Path, e: superai_config::ConfigError) -> CoreError {
@@ -936,7 +936,7 @@ fn write_server_entry(
     id: &str,
     write: &ServerWrite,
     base: Option<DestRead>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     if let Some(reason) = &decl.read_only {
         return Err(CoreError::UnsupportedOperation {
             harness: "mcp".to_owned(),
@@ -1091,7 +1091,7 @@ fn write_json_server(
     write: &ServerWrite,
     shape: &crate::adapter::McpDestShape,
     base: &DestRead,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let mut outer = base.outer.clone();
     apply_json_server_write(&mut outer, decl, id, write, shape)?;
     let bytes = serde_json::to_vec_pretty(&outer).map_err(|e| CoreError::Validation {
@@ -1166,7 +1166,7 @@ fn write_toml_server(
     write: &ServerWrite,
     shape: &crate::adapter::McpDestShape,
     expected: &superai_config::snapshot::Snapshot,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let doc = superai_config::toml_file::load(path)?;
     write_toml_doc(path, decl, id, write, shape, doc, expected)
 }
@@ -1183,7 +1183,7 @@ fn write_toml_doc(
     shape: &crate::adapter::McpDestShape,
     mut doc: toml_edit::DocumentMut,
     expected: &superai_config::snapshot::Snapshot,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let schema_err = |msg: String| CoreError::SchemaValidation {
         path: path.to_path_buf(),
         details: msg,
@@ -1382,13 +1382,22 @@ fn preview_from_base(
     })
 }
 
+/// Committed MCP server mutation together with any non-fatal boundary warnings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpWriteOutcome {
+    /// Server definition that was installed, updated, or removed.
+    pub server: McpServerDef,
+    /// Non-fatal warnings recorded by the commit boundary.
+    pub warnings: Vec<String>,
+}
+
 /// Install or update a single MCP server, preserving foreign entries.
 /// Validates, previews collisions, merges per-entry, commits atomically.
 pub fn install_mcp_server(
     path: &Path,
     decl: &McpAdapterDecl,
     server: &McpServerDef,
-) -> Result<McpServerDef> {
+) -> Result<McpWriteOutcome> {
     server.validate()?;
     let dest = read_dest(path, decl)?;
     let preview = preview_from_base(server, &dest.outer, decl)?;
@@ -1402,18 +1411,24 @@ pub fn install_mcp_server(
     if let Some(ref ex) = preview.existing
         && *ex == *server
     {
-        return Ok(server.clone());
+        return Ok(McpWriteOutcome {
+            server: server.clone(),
+            warnings: Vec::new(),
+        });
     }
     let existing_native = owned_entry(&dest.outer, decl, server.id.as_str());
     let merged = merge_server_native(existing_native, &to_native_value(server));
-    write_server_entry(
+    let warnings = write_server_entry(
         path,
         decl,
         server.id.as_str(),
         &ServerWrite::Upsert(merged),
         Some(dest),
     )?;
-    Ok(server.clone())
+    Ok(McpWriteOutcome {
+        server: server.clone(),
+        warnings,
+    })
 }
 
 /// Enable or disable an existing MCP server (reversible, distinct from remove).
@@ -1422,7 +1437,7 @@ pub fn set_mcp_enabled(
     decl: &McpAdapterDecl,
     id: &McpServerId,
     enabled: bool,
-) -> Result<McpServerDef> {
+) -> Result<McpWriteOutcome> {
     let dest = read_dest(path, decl)?;
     let val = owned_entry(&dest.outer, decl, id.as_str())
         .cloned()
@@ -1437,14 +1452,17 @@ pub fn set_mcp_enabled(
         owned_entry(&dest.outer, decl, id.as_str()),
         &to_native_value(&def),
     );
-    write_server_entry(
+    let warnings = write_server_entry(
         path,
         decl,
         id.as_str(),
         &ServerWrite::Upsert(merged),
         Some(dest),
     )?;
-    Ok(def)
+    Ok(McpWriteOutcome {
+        server: def,
+        warnings,
+    })
 }
 
 /// Remove an owned MCP server, leaving foreign entries untouched.
@@ -1453,15 +1471,18 @@ pub fn remove_mcp_server(
     path: &Path,
     decl: &McpAdapterDecl,
     id: &McpServerId,
-) -> Result<Option<McpServerDef>> {
+) -> Result<Option<McpWriteOutcome>> {
     let dest = read_dest(path, decl)?;
     let existing_val = match owned_entry(&dest.outer, decl, id.as_str()) {
         Some(v) => v.clone(),
         None => return Ok(None),
     };
     let def = from_native_value(id.as_str(), &existing_val)?;
-    write_server_entry(path, decl, id.as_str(), &ServerWrite::Remove, Some(dest))?;
-    Ok(Some(def))
+    let warnings = write_server_entry(path, decl, id.as_str(), &ServerWrite::Remove, Some(dest))?;
+    Ok(Some(McpWriteOutcome {
+        server: def,
+        warnings,
+    }))
 }
 
 /// Redacted diff for logging/preview; never carries secret values.
@@ -1590,7 +1611,7 @@ pub fn transfer_between_scopes(
     dest_decl: &McpAdapterDecl,
     id: &McpServerId,
     action: ScopeTransfer,
-) -> Result<Option<McpServerDef>> {
+) -> Result<Option<McpWriteOutcome>> {
     let preview =
         preview_scope_transfer(source_path, source_decl, dest_path, dest_decl, id, action)?;
     if !preview.can_auto_apply {
@@ -1600,38 +1621,45 @@ pub fn transfer_between_scopes(
             reason: preview.conflicts.join("; "),
         });
     }
+    let mut warnings = Vec::new();
     if let Some(dest) = &preview.dest_existing
         && *dest == preview.source_existing
     {
         if action == ScopeTransfer::Move {
-            write_server_entry(
+            warnings.extend(write_server_entry(
                 source_path,
                 source_decl,
                 id.as_str(),
                 &ServerWrite::Remove,
                 None,
-            )?;
+            )?);
         }
-        return Ok(Some(preview.source_existing));
+        return Ok(Some(McpWriteOutcome {
+            server: preview.source_existing,
+            warnings,
+        }));
     }
     let merged = merge_server_native(None, &to_native_value(&preview.source_existing));
-    write_server_entry(
+    warnings.extend(write_server_entry(
         dest_path,
         dest_decl,
         id.as_str(),
         &ServerWrite::Upsert(merged),
         None,
-    )?;
+    )?);
     if action == ScopeTransfer::Move {
-        write_server_entry(
+        warnings.extend(write_server_entry(
             source_path,
             source_decl,
             id.as_str(),
             &ServerWrite::Remove,
             None,
-        )?;
+        )?);
     }
-    Ok(Some(preview.source_existing))
+    Ok(Some(McpWriteOutcome {
+        server: preview.source_existing,
+        warnings,
+    }))
 }
 
 /// One instance target of a bulk operation (EXT-11).
@@ -1874,6 +1902,8 @@ pub struct BulkTargetResult {
     pub instance: String,
     /// Outcome for this target.
     pub outcome: BulkOutcome,
+    /// Non-fatal warnings recorded by the commit boundary.
+    pub warnings: Vec<String>,
 }
 
 /// Per-target outcomes: completed vs rolled-back vs refused (EXT-11).
@@ -1940,6 +1970,7 @@ pub fn bulk_apply(targets: &[BulkTarget], plan: &BulkPlan, action: &BulkAction) 
             results.push(BulkTargetResult {
                 instance: target_plan.instance.clone(),
                 outcome: BulkOutcome::Refused(reason.clone()),
+                warnings: Vec::new(),
             });
             continue;
         }
@@ -1947,6 +1978,7 @@ pub fn bulk_apply(targets: &[BulkTarget], plan: &BulkPlan, action: &BulkAction) 
             results.push(BulkTargetResult {
                 instance: target_plan.instance.clone(),
                 outcome: BulkOutcome::Refused(target_plan.conflicts.join("; ")),
+                warnings: Vec::new(),
             });
             continue;
         }
@@ -1956,42 +1988,50 @@ pub fn bulk_apply(targets: &[BulkTarget], plan: &BulkPlan, action: &BulkAction) 
                 outcome: BulkOutcome::Refused(
                     "no MCP destination declared for this harness".to_owned(),
                 ),
+                warnings: Vec::new(),
             });
             continue;
         };
-        let applied = (|| -> Result<String> {
+        let applied = (|| -> Result<(String, Vec<String>)> {
             if let Some(expected) = &target_plan.expected {
                 ensure_plan_token_unchanged(&target_plan.dest_path, expected)?;
             }
             match action {
                 BulkAction::SetMcpEnabled { id, enabled } => {
-                    let def = set_mcp_enabled(&target_plan.dest_path, &decl, id, *enabled)?;
-                    Ok(format!("`{}` disabled={}", def.id, def.disabled))
+                    let outcome = set_mcp_enabled(&target_plan.dest_path, &decl, id, *enabled)?;
+                    Ok((
+                        format!(
+                            "`{}` disabled={}",
+                            outcome.server.id, outcome.server.disabled
+                        ),
+                        outcome.warnings,
+                    ))
                 }
                 BulkAction::InstallMcpServer { server } => {
-                    let def = install_mcp_server(&target_plan.dest_path, &decl, server)?;
-                    Ok(format!("`{}` installed", def.id))
+                    let outcome = install_mcp_server(&target_plan.dest_path, &decl, server)?;
+                    Ok((
+                        format!("`{}` installed", outcome.server.id),
+                        outcome.warnings,
+                    ))
                 }
                 BulkAction::RemoveMcpServer { id } => {
                     let removed = remove_mcp_server(&target_plan.dest_path, &decl, id)?;
-                    Ok(format!(
-                        "`{}` {}",
-                        id,
-                        if removed.is_some() {
-                            "removed"
-                        } else {
-                            "absent (no-op)"
-                        }
-                    ))
+                    let (status, warnings) = match removed {
+                        Some(outcome) => ("removed", outcome.warnings),
+                        None => ("absent (no-op)", Vec::new()),
+                    };
+                    Ok((format!("`{id}` {status}"), warnings))
                 }
             }
         })();
+        let (outcome, warnings) = match applied {
+            Ok((message, warnings)) => (BulkOutcome::Completed(message), warnings),
+            Err(e) => (BulkOutcome::RolledBack(format!("{e}")), Vec::new()),
+        };
         results.push(BulkTargetResult {
             instance: target_plan.instance.clone(),
-            outcome: match applied {
-                Ok(message) => BulkOutcome::Completed(message),
-                Err(e) => BulkOutcome::RolledBack(format!("{e}")),
-            },
+            outcome,
+            warnings,
         });
     }
     BulkResult { results }
@@ -2166,7 +2206,7 @@ mod tests {
 
         let removed = remove_mcp_server(&path, &d, &id_owned).unwrap();
         assert!(removed.is_some());
-        assert_eq!(removed.unwrap().id, id_owned);
+        assert_eq!(removed.unwrap().server.id, id_owned);
 
         let content2 = std::fs::read(&path).unwrap();
         let val2: Value = serde_json::from_slice(&content2).unwrap();
@@ -2297,7 +2337,7 @@ mod tests {
         let server = McpServerDef::stdio(id, "node", vec!["a.js".to_owned()]).unwrap();
         install_mcp_server(&path, &d, &server).unwrap();
         let res = install_mcp_server(&path, &d, &server).unwrap();
-        assert_eq!(res, server);
+        assert_eq!(res.server, server);
         let conflict = McpServerDef::remote(
             McpServerId::new("srv").unwrap(),
             McpTransport::Sse,
@@ -2326,11 +2366,11 @@ mod tests {
         let server = McpServerDef::stdio(id.clone(), "node", vec!["a.js".to_owned()]).unwrap();
         install_mcp_server(&path, &d, &server).unwrap();
         let disabled = set_mcp_enabled(&path, &d, &id, false).unwrap();
-        assert!(disabled.disabled);
+        assert!(disabled.server.disabled);
         let inspected = inspect_servers(&path, &d).unwrap();
         assert!(inspected.servers.get(&id).is_some_and(|v| v.disabled));
         let enabled = set_mcp_enabled(&path, &d, &id, true).unwrap();
-        assert!(!enabled.disabled);
+        assert!(!enabled.server.disabled);
         remove_mcp_server(&path, &d, &id).unwrap();
         let after_remove = inspect_servers(&path, &d).unwrap();
         assert!(
@@ -3154,5 +3194,72 @@ mod tests {
 
         drop(std::fs::remove_dir_all(&fresh_root));
         drop(std::fs::remove_dir_all(&ro_root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_writes_surface_exposure_warning_on_world_readable_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_util::temp_dir_unique("mcp-exposed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".mcp.json");
+        std::fs::write(&path, r#"{"mcpServers": {}}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let d = decl();
+        let id = McpServerId::new("secret-srv").unwrap();
+        let mut server =
+            McpServerDef::remote(id.clone(), McpTransport::Http, "https://mcp.example/v1").unwrap();
+        server
+            .headers
+            .insert("x-api-key".to_owned(), "sk-mcp-never-leak".to_owned());
+
+        let installed = install_mcp_server(&path, &d, &server).unwrap();
+        assert_eq!(installed.warnings.len(), 1, "{:?}", installed.warnings);
+        assert!(
+            installed.warnings[0].contains("644"),
+            "{:?}",
+            installed.warnings
+        );
+        assert!(
+            !installed.warnings[0].contains("sk-mcp-never-leak"),
+            "{:?}",
+            installed.warnings
+        );
+
+        let toggled = set_mcp_enabled(&path, &d, &id, false).unwrap();
+        assert_eq!(toggled.warnings.len(), 1, "{:?}", toggled.warnings);
+        assert!(
+            toggled.warnings[0].contains("644"),
+            "{:?}",
+            toggled.warnings
+        );
+
+        // Bulk apply forwards the same exposure warning per target.
+        let targets = vec![BulkTarget {
+            instance: "exposed".to_owned(),
+            config_root: dir.clone(),
+            adapter: Box::new(WritableMcpAdapter { read_only: false }),
+        }];
+        let action = BulkAction::SetMcpEnabled {
+            id: id.clone(),
+            enabled: true,
+        };
+        let plan = bulk_plan(&targets, &action);
+        let bulk = bulk_apply(&targets, &plan, &action);
+        assert_eq!(bulk.results.len(), 1);
+        assert_eq!(
+            bulk.results[0].warnings.len(),
+            1,
+            "{:?}",
+            bulk.results[0].warnings
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private = set_mcp_enabled(&path, &d, &id, false).unwrap();
+        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

@@ -190,10 +190,11 @@ fn receipt_path(home: &Path, harness: &str, method: &InstallMethodKind) -> PathB
     receipts_root(home).join(format!("{harness}-{}.json", method_id(method)))
 }
 
-/// Create the receipts directory when missing with at most 0755 bits, so no
-/// umask makes it writable by other users, then refuse one that is.
+/// Check existing ancestors before creating the receipts directory with at most
+/// 0755 bits, then re-check the final directory.
 fn ensure_receipts_dir(home: &Path) -> Result<(), CoreError> {
     let root = receipts_root(home);
+    superai_config::permissions::check_dir_or_ancestors_not_world_writable(&root)?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -3298,6 +3299,30 @@ mod tests {
         );
         assert_eq!(load_receipts(&home).unwrap(), vec![receipt.clone()]);
         assert_eq!(persist_receipt(&home, &harness, &receipt).unwrap(), file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_receipts_dir_under_world_writable_home_creates_nothing() {
+        let home = make_temp_dir("home-receipt-open-parent");
+        let _remove = crate::test_util::RemovedOnDrop(home.clone());
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let err = ensure_receipts_dir(&home).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir {
+                    path,
+                    mode: 0o777,
+                }) if *path == home
+            ),
+            "{err:?}"
+        );
+        assert!(
+            !home.join(".superai").exists(),
+            "ensure_receipts_dir must not create directories under a world-writable parent"
+        );
     }
 
     /// A world-writable receipts directory is refused before the install

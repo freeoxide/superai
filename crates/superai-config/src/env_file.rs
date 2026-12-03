@@ -648,7 +648,7 @@ fn apply_lexical(
 
 /// Read fresh, apply `edit`, write back only if the effective map changed;
 /// comments, quoting, spacing, duplicates, and CRLF/LF survive untouched.
-pub fn edit<F>(path: &Path, edit_fn: F) -> Result<()>
+pub fn edit<F>(path: &Path, edit_fn: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut BTreeMap<String, String>),
 {
@@ -657,13 +657,13 @@ where
         let mut map = BTreeMap::new();
         edit_fn(&mut map);
         if map.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        return store(path, &map).map(|_| ());
+        return store(path, &map).map(Some);
     }
     let mut final_map = fresh.map.clone();
     edit_fn(&mut final_map);
-    commit_delta(path, fresh, &final_map).map(|_| ())
+    commit_delta(path, fresh, &final_map)
 }
 
 /// A normalized `KEY=value` line for a key the file did not carry before.
@@ -912,5 +912,39 @@ mod tests {
         let (_, map) = parse_env_text("A=hello   # comment\nB=  spaced  \n").unwrap();
         assert_eq!(map["A"], "hello");
         assert_eq!(map["B"], "spaced");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_surfaces_exposure_warning_on_world_readable_secret_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, path) = scratch("exposed.env");
+        std::fs::write(&path, "OPENAI_API_KEY=sk-test-secret-01\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let report = edit(&path, |m| {
+            m.insert("MODEL".into(), "gpt-4o".into());
+        })
+        .unwrap()
+        .expect("changing edit must return a commit report");
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("644"), "{:?}", report.warnings);
+        assert!(
+            !report.warnings[0].contains("sk-test-secret-01"),
+            "{:?}",
+            report.warnings
+        );
+
+        let noop = edit(&path, |_| {}).unwrap();
+        assert!(noop.is_none(), "no-op edit writes nothing");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private = edit(&path, |m| {
+            m.insert("MODEL".into(), "gpt-4.1".into());
+        })
+        .unwrap()
+        .expect("changing edit must return a commit report");
+        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
     }
 }

@@ -181,7 +181,10 @@ pub fn load_value(path: &Path) -> Result<Value> {
 
 /// Back up, then write pretty-printed JSON with a trailing newline; key
 /// order and unknown values survive. No-op edits: use [`edit`].
-pub fn store(path: &Path, config: &Map<String, Value>) -> Result<()> {
+pub fn store(
+    path: &Path,
+    config: &Map<String, Value>,
+) -> Result<crate::transaction::FileCommitReport> {
     let mut text = serde_json::to_string_pretty(config).map_err(|source| ConfigError::Json {
         path: path.to_path_buf(),
         source,
@@ -193,8 +196,7 @@ pub fn store(path: &Path, config: &Map<String, Value>) -> Result<()> {
         path,
         text.as_bytes(),
         crate::document::DocumentKind::StrictJson,
-    )?;
-    Ok(())
+    )
 }
 
 /// Back up, then write any root through the mutation boundary, returning its
@@ -217,7 +219,7 @@ pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::Fil
 
 /// Read fresh, apply `edit`, write back only if the value changed: no-op
 /// edits perform no write and no backup.
-pub fn edit<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Map<String, Value>),
 {
@@ -225,13 +227,13 @@ where
     let original = config.clone();
     edit(&mut config);
     if config == original {
-        return Ok(());
+        return Ok(None);
     }
-    store(path, &config)
+    store(path, &config).map(Some)
 }
 
 /// [`edit`] over [`Value`], preserving any root; no-ops stay byte-identical.
-pub fn edit_value<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit_value<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Value),
 {
@@ -239,9 +241,9 @@ where
     let original = value.clone();
     edit(&mut value);
     if value == original {
-        return Ok(());
+        return Ok(None);
     }
-    store_value(path, &value).map(|_| ())
+    store_value(path, &value).map(Some)
 }
 
 /// DOC-10 disclosure when a changing write must reformat surrounding

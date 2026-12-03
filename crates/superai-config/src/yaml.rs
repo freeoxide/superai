@@ -213,10 +213,13 @@ fn commit_yaml(path: &Path, text: &str) -> Result<crate::transaction::FileCommit
 
 /// Write normalized YAML; every changing write to an existing file is
 /// refused with `LossyWrite` before any disk mutation (DOC-06).
-pub fn store(path: &Path, config: &Map<String, Value>) -> Result<()> {
+pub fn store(
+    path: &Path,
+    config: &Map<String, Value>,
+) -> Result<crate::transaction::FileCommitReport> {
     ensure_lossless_write(path)?;
     let text = yaml_text(path, config)?;
-    commit_yaml(path, &text).map(|_| ())
+    commit_yaml(path, &text)
 }
 
 /// [`store`] for any root, returning the boundary's
@@ -230,7 +233,7 @@ pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::Fil
 
 /// Read fresh, apply `edit`, write back only if changed; changing edits on
 /// existing files are refused, missing files are created.
-pub fn edit<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Map<String, Value>),
 {
@@ -238,13 +241,13 @@ where
     let original = config.clone();
     edit(&mut config);
     if config == original {
-        return Ok(());
+        return Ok(None);
     }
-    store(path, &config)
+    store(path, &config).map(Some)
 }
 
 /// [`edit`] over [`Value`]; no-ops stay byte-identical, changes refused.
-pub fn edit_value<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit_value<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Value),
 {
@@ -252,9 +255,9 @@ where
     let original = value.clone();
     edit(&mut value);
     if value == original {
-        return Ok(());
+        return Ok(None);
     }
-    store_value(path, &value).map(|_| ())
+    store_value(path, &value).map(Some)
 }
 
 #[cfg(test)]

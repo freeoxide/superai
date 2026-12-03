@@ -993,6 +993,7 @@ fn redaction_span_for_line(line: &str, lower: &str, line_offset: usize) -> Optio
 fn contains_secret_marker(lower: &str) -> bool {
     lower.contains("apikey")
         || lower.contains("api_key")
+        || lower.contains("api-key")
         || lower.contains("secret")
         || lower.contains("token")
         || lower.contains("password")

@@ -35,7 +35,7 @@ pub fn store(path: &Path, doc: &DocumentMut) -> Result<crate::transaction::FileC
 
 /// Read fresh, apply `edit`, write back only if changed; no-ops keep the
 /// original bytes, changing writes normalize CRLF to LF.
-pub fn edit<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut DocumentMut),
 {
@@ -44,9 +44,9 @@ where
     edit(&mut doc);
     let after = doc.to_string();
     if before == after {
-        return Ok(());
+        return Ok(None);
     }
-    store(path, &doc).map(|_| ())
+    store(path, &doc).map(Some)
 }
 
 /// DOC-10 disclosure: changing writes normalize CRLF to LF and may not

@@ -74,6 +74,41 @@ pub fn exposure_warning(audit: &ModeAudit, path: &Path, content: &[u8]) -> Optio
     ))
 }
 
+#[cfg(unix)]
+fn check_ancestor_dir(ancestor: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(ancestor)
+        .map_err(|e| ConfigError::io(ancestor, e))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    // A sticky one, /tmp for instance, keeps them from renaming it.
+    if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+        return Err(ConfigError::world_writable_dir(ancestor, mode));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_ancestors_and_canonical(dir: &Path) -> Result<()> {
+    for ancestor in dir
+        .ancestors()
+        .skip(1)
+        .take_while(|ancestor| !ancestor.as_os_str().is_empty())
+    {
+        check_ancestor_dir(ancestor)?;
+    }
+    // Always canonicalize so symlinks targeting a directory under a
+    // world-writable non-sticky parent are checked too, not just relative paths.
+    let canon = std::fs::canonicalize(dir).map_err(|e| ConfigError::io(dir, e))?;
+    if canon != dir {
+        for ancestor in canon.ancestors().skip(1) {
+            check_ancestor_dir(ancestor)?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a directory other users can write to, sticky bit or not, and one
 /// under an ancestor they can write to without the sticky bit, which they
 /// could swap for their own. A missing directory is an `Io` error.
@@ -93,40 +128,54 @@ pub fn check_dir_not_world_writable(dir: &Path) -> Result<()> {
     if mode & 0o002 != 0 {
         return Err(ConfigError::world_writable_dir(dir, mode));
     }
-    let check_ancestor = |ancestor: &Path| -> Result<()> {
-        let mode = std::fs::metadata(ancestor)
-            .map_err(|e| ConfigError::io(ancestor, e))?
-            .permissions()
-            .mode()
-            & 0o7777;
-        // A sticky one, /tmp for instance, keeps them from renaming it.
-        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
-            return Err(ConfigError::world_writable_dir(ancestor, mode));
-        }
-        Ok(())
-    };
-    for ancestor in dir
-        .ancestors()
-        .skip(1)
-        .take_while(|ancestor| !ancestor.as_os_str().is_empty())
-    {
-        check_ancestor(ancestor)?;
-    }
-    // Relative paths end at `""` lexically; canonicalize so the working
-    // directory and its parents are checked too.
-    if !dir.is_absolute() {
-        let canon = std::fs::canonicalize(dir).map_err(|e| ConfigError::io(dir, e))?;
-        for ancestor in canon.ancestors().skip(1) {
-            check_ancestor(ancestor)?;
-        }
-    }
-    Ok(())
+    check_ancestors_and_canonical(dir)
 }
 
 /// Off unix the check passes: a plain directory open fails on Windows, and
 /// its ACLs are out of scope.
 #[cfg(not(unix))]
 pub fn check_dir_not_world_writable(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Like [`check_dir_not_world_writable`], but when `dir` is missing it checks
+/// the deepest existing ancestor and its parents under the non-sticky rule.
+#[cfg(unix)]
+pub fn check_dir_or_ancestors_not_world_writable(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return check_dir_not_world_writable(dir);
+    }
+    match check_dir_not_world_writable(dir) {
+        Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+        other => return other,
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        let probe = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match std::fs::metadata(probe) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(ConfigError::io(
+                        probe,
+                        std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
+                    ));
+                }
+                check_ancestor_dir(probe)?;
+                return check_ancestors_and_canonical(probe);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ConfigError::io(probe, e)),
+        }
+    }
+    Ok(())
+}
+
+/// Off unix the check passes without inspecting ACLs.
+#[cfg(not(unix))]
+pub fn check_dir_or_ancestors_not_world_writable(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -356,6 +405,83 @@ mod tests {
                 writable_by_others: false,
             };
             assert_eq!(exposure_warning(&private, path, secret), None);
+        }
+
+        #[test]
+        fn exposure_warning_detects_hyphenated_api_key_headers() {
+            let path = Path::new("/tmp/superai-headers.json");
+            let audit = ModeAudit {
+                mode: 0o644,
+                readable_by_others: true,
+                writable_by_others: false,
+            };
+            for bytes in [
+                br#"{"headers": {"x-api-key": "sk-hyphen-never-leak"}}"#.as_slice(),
+                br#"{"api-key": "sk-hyphen-never-leak"}"#.as_slice(),
+            ] {
+                let warning = exposure_warning(&audit, path, bytes)
+                    .expect("world-readable api-key header must warn");
+                assert!(warning.contains("can read (mode 644)"), "{warning}");
+                assert!(!warning.contains("sk-hyphen-never-leak"), "{warning}");
+            }
+        }
+
+        #[test]
+        fn absolute_symlink_into_world_writable_parent_is_refused() {
+            let dir = crate::test_util::temp_dir_unique("config-permissions-sym");
+            let safe = dir.join("safe");
+            let open = dir.join("open");
+            let target = open.join("leaf");
+            std::fs::create_dir(&safe).unwrap();
+            std::fs::create_dir(&open).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            std::fs::set_permissions(&safe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+            let link = safe.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(link.is_absolute(), "{link:?}");
+
+            let err = check_dir_not_world_writable(&link).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777,
+                    } if *path == open
+                ),
+                "{err:?}"
+            );
+
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            check_dir_not_world_writable(&link).unwrap();
+        }
+
+        #[test]
+        fn missing_dir_under_world_writable_non_sticky_ancestor_is_refused() {
+            let dir = crate::test_util::temp_dir_unique("config-permissions-missing");
+            let open = dir.join("open");
+            std::fs::create_dir(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+            let missing = open.join("new_bin").join("nested");
+            let err = check_dir_or_ancestors_not_world_writable(&missing).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777,
+                    } if *path == open
+                ),
+                "{err:?}"
+            );
+
+            // Sticky ancestor keeps a new directory safe from rename attacks.
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            check_dir_or_ancestors_not_world_writable(&missing).unwrap();
         }
     }
 }
