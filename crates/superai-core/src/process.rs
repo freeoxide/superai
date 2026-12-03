@@ -826,10 +826,8 @@ fn take_stream(
     }
 }
 
-/// Without `pipe2` a child spawned as a pipe opens could inherit a write end
-/// and hold off EOF for good. Every child superai spawns directly takes this
-/// lock; package managers run through `toride_runner::DuctRunner`, which owns
-/// its own pipe-and-wait lifecycle.
+/// Without `pipe2` a concurrent spawn can inherit a write end and hold off EOF
+/// for good. Every direct spawn takes this lock; `DuctRunner` has its own lock.
 pub(crate) fn spawn_under_pipe_lock<T>(spawn: impl FnOnce() -> T) -> T {
     #[cfg(any(target_os = "macos", target_os = "aix", target_os = "haiku"))]
     {
