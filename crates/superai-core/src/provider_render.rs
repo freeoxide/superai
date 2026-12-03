@@ -327,9 +327,8 @@ fn static_headers(
     Ok(headers)
 }
 
-/// Whether `text` opens `{env:NAME}` or `{file:path}`, which a provider-map
-/// harness replaces in any config value (opencode.md §1). Case is ignored:
-/// what the forks match is not established here.
+/// `{env:NAME}` or `{file:path}` in `text`: the harness replaces both in any
+/// config value (opencode.md §1). Case is ignored; the forks are not read here.
 fn harness_substitution(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("{env:") || lower.contains("{file:")
@@ -366,9 +365,7 @@ fn map_refused(adapter: &dyn Adapter, operation: &str, reason: String) -> CoreEr
     }
 }
 
-/// What a provider-map entry holds of a provider: the `npm` package it loads,
-/// the `name` it shows, the `options` it sends from, and the static headers
-/// that go under `options.headers`.
+/// What a provider-map entry takes from its provider, besides the model.
 struct ProviderMapEntry {
     npm: &'static str,
     name: String,
@@ -4725,9 +4722,8 @@ mod tests {
         provider
     }
 
-    /// The preview and the commit of `change` both refuse under `operation`
-    /// with a reason that names `part` and no text of it, and the instance
-    /// root keeps the entries it had.
+    /// Preview and commit of `change` both refuse under `operation`, naming `part`
+    /// and no text of it, and the instance root keeps the entries it had.
     fn assert_refused_everywhere(
         instance: &Instance,
         adapter: &dyn Adapter,
@@ -4807,10 +4803,8 @@ mod tests {
         );
     }
 
-    /// `OpenCode` replaces `{env:NAME}` and `{file:path}` in any config value
-    /// (opencode.md §1), so no part of a provider entry may carry either. The
-    /// render, the preview and the commit refuse, the refusal names the part
-    /// and never the text, and nothing is written.
+    /// No part of a provider entry may carry `{env:NAME}` or `{file:path}`
+    /// (opencode.md §1); render, preview and commit refuse, naming only the part.
     #[test]
     fn a_provider_entry_refuses_text_the_harness_would_substitute() {
         let dir = tmp_dir("map-substituted");
@@ -4860,9 +4854,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// The `model` key and the `models` map take free text too: a model
-    /// switched to, a model listed, and the default a removal hands on to
-    /// are refused the same way, and the file does not move.
+    /// `model` and `models` take free text too: a model switched to or listed,
+    /// and a default handed on by a removal, are refused; the file does not move.
     #[test]
     fn a_model_switch_a_model_list_and_a_handed_on_default_refuse_substituted_text() {
         let dir = tmp_dir("map-substituted-model");
@@ -4942,9 +4935,8 @@ mod tests {
         provider
     }
 
-    /// A provider's static headers ride a provider-map entry as its
-    /// `options.headers` (opencode.md §1, §3), in every harness that takes the
-    /// entry: the required ones first, then the optional ones.
+    /// A provider's static headers ride a provider-map entry as `options.headers`
+    /// (opencode.md §1, §3), required ones first, in every harness that takes it.
     #[test]
     fn opencode_entry_carries_the_static_headers_of_its_provider() {
         let dir = tmp_dir("opencode-headers");
@@ -4994,10 +4986,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// The provider's headers merge beside the ones the user wrote into
-    /// `options.headers`: one of the user's stays, the one both declare goes
-    /// to the provider, the rest of `options` is left alone, and a second
-    /// commit rewrites nothing.
+    /// The provider's headers merge into the user's `options.headers`, winning
+    /// where both declare one; `options` keeps the rest; a rerun rewrites nothing.
     #[test]
     fn opencode_headers_merge_beside_the_users_own() {
         let dir = tmp_dir("opencode-headers-merge");
@@ -5116,10 +5106,8 @@ mod tests {
             .collect()
     }
 
-    /// A provider change lands where the wrapper points the harness: for each
-    /// `OpenCode`-family adapter a declared resolver, filled in with the
-    /// wrapper's own environment, names the file the change writes, and the
-    /// MCP dest is that file.
+    /// A provider change lands where the wrapper points the harness: a declared
+    /// resolver under the wrapper's environment names the file, the MCP dest too.
     #[test]
     fn a_provider_change_lands_where_the_wrapper_points_the_harness() {
         let dir = tmp_dir("where-the-harness-reads");
@@ -5150,9 +5138,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// The `OpenCode` forks share the entry shape, and each takes it in a
-    /// user-scope file: Kilo CLI resolves `{env:VAR}` in its global config and
-    /// not in a project file (kilocode-cli.md §2), so the entry cannot go there.
+    /// The `OpenCode` forks share the entry shape, each in a user-scope file
+    /// (kilocode-cli.md §2): Kilo CLI resolves `{env:VAR}` in no project file.
     #[test]
     fn opencode_forks_render_the_same_entry_in_a_user_scope_file() {
         let dir = tmp_dir("opencode-forks");

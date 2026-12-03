@@ -46,8 +46,7 @@ pub const OWNED_SELECTORS: &[&str] = &[
 ];
 
 // The wrapper sets MIMOCODE_HOME to the instance root, and MiMo Code reads
-// its config under `<MIMOCODE_HOME>/config/` and its credentials under
-// `<MIMOCODE_HOME>/data/` (mimo-code.md §1), so each id carries its directory.
+// `<MIMOCODE_HOME>/config/` and `/data/`, so each id carries its directory.
 const CONFIG_SURFACE: &str = "config/mimocode.jsonc";
 const CONFIG_JSON_SURFACE: &str = "config/mimocode.json";
 const TUI_SURFACE: &str = "config/tui.json";
@@ -650,10 +649,8 @@ mod tests {
         assert!(is_excluded("logs/app.log"));
     }
 
-    /// The wrapper hands the harness `MIMOCODE_HOME=<root>`, and it reads its
-    /// config from `<MIMOCODE_HOME>/config/` and its credentials from
-    /// `<MIMOCODE_HOME>/data/`: each surface sits where its own resolver says,
-    /// and the MCP dest is the main config.
+    /// Each surface sits where its own resolver says under the wrapper's
+    /// `MIMOCODE_HOME`, and the MCP dest is the main config.
     #[test]
     fn wrapper_and_surfaces_agree_on_where_mimo_reads() {
         let a = adapter();
@@ -682,7 +679,7 @@ mod tests {
                 surface.kind,
                 DocumentKind::Opaque | DocumentKind::TextFragment
             ) {
-                // The two directory surfaces: their resolvers name a file inside.
+                // Directory surfaces: their resolvers name a file inside.
                 assert!(
                     reads.starts_with(&at),
                     "{}: {}",

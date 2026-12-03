@@ -56,8 +56,7 @@ pub const OWNED_SELECTORS: &[&str] = &[
 ];
 
 // The wrapper sets XDG_CONFIG_HOME to `<root>/config`, and the CLI reads its
-// files from `<XDG_CONFIG_HOME>/kilo/` (kilocode-cli.md §2, §3), so each id
-// carries both directories.
+// files from `<XDG_CONFIG_HOME>/kilo/`, so each id carries both directories.
 const GLOBAL_SURFACE: &str = "config/kilo/kilo.jsonc";
 const TUI_SURFACE: &str = "config/kilo/tui.jsonc";
 
@@ -537,9 +536,8 @@ mod tests {
         assert!(is_excluded("state.db"));
     }
 
-    /// The wrapper hands the CLI `XDG_CONFIG_HOME=<root>/config`, and the CLI
-    /// reads its files from `<XDG_CONFIG_HOME>/kilo/`: each surface sits where
-    /// its own resolver says, and the MCP dest is the global file.
+    /// Each surface sits where its own resolver says under the wrapper's
+    /// `XDG_CONFIG_HOME`, and the MCP dest is the global file.
     #[test]
     fn wrapper_and_surfaces_agree_on_where_kilo_reads() {
         let a = adapter();
