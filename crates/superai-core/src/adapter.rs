@@ -1456,9 +1456,8 @@ pub trait Adapter: Send + Sync + fmt::Debug {
         false
     }
 
-    /// Model roles the harness pins through a variable of its own, as `(role,
-    /// owned selector)`; a role may have several. An env-key render writes the
-    /// roles a provider assigns.
+    /// Model roles the harness pins through a variable of its own, as `(role, owned selector)`;
+    /// a role may have several. An env-key render writes what a provider assigns.
     fn model_role_selectors(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }

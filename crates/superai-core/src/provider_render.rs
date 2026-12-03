@@ -6324,9 +6324,8 @@ wire_api = "chat"
             .unwrap_or_default()
     }
 
-    /// Every role the adapter declares is written to its own variable as the
-    /// model assigned to it; a role it does not declare gets no variable. The
-    /// deprecated `ANTHROPIC_SMALL_FAST_MODEL` takes the haiku model too.
+    /// Every role the adapter declares is written to its own variable as the model
+    /// assigned to it and no other is; the deprecated `ANTHROPIC_SMALL_FAST_MODEL` is written too.
     #[test]
     fn claude_code_roles_land_in_env() {
         let dir = tmp_dir("claude-roles");
@@ -6361,9 +6360,8 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// The deprecated `ANTHROPIC_SMALL_FAST_MODEL` follows the `haiku` role: a
-    /// provider that names no haiku model leaves the user's value there, and one
-    /// that names it writes the same model as to its successor.
+    /// The deprecated `ANTHROPIC_SMALL_FAST_MODEL` follows the `haiku` role: with
+    /// no haiku model named the user's value stays; with one, it takes the model `haiku` does.
     #[test]
     fn the_deprecated_haiku_variable_follows_the_haiku_role() {
         let dir = tmp_dir("claude-small-fast");
@@ -6722,8 +6720,7 @@ wire_api = "chat"
     }
 
     /// A removal takes the endpoint only where the write record names the removed
-    /// provider as its writer: rendered over by a later provider, the endpoint
-    /// and the default stay, and the pin the earlier one left goes.
+    /// provider as its writer: a later provider's endpoint and default stay, the earlier pin goes.
     #[test]
     fn a_removal_leaves_the_endpoint_a_later_provider_wrote() {
         let dir = tmp_dir("claude-endpoint-kept");
@@ -6791,9 +6788,8 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// With nothing recorded as the removed provider's, a removal on an
-    /// env-key surface takes nothing: an endpoint written by hand stays, and
-    /// the commit refuses.
+    /// With nothing recorded as the removed provider's, a removal on an env-key
+    /// surface takes nothing: an endpoint written by hand stays, and the commit refuses.
     #[test]
     fn a_removal_without_a_record_takes_nothing_the_user_wrote() {
         let dir = tmp_dir("claude-removal-unrecorded");
@@ -10012,8 +10008,7 @@ wire_api = "chat"
     }
 
     /// On an env-key surface a role pin the render overwrote goes back to the
-    /// user's value and every leaf the render created goes; the user's `env`
-    /// block stays.
+    /// user's value, every leaf the render created goes, and the user's `env` block stays.
     #[test]
     fn unwire_puts_a_role_pin_back_on_an_env_key_surface() {
         let dir = tmp_dir("unwire-env-key");
