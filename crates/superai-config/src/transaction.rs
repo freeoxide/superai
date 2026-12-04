@@ -1252,6 +1252,8 @@ pub struct Transaction {
     warnings: Vec<String>,
     /// Explicit Unix mode override applied to staged write descriptors.
     file_mode: Option<u32>,
+    /// Mode per `Write`, keyed by the step's path; each one wins over `file_mode`.
+    write_modes: HashMap<PathBuf, u32>,
 }
 
 impl Transaction {
@@ -1272,13 +1274,23 @@ impl Transaction {
             journal_completed: Vec::new(),
             warnings: Vec::new(),
             file_mode: None,
+            write_modes: HashMap::new(),
         }
     }
 
     /// Set Unix mode bits on each staged file descriptor before writing bytes.
+    /// A mode given to one `Write` by [`Self::with_write_mode`] wins.
     #[must_use = "the mode override is only enabled on the returned transaction"]
     pub fn with_file_mode(mut self, mode: u32) -> Self {
         self.file_mode = Some(mode);
+        self
+    }
+
+    /// Stage the `Write` of `path` at `mode` instead of the target's own bits,
+    /// so the file lands with its final permissions and the audit sees them.
+    #[must_use = "the mode override is only enabled on the returned transaction"]
+    pub fn with_write_mode(mut self, path: &Path, mode: u32) -> Self {
+        self.write_modes.insert(path.to_path_buf(), mode);
         self
     }
 
@@ -1540,6 +1552,7 @@ impl Transaction {
         self.validate_plan()?;
         self.sort_steps();
         self.apply_symlink_follow_retargeting()?;
+        self.check_write_modes()?;
         self.write_journal(JournalPhase::Plan)?;
 
         let snapshots = self.snapshot_targets();
@@ -1719,7 +1732,8 @@ impl Transaction {
     }
 
     fn stage_write(&self, target: &Path, content: &[u8]) -> Result<(PathBuf, Option<String>)> {
-        stage_temp_file_audited(target, content, self.file_mode, self.injector.as_deref())
+        let mode = self.write_modes.get(target).copied().or(self.file_mode);
+        stage_temp_file_audited(target, content, mode, self.injector.as_deref())
     }
 
     /// Retarget `Write` steps on allowed symlinks to their referents (MUT-02)
@@ -1737,9 +1751,30 @@ impl Transaction {
             }
         }
         for (idx, link, referent) in retargets {
+            // The mode follows the step, or the write would land at the target's own bits.
+            if let Some(mode) = self.write_modes.remove(&link) {
+                self.write_modes.insert(referent.clone(), mode);
+            }
             if let Some(FileAction::Write { path, .. }) = self.steps.get_mut(idx) {
                 path.clone_from(&referent);
                 self.symlink_followed.push((link, referent));
+            }
+        }
+        Ok(())
+    }
+
+    /// A mode for a path no `Write` names would never apply: refused, not skipped.
+    fn check_write_modes(&self) -> Result<()> {
+        for path in self.write_modes.keys() {
+            let named = self.steps.iter().any(
+                |step| matches!(step, FileAction::Write { path: target, .. } if target == path),
+            );
+            if !named {
+                return Err(ConfigError::UnsupportedOperation {
+                    path: path.clone(),
+                    selector: "write_mode".to_owned(),
+                    reason: "no Write step names this path".to_owned(),
+                });
             }
         }
         Ok(())
@@ -5844,5 +5879,69 @@ mod tests {
             "the lexicographically first variant must be reported"
         );
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A mode for a path no `Write` names would never apply: the transaction
+    /// refuses before anything is staged or written.
+    #[test]
+    fn a_write_mode_for_a_path_no_step_names_is_refused() {
+        let root = tmp_root();
+        let target = root.join("notes.txt");
+        let mut transaction = Transaction::new(
+            OperationId::new("op-mode-without-step").unwrap(),
+            vec![FileAction::Write {
+                path: target.clone(),
+                content: b"new".to_vec(),
+                kind: DocumentKind::TextFragment,
+            }],
+        )
+        .with_write_mode(&root.join("other.txt"), 0o600);
+
+        let outcome = transaction.execute().unwrap();
+
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert!(
+            outcome
+                .diagnostics_redacted
+                .iter()
+                .any(|line| line.contains("write_mode")),
+            "{:?}",
+            outcome.diagnostics_redacted
+        );
+        assert!(
+            !target.exists(),
+            "nothing may be written under a refused mode"
+        );
+    }
+
+    /// A mode given for a write that follows a link lands on the referent.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_mode_follows_its_write_to_the_referent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_root();
+        std::fs::create_dir_all(root.join("allowed")).unwrap();
+        let referent = root.join("allowed").join("real.txt");
+        std::fs::write(&referent, b"old").unwrap();
+        std::fs::set_permissions(&referent, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = root.join("note.txt");
+        std::os::unix::fs::symlink(&referent, &link).unwrap();
+
+        let mut transaction = Transaction::new(
+            OperationId::new("op-mode-through-link").unwrap(),
+            vec![FileAction::Write {
+                path: link.clone(),
+                content: b"new".to_vec(),
+                kind: DocumentKind::TextFragment,
+            }],
+        )
+        .with_symlink_follow_roots(vec![root.join("allowed")])
+        .with_write_mode(&link, 0o600);
+
+        let outcome = transaction.execute().unwrap();
+
+        assert!(outcome.success, "{:?}", outcome.diagnostics_redacted);
+        let mode = std::fs::metadata(&referent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the mode stayed behind on the link's path");
     }
 }

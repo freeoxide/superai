@@ -224,8 +224,8 @@ pub struct MirrorEntry {
     pub kind: MirrorKind,
     /// Human-readable reason for include/exclude.
     pub reason: String,
-    /// Unix permission bits observed on the source at plan time; applied to
-    /// the copy so modes survive the mirror (INS-03 "preserve modes").
+    /// Unix permission bits observed on the source at plan time, a link's from
+    /// the file it points at; the copy keeps their read, write and execute part.
     pub mode: Option<u32>,
 }
 
@@ -420,9 +420,9 @@ fn observed_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::symlink_metadata(path)
-            .ok()
-            .map(|m| m.permissions().mode())
+        // A link is copied as the file it points at, so the copy takes that
+        // file's bits, never the link's own.
+        std::fs::metadata(path).ok().map(|m| m.permissions().mode())
     }
     #[cfg(not(unix))]
     {
@@ -2604,22 +2604,6 @@ fn wrapper_plan_for(instance: &Instance, adapter: &dyn Adapter) -> WrapperPlan {
     })
 }
 
-// Best-effort: a chmod failure never fails the create after bytes landed.
-fn apply_observed_mode(path: &Path, mode: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        use std::os::unix::fs::PermissionsExt as _;
-        let permissions = std::fs::Permissions::from_mode(mode);
-        if let Err(e) = std::fs::set_permissions(path, permissions) {
-            eprintln!("superai-core: chmod failed for {}: {e}", path.display());
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-    }
-}
-
 // Failure-path cleanup: the operation is already failing, so a cleanup error
 // goes to stderr instead of masking the real one.
 fn cleanup_logged<E: std::fmt::Display>(
@@ -2812,6 +2796,21 @@ pub fn create_mirrored(
     })?;
 
     let mut transaction = Transaction::new(tx_op_id, steps);
+    // INS-03: each copy is staged at its source's mode, so the mode survives
+    // the mirror and the boundary audits the copy at the mode it keeps.
+    for entry in mirror_plan
+        .copied
+        .iter()
+        .chain(mirror_plan.transformed.iter())
+    {
+        if let Some(mode) = entry.mode {
+            transaction = transaction.with_write_mode(&entry.target, mode);
+        }
+    }
+    // Run by name, the launcher is staged executable and no wider.
+    if let Some(wrapper_path) = &request.wrapper {
+        transaction = transaction.with_write_mode(wrapper_path.as_path(), 0o755);
+    }
     let outcome = transaction.execute().map_err(CoreError::Config)?;
 
     if !outcome.success {
@@ -2948,16 +2947,6 @@ pub fn create_mirrored(
         });
     }
 
-    // INS-03: the plan's observed source modes are re-applied so permission
-    // bits survive the mirror.
-    for entry in mirror_plan
-        .copied
-        .iter()
-        .chain(mirror_plan.transformed.iter())
-    {
-        apply_observed_mode(&entry.target, entry.mode);
-    }
-
     // Registry record last, behind a fresh collision re-check.
     let mut fresh_registry = Registry::load(registry_path)?;
     if fresh_registry
@@ -3000,6 +2989,13 @@ pub fn create_mirrored(
         },
     ];
 
+    let mut diagnostics = vec![format!(
+        "mirrored {} -> {}",
+        source_root.display(),
+        target_root.display()
+    )];
+    diagnostics.extend(transaction.warnings().iter().cloned());
+
     Ok(OperationResult {
         id: op_id,
         kind: OperationKind::MirrorInstance,
@@ -3014,11 +3010,7 @@ pub fn create_mirrored(
         backups: Vec::new(),
         verification,
         rollback_status: RollbackStatus::NotNeeded,
-        diagnostics_redacted: vec![format!(
-            "mirrored {} -> {}",
-            source_root.display(),
-            target_root.display()
-        )],
+        diagnostics_redacted: diagnostics,
         success: true,
     })
 }
@@ -4560,7 +4552,12 @@ fn rollback_applied_reverts(reverts: &[AppliedRevert]) -> (RollbackStatus, Vec<S
                     bytes,
                     superai_config::document::DocumentKind::TextFragment,
                 ) {
-                    Ok(_) => notes.push(format!("rolled back {}", revert.path.display())),
+                    Ok(report) => {
+                        notes.push(format!("rolled back {}", revert.path.display()));
+                        for warning in report.warnings {
+                            notes.push(format!("rollback warning: {warning}"));
+                        }
+                    }
                     Err(e) => {
                         failed += 1;
                         notes.push(format!(
@@ -8582,6 +8579,79 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
+    /// The rollback that puts the request-start bytes back is a write of its
+    /// own: a key restored into a file others can read is reported, not shown.
+    #[cfg(unix)]
+    #[test]
+    fn reconfigure_rollback_surfaces_exposure_warning_on_the_restored_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = unique_temp("reconfigure_rollback_exposed");
+        let home = tmp.join("home");
+        let skills_root = home.join(".superai").join("skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+        std::fs::write(skills_root.join("registry.json"), "{ not json").unwrap();
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let mcp_path = root.join(".mcp.json");
+        let original_mcp = r#"{
+  "mcpServers": {
+    "owned-server": {"command": "npx", "args": ["-y", "owned-server"], "env": {"API_KEY": "sk-rollback-never-leak"}}
+  }
+}
+"#;
+        std::fs::write(&mcp_path, original_mcp).unwrap();
+        std::fs::set_permissions(&mcp_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "claude-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![
+            ReconfigureAction::SetMcpEnabled {
+                server: "owned-server".to_owned(),
+                enabled: false,
+            },
+            // The corrupt skills registry passes the preview and fails here.
+            ReconfigureAction::RelinkSkills,
+        ]);
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
+        assert!(
+            !result.success,
+            "the corrupt-registry action must fail: {:?}",
+            result.diagnostics_redacted
+        );
+        assert_eq!(result.rollback_status, RollbackStatus::Succeeded);
+        assert_eq!(
+            std::fs::read_to_string(&mcp_path).unwrap(),
+            original_mcp,
+            "the key must be back in the file the rollback restored"
+        );
+        assert!(
+            result
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("rollback warning") && d.contains("644")),
+            "{:?}",
+            result.diagnostics_redacted
+        );
+        assert!(
+            !result
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("sk-rollback-never-leak")),
+            "{:?}",
+            result.diagnostics_redacted
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
     /// The verified wrapper removal deletes exactly an owned wrapper and
     /// never a foreign launcher.
     #[test]
@@ -9605,6 +9675,69 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
+    /// A copy is audited at its source's mode, not the temp's, and keeps it:
+    /// a readable source is reported by the copy's path, a private one not.
+    #[cfg(unix)]
+    #[test]
+    fn create_mirrored_surfaces_exposure_warning_on_readable_secret_copies() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = unique_temp("mirror_exposed_warnings");
+        let adapter = make_adapter("claude-code");
+        let source = tmp.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("settings.json"), r#"{"model":"x"}"#).unwrap();
+        for (name, mode) in [("shared.json", 0o644), ("private.json", 0o600)] {
+            let path = source.join(name);
+            std::fs::write(&path, r#"{"api_key":"sk-mirror-never-leak"}"#).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        let target = tmp.join("target");
+        let request = CreateRequest {
+            name: InstanceName::new("exposed").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: None,
+            target_root: Some(AbsolutePath::from_path(&target).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+        let registry_path = tmp.join("registry.json");
+        let result = create_mirrored(&request, &registry_path, &adapter).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+
+        let about_copy: Vec<&String> = result
+            .diagnostics_redacted
+            .iter()
+            .filter(|d| d.contains("shared.json") || d.contains("private.json"))
+            .collect();
+        assert_eq!(about_copy.len(), 1, "{:?}", result.diagnostics_redacted);
+        assert!(
+            about_copy[0].contains("644"),
+            "the copy is reported at the mode it keeps: {}",
+            about_copy[0]
+        );
+        assert!(
+            !result
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("sk-mirror-never-leak")),
+            "{:?}",
+            result.diagnostics_redacted
+        );
+        let copy_mode = std::fs::metadata(target.join("shared.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(copy_mode, 0o644, "the copy keeps the source's mode");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
     /// A launcher is never written into a directory other users can write to
     /// (the preview names the conflict), and one created for it stays closed.
     #[cfg(unix)]
@@ -9672,6 +9805,90 @@ mod tests {
         assert!(wrapper_path.as_path().exists());
         let mode = std::fs::metadata(&bin).unwrap().permissions().mode();
         assert_eq!(mode & 0o022, 0, "launcher directory mode {mode:o}");
+    }
+
+    /// The launcher a mirror writes can run, and it is not open to other
+    /// users' writes, whatever the umask.
+    #[cfg(unix)]
+    #[test]
+    fn create_mirrored_writes_a_launcher_that_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_util::also_under_loose_umask(
+            "lifecycle::tests::create_mirrored_writes_a_launcher_that_runs",
+        );
+        let tmp = unique_temp("mirror_launcher_mode");
+        let registry_path = tmp.join("registry.json");
+        let adapter = make_adapter("claude-code");
+        let source_root = tmp.join("source_claude");
+        std::fs::create_dir_all(&source_root).unwrap();
+        std::fs::write(source_root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let bin = tmp.join("bin");
+        let target_root = tmp.join("target_work");
+        let wrapper_path = WrapperPath::new(&bin.join("work").to_string_lossy()).unwrap();
+        let request = CreateRequest {
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source_root).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: Some(wrapper_path.clone()),
+            target_root: Some(AbsolutePath::from_path(&target_root).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+        let result = create_mirrored(&request, &registry_path, &adapter).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let launcher = std::fs::metadata(wrapper_path.as_path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(launcher & 0o111, 0, "the launcher cannot run: {launcher:o}");
+        assert_eq!(
+            launcher & 0o022,
+            0,
+            "the launcher is open to other users' writes: {launcher:o}"
+        );
+    }
+
+    /// A source that is a link is copied as the file it points at, at that
+    /// file's own bits; the link's never reach the copy.
+    #[cfg(unix)]
+    #[test]
+    fn create_mirrored_copies_a_linked_source_at_the_referents_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = unique_temp("mirror_linked_source");
+        let registry_path = tmp.join("registry.json");
+        let adapter = make_adapter("claude-code");
+        let source_root = tmp.join("source_claude");
+        std::fs::create_dir_all(&source_root).unwrap();
+        let referent = tmp.join("elsewhere").join("settings.json");
+        std::fs::create_dir_all(referent.parent().unwrap()).unwrap();
+        std::fs::write(&referent, r#"{"model":"sonnet"}"#).unwrap();
+        std::fs::set_permissions(&referent, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&referent, source_root.join("settings.json")).unwrap();
+        let target_root = tmp.join("target_work");
+        let request = CreateRequest {
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source_root).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: None,
+            target_root: Some(AbsolutePath::from_path(&target_root).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+        let result = create_mirrored(&request, &registry_path, &adapter).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let copy = std::fs::metadata(target_root.join("settings.json")).unwrap();
+        assert!(copy.file_type().is_file(), "the copy is a regular file");
+        assert_eq!(
+            copy.permissions().mode() & 0o777,
+            0o600,
+            "the link's own bits reached the copy"
+        );
     }
 
     #[cfg(unix)]

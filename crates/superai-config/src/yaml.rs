@@ -731,4 +731,51 @@ mod tests {
         let map = load(&path).unwrap();
         assert_eq!(map["a"], Value::Number(1.into()));
     }
+
+    /// An existing target is always refused, so `store`, `edit` and
+    /// `edit_value` only ever create a 0600 file, with no backup and no warning.
+    #[cfg(unix)]
+    #[test]
+    fn writes_to_a_created_file_report_no_exposure_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, path) = scratch("created.yaml");
+        drop(std::fs::remove_file(&path));
+        let key = Value::String("sk-yaml-never-leak".into());
+        let created_private = |report: &crate::transaction::FileCommitReport| {
+            assert!(
+                report.backup.is_none(),
+                "a created file has no previous contents"
+            );
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "a key a new file holds stays private");
+            assert_eq!(
+                report.digest,
+                crate::atomic::compute_digest(&std::fs::read(&path).unwrap())
+            );
+        };
+
+        let mut map = Map::new();
+        map.insert("api_key".into(), key.clone());
+        created_private(&store(&path, &map).unwrap());
+
+        drop(std::fs::remove_file(&path));
+        let edited = edit(&path, |m| {
+            m.insert("api_key".into(), key.clone());
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        created_private(&edited);
+
+        drop(std::fs::remove_file(&path));
+        let edited_value = edit_value(&path, |v| {
+            if let Value::Object(m) = v {
+                m.insert("api_key".into(), key);
+            }
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        created_private(&edited_value);
+    }
 }

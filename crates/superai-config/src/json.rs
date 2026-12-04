@@ -594,4 +594,72 @@ mod tests {
         assert!(formatting_change_warning("{\n  \"a\": 1\n}").is_some());
         assert!(formatting_change_warning("{\n    \"a\": 1\n}\n").is_some());
     }
+
+    /// Each of `store`, `edit` and `edit_value` reports a key written into a
+    /// file others can read, stays silent on a private file and on a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn store_and_edits_surface_exposure_warning_on_readable_secret_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, path) = scratch("exposed.json");
+        std::fs::write(&path, r#"{"model":"opus"}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let exposed = |warnings: &[String]| {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("644"), "{warnings:?}");
+            assert!(!warnings[0].contains("sk-json-never-leak"), "{warnings:?}");
+        };
+
+        let mut map = load(&path).unwrap();
+        map.insert("api_key".into(), Value::String("sk-json-never-leak".into()));
+        exposed(&store(&path, &map).unwrap().warnings);
+
+        let edited = edit(&path, |c| {
+            c.insert("model".into(), Value::String("sonnet".into()));
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        exposed(&edited.warnings);
+
+        let edited_value = edit_value(&path, |v| {
+            if let Value::Object(c) = v {
+                c.insert("model".into(), Value::String("opus".into()));
+            }
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        exposed(&edited_value.warnings);
+
+        assert!(
+            edit(&path, |_| {}).unwrap().is_none(),
+            "a no-op edit writes nothing"
+        );
+        assert!(
+            edit_value(&path, |_| {}).unwrap().is_none(),
+            "a no-op edit_value writes nothing"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private = store(&path, &map).unwrap();
+        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
+        let edited = edit(&path, |c| {
+            c.insert("model".into(), Value::String("sonnet".into()));
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        assert!(edited.warnings.is_empty(), "{:?}", edited.warnings);
+        let edited_value = edit_value(&path, |v| {
+            if let Value::Object(c) = v {
+                c.insert("model".into(), Value::String("opus".into()));
+            }
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        assert!(
+            edited_value.warnings.is_empty(),
+            "{:?}",
+            edited_value.warnings
+        );
+    }
 }

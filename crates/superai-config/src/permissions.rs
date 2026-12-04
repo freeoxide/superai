@@ -6,6 +6,9 @@ use std::fs::File;
 use std::path::Path;
 
 #[cfg(unix)]
+use std::path::PathBuf;
+
+#[cfg(unix)]
 use crate::error::ConfigError;
 use crate::error::Result;
 
@@ -138,39 +141,107 @@ pub fn check_dir_not_world_writable(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Like [`check_dir_not_world_writable`], but when `dir` is missing it checks
-/// the deepest existing ancestor and its parents under the non-sticky rule.
+/// Where a link at `path` points, a relative target joined to the link's
+/// parent; `None` when nothing stands there or it is not a link.
 #[cfg(unix)]
-pub fn check_dir_or_ancestors_not_world_writable(dir: &Path) -> Result<()> {
-    if dir.as_os_str().is_empty() {
-        return check_dir_not_world_writable(dir);
+fn dangling_link_target(path: &Path) -> Result<Option<PathBuf>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ConfigError::io(path, e)),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(None);
     }
-    match check_dir_not_world_writable(dir) {
-        Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
-        other => return other,
-    }
-    for ancestor in dir.ancestors().skip(1) {
-        let probe = if ancestor.as_os_str().is_empty() {
+    let target = std::fs::read_link(path).map_err(|e| ConfigError::io(path, e))?;
+    Ok(Some(if target.is_absolute() {
+        target
+    } else {
+        path.parent().unwrap_or(Path::new("")).join(target)
+    }))
+}
+
+/// The first thing a walk up from a missing path meets: a directory that
+/// stands on disk, or a dangling link the path would be created through.
+#[cfg(unix)]
+enum FirstExisting {
+    Dir(PathBuf),
+    DanglingLink { link: PathBuf, target: PathBuf },
+}
+
+/// The first ancestor of `dir` that stands on disk; `None` when none does.
+#[cfg(unix)]
+fn first_existing_ancestor(dir: &Path) -> Result<Option<FirstExisting>> {
+    for path in dir.ancestors().map(|ancestor| {
+        if ancestor.as_os_str().is_empty() {
             Path::new(".")
         } else {
             ancestor
-        };
-        match std::fs::metadata(probe) {
-            Ok(meta) => {
-                if !meta.is_dir() {
-                    return Err(ConfigError::io(
-                        probe,
-                        std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
-                    ));
+        }
+    }) {
+        match std::fs::metadata(path) {
+            Ok(_) => return Ok(Some(FirstExisting::Dir(path.to_path_buf()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(target) = dangling_link_target(path)? {
+                    return Ok(Some(FirstExisting::DanglingLink {
+                        link: path.to_path_buf(),
+                        target,
+                    }));
                 }
-                check_ancestor_dir(probe)?;
-                return check_ancestors_and_canonical(probe);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(ConfigError::io(probe, e)),
+            Err(e) => return Err(ConfigError::io(path, e)),
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Audit an existing directory as the one a missing path hangs below: a
+/// directory, under the non-sticky rule, its own ancestors and its canonical path's.
+#[cfg(unix)]
+fn check_existing_ancestor(dir: &Path) -> Result<()> {
+    let meta = std::fs::metadata(dir).map_err(|e| ConfigError::io(dir, e))?;
+    if !meta.is_dir() {
+        return Err(ConfigError::io(
+            dir,
+            std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
+        ));
+    }
+    check_ancestor_dir(dir)?;
+    check_ancestors_and_canonical(dir)
+}
+
+/// Like [`check_dir_not_world_writable`], but a missing `dir` is checked
+/// through its deepest ancestor; a dangling link is followed once its own directory passes.
+#[cfg(unix)]
+pub fn check_dir_or_ancestors_not_world_writable(dir: &Path) -> Result<()> {
+    // Each hop adds a link to the chain the next stat resolves, and a chain
+    // past the system's limit fails there with FilesystemLoop.
+    let mut resolved: Option<PathBuf> = None;
+    loop {
+        let current = resolved.as_deref().unwrap_or(dir);
+        if current.as_os_str().is_empty() {
+            return check_dir_not_world_writable(current);
+        }
+        match check_dir_not_world_writable(current) {
+            Err(ConfigError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound => {}
+            other => return other,
+        }
+        match first_existing_ancestor(current)? {
+            None => return Ok(()),
+            Some(FirstExisting::Dir(found)) => return check_existing_ancestor(&found),
+            Some(FirstExisting::DanglingLink { link, target }) => {
+                // A link others could replace stands for whatever replaces it,
+                // so the directory it lies in is audited before it is followed.
+                let lies_in = link
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                check_existing_ancestor(lies_in)?;
+                resolved = Some(target);
+            }
+        }
+    }
 }
 
 /// Off unix the check passes without inspecting ACLs.
@@ -185,7 +256,6 @@ mod tests {
     mod unix {
         use super::super::*;
         use std::os::unix::fs::PermissionsExt;
-        use std::path::PathBuf;
 
         fn audit_path(path: &Path) -> ModeAudit {
             audit(&File::open(path).unwrap(), path).unwrap()
@@ -520,6 +590,94 @@ mod tests {
             // Sticky ancestor keeps a new directory safe from rename attacks.
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
             check_dir_or_ancestors_not_world_writable(&missing).unwrap();
+        }
+
+        /// A dangling link, the leaf or one above it, is followed to its
+        /// target: a world-writable parent behind it is refused, a sticky one passes.
+        #[test]
+        fn dangling_link_into_world_writable_parent_is_refused() {
+            let dir = crate::test_util::temp_dir_unique("config-permissions-dangling");
+            let safe = dir.join("safe");
+            std::fs::create_dir(&safe).unwrap();
+            let open = dir.join("open");
+            std::fs::create_dir(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+            let leaf = safe.join("bin");
+            std::os::unix::fs::symlink(open.join("new_bin"), &leaf).unwrap();
+            let err = check_dir_or_ancestors_not_world_writable(&leaf).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777
+                    } if *path == open
+                ),
+                "the leaf link must be followed to its target: {err:?}"
+            );
+
+            let above = safe.join("mid");
+            std::os::unix::fs::symlink(Path::new("../open/new_bin"), &above).unwrap();
+            let err = check_dir_or_ancestors_not_world_writable(&above.join("nested")).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777
+                    } if path.file_name().is_some_and(|name| name == "open")
+                ),
+                "a link above the leaf must be followed to its target: {err:?}"
+            );
+
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            check_dir_or_ancestors_not_world_writable(&leaf).unwrap();
+            check_dir_or_ancestors_not_world_writable(&above.join("nested")).unwrap();
+        }
+
+        /// A link planted where other users can write is refused before its
+        /// target is looked at; in a sticky directory it is followed.
+        #[test]
+        fn dangling_link_in_world_writable_directory_is_refused() {
+            let dir = crate::test_util::temp_dir_unique("config-permissions-planted-link");
+            let closed = dir.path().join("closed");
+            std::fs::create_dir(&closed).unwrap();
+            let open = dir.path().join("open");
+            std::fs::create_dir(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            std::os::unix::fs::symlink(closed.join("new_bin"), open.join("bin")).unwrap();
+
+            let err = check_dir_or_ancestors_not_world_writable(&open.join("bin")).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777
+                    } if *path == open
+                ),
+                "the directory the link lies in is audited before it is followed: {err:?}"
+            );
+
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            check_dir_or_ancestors_not_world_writable(&open.join("bin")).unwrap();
+        }
+
+        /// A loop of links is refused by the stat itself, so the walk always ends.
+        #[test]
+        fn a_loop_of_dangling_links_is_refused() {
+            let dir = crate::test_util::temp_dir_unique("config-permissions-link-loop");
+            std::os::unix::fs::symlink("b", dir.path().join("a")).unwrap();
+            std::os::unix::fs::symlink("a", dir.path().join("b")).unwrap();
+
+            let looped = std::fs::metadata(dir.path().join("a")).unwrap_err().kind();
+            let err = check_dir_or_ancestors_not_world_writable(&dir.path().join("a").join("bin"))
+                .unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Io { source, .. } if source.kind() == looped),
+                "a loop of links is refused by the stat: {err:?}"
+            );
         }
     }
 }

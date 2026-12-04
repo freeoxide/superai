@@ -283,4 +283,45 @@ mod tests {
         assert!(after.contains("key = 42"));
         assert!(after.contains("[other]"));
     }
+
+    /// `edit` and `store` each report a key written into a file others can
+    /// read, stay silent on a private file and on a no-op edit.
+    #[cfg(unix)]
+    #[test]
+    fn edit_and_store_surface_exposure_warning_on_readable_secret_toml() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, path) = scratch("exposed.toml");
+        std::fs::write(&path, "model = \"opus\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let exposed = |warnings: &[String]| {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("644"), "{warnings:?}");
+            assert!(!warnings[0].contains("sk-toml-never-leak"), "{warnings:?}");
+        };
+
+        let edited = edit(&path, |d| {
+            d["api_key"] = toml_edit::value("sk-toml-never-leak");
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        exposed(&edited.warnings);
+
+        exposed(&store(&path, &load(&path).unwrap()).unwrap().warnings);
+
+        assert!(
+            edit(&path, |_| {}).unwrap().is_none(),
+            "a no-op edit writes nothing"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private = edit(&path, |d| {
+            d["model"] = toml_edit::value("sonnet");
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
+        let stored = store(&path, &load(&path).unwrap()).unwrap();
+        assert!(stored.warnings.is_empty(), "{:?}", stored.warnings);
+    }
 }
