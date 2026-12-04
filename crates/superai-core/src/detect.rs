@@ -31,6 +31,8 @@ pub enum DetectionSource {
     MiseManaged,
     /// Found via `brew list --versions <formula>`.
     Homebrew,
+    /// Found via `brew list --versions <cask>`.
+    HomebrewCask,
     /// Found via `npm list -g <package>`.
     Npm,
     /// Found via `cargo install --list`.
@@ -53,6 +55,7 @@ impl std::fmt::Display for DetectionSource {
             Self::MiseShim => "mise_shim",
             Self::MiseManaged => "mise_managed",
             Self::Homebrew => "homebrew",
+            Self::HomebrewCask => "homebrew_cask",
             Self::Npm => "npm",
             Self::Cargo => "cargo",
             Self::Pipx => "pipx",
@@ -1066,7 +1069,10 @@ fn probe_homebrew(
         &entry.harness,
         exe,
         bin_path,
-        DetectionSource::Homebrew,
+        match kind {
+            InstallMethodKind::HomebrewCask => DetectionSource::HomebrewCask,
+            _ => DetectionSource::Homebrew,
+        },
         DetectionConfidence::Medium,
     );
     d.version = version.or_else(|| probe_version_for_path(&d.path, entry, opts));
@@ -2553,7 +2559,7 @@ mod tests {
             1,
             "expected one merged cask detection: {hits:?}"
         );
-        assert_eq!(hits[0].source, DetectionSource::Homebrew);
+        assert_eq!(hits[0].source, DetectionSource::HomebrewCask);
         assert_eq!(hits[0].path, path_link);
         assert_eq!(hits[0].path_rank, Some(0));
         assert_eq!(hits[0].version.as_deref(), Some("1.0.0"));

@@ -1267,6 +1267,7 @@ fn detection_source_to_method(source: &DetectionSource) -> Option<InstallMethodK
     match source {
         DetectionSource::MiseShim | DetectionSource::MiseManaged => Some(InstallMethodKind::Mise),
         DetectionSource::Homebrew => Some(InstallMethodKind::Homebrew),
+        DetectionSource::HomebrewCask => Some(InstallMethodKind::HomebrewCask),
         DetectionSource::Npm => Some(InstallMethodKind::Npm),
         DetectionSource::Cargo => Some(InstallMethodKind::Cargo),
         DetectionSource::Pipx => Some(InstallMethodKind::Pipx),
@@ -4499,6 +4500,72 @@ mod tests {
         assert_eq!(uninstall.preflight.method, InstallMethodKind::Mise);
         assert!(uninstall.preflight.receipt.is_none());
 
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// A cask answers `brew list --versions` like a formula; both verbs then
+    /// plan through the cask method, with or without a receipt naming it.
+    #[cfg(unix)]
+    #[test]
+    fn a_cask_installed_binary_plans_through_the_cask() {
+        let tmp = make_temp_dir("cask-listed");
+        let home = make_temp_dir("home-cask-listed");
+        let bin_dir = tmp.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let copilot = write_version_exe(&bin_dir, "copilot", "1.2.3");
+        // The listing names the cask token and `tmp` as brew's global prefix,
+        // so detection derives `tmp/bin/copilot`, which is the PATH hit.
+        write_manager(
+            &tmp,
+            "brew",
+            &format!(
+                "if [ \"$1\" = \"list\" ] && [ \"$2\" = \"--versions\" ] && [ \"$3\" = \"copilot-cli\" ]; then echo 'copilot-cli 1.2.3'; elif [ \"$1\" = \"--prefix\" ] && [ \"$#\" -eq 1 ]; then echo '{}'; else exit 1; fi",
+                tmp.display()
+            ),
+        );
+        let harness = HarnessId::new("copilot-cli").unwrap();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![bin_dir.clone(), tmp.clone()]),
+            probe_brew: true,
+            ..path_only_opts(&bin_dir, &home)
+        };
+        let plans_through_the_cask = |receipt: Option<&InstallReceipt>| {
+            let update = plan_update(&harness, &opts, None, false, Some("1.3.0"), &home).unwrap();
+            assert_eq!(update.method, InstallMethodKind::HomebrewCask);
+            assert_eq!(update.package_name, "copilot-cli");
+            assert_eq!(
+                update.command_preview.args,
+                ["upgrade", "--cask", "copilot-cli"]
+            );
+            match plan_uninstall(&harness, &opts, None, &home) {
+                Ok(uninstall) => {
+                    assert_eq!(uninstall.preflight.method, InstallMethodKind::HomebrewCask);
+                    assert_eq!(uninstall.preflight.package_id, "copilot-cli");
+                    assert_eq!(uninstall.preflight.receipt.as_ref(), receipt);
+                    assert_eq!(
+                        uninstall.command_preview.args,
+                        ["uninstall", "--cask", "copilot-cli"]
+                    );
+                }
+                // Casks exist on macOS alone; elsewhere the planner refuses the
+                // cask itself once provenance names it.
+                Err(CoreError::Validation { field, reason }) => {
+                    assert_eq!(field, "method");
+                    assert!(reason.contains("cask requires macOS"), "{reason}");
+                }
+                other => panic!(
+                    "expected the cask's uninstall or the planner's refusal of it, got {other:?}"
+                ),
+            }
+        };
+
+        plans_through_the_cask(None);
+
+        let cask = receipt_of(InstallMethodKind::HomebrewCask, "copilot-cli", &copilot);
+        persist_receipt(&home, &harness, &cask).unwrap();
+        plans_through_the_cask(Some(&cask));
+
+        drop(fs::remove_dir_all(tmp));
         drop(fs::remove_dir_all(home));
     }
 
