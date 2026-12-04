@@ -1745,7 +1745,7 @@ struct ChangePlan {
 }
 
 /// The selectors an env-key render writes a model to: the `model` slot when
-/// the surface owns it, then one per role the adapter declares.
+/// the surface owns it, then one per selector declared for a model role.
 fn env_model_slots(adapter: &dyn Adapter, model_owned: bool) -> impl Iterator<Item = &'static str> {
     model_owned.then_some("model").into_iter().chain(
         adapter
