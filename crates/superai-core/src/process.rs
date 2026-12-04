@@ -908,6 +908,38 @@ pub(crate) fn spawn_under_pipe_lock<T>(spawn: impl FnOnce() -> T) -> T {
     }
 }
 
+#[cfg(test)]
+const BUSY_RETRIES: u32 = 16;
+#[cfg(not(test))]
+const BUSY_RETRIES: u32 = 0;
+
+/// Run `start`. In tests `Text file busy` gets more tries: another test's
+/// fork copies the handle on an executable just written and run.
+pub(crate) fn retrying_busy<T>(start: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut retries = BUSY_RETRIES;
+    let mut delay = Duration::from_millis(1);
+    loop {
+        let started = start();
+        if !is_text_file_busy(started.as_ref().err()) || retries == 0 {
+            return started;
+        }
+        retries -= 1;
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(64));
+    }
+}
+
+/// `ETXTBSY`, the same number on every unix target this crate builds for.
+#[cfg(unix)]
+fn is_text_file_busy(error: Option<&std::io::Error>) -> bool {
+    error.is_some_and(|e| e.raw_os_error() == Some(26))
+}
+
+#[cfg(not(unix))]
+fn is_text_file_busy(_: Option<&std::io::Error>) -> bool {
+    false
+}
+
 /// Start `cmd` with both output streams on pipes this process reads; the
 /// returned cap owns the child.
 fn start_captured(
@@ -927,15 +959,17 @@ fn start_captured(
         let (stderr, err_tx) = open_pipe("stderr")?;
         let handle = {
             // Scoped so the parent holds no write end once the child runs.
-            cmd.stdin_null()
-                .stdout_file(out_tx)
-                .stderr_file(err_tx)
-                .unchecked()
-                .start()
-                .map_err(|e| CoreError::BinaryDetection {
-                    binary: executable.to_owned(),
-                    reason: format!("failed to spawn `{display}`: {e}"),
-                })?
+            retrying_busy(|| {
+                cmd.stdin_null()
+                    .stdout_file(out_tx.try_clone()?)
+                    .stderr_file(err_tx.try_clone()?)
+                    .unchecked()
+                    .start()
+            })
+            .map_err(|e| CoreError::BinaryDetection {
+                binary: executable.to_owned(),
+                reason: format!("failed to spawn `{display}`: {e}"),
+            })?
         };
         let cap = OutputCap {
             handle,
@@ -1751,6 +1785,60 @@ mod tests {
             "expected a PATH-resolution refusal, got: {err}"
         );
         assert!(probe.exists());
+    }
+
+    #[cfg(unix)]
+    fn fork_until(stop: &std::sync::atomic::AtomicBool) {
+        use std::process::{Command, Stdio};
+        while !stop.load(Ordering::Relaxed) {
+            let mut child =
+                spawn_under_pipe_lock(|| Command::new("/bin/true").stdin(Stdio::null()).spawn())
+                    .unwrap_or_else(|e| panic!("spawn of /bin/true: {e}"));
+            child.wait().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_and_run(script: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        std::fs::write(script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = spawn_under_pipe_lock(|| {
+            retrying_busy(|| Command::new(script).stdin(Stdio::null()).spawn())
+        })
+        .unwrap_or_else(|e| panic!("an executable just written was refused: {e}"));
+        child.wait().unwrap();
+    }
+
+    /// Stops the forker threads when the scope ends, by panic too.
+    #[cfg(unix)]
+    struct StopFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(unix)]
+    impl Drop for StopFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_executable_just_written_runs_while_other_threads_spawn() {
+        use std::sync::atomic::AtomicBool;
+        let script = crate::test_util::temp_dir_unique("spawn-busy").join("just-written");
+        let stop = Arc::new(AtomicBool::new(false));
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        std::thread::scope(|scope| {
+            let _stop_on_exit = StopFlag(Arc::clone(&stop));
+            for _ in 0..3 {
+                let stop = Arc::clone(&stop);
+                scope.spawn(move || fork_until(&stop));
+            }
+            while std::time::Instant::now() < deadline {
+                write_and_run(&script);
+            }
+        });
     }
 
     #[test]
