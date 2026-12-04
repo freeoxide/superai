@@ -1590,7 +1590,7 @@ fn describe_field(selector: &str, value: Option<&Value>) -> (String, bool) {
     }
 }
 
-/// Whether a diff line would print `value` under `selector` exactly as it stands.
+/// Whether `value` is a string a diff line would print under `selector` as it stands.
 fn shown_as_written(selector: &str, value: &Value) -> bool {
     let (shown, hidden) = describe_field(selector, Some(value));
     !hidden && value.as_str() == Some(shown.as_str())
@@ -1654,7 +1654,7 @@ impl EditLines {
     }
 
     /// `changed` for a list of the harness's own words, which as an array it would
-    /// hide: shown where the selector names no secret and no part of the old is hidden.
+    /// hide. A list on disk shows only as strings, each shown as it stands.
     fn changed_words(&mut self, selector: &str, old: Option<&Value>, new: &[Modality]) {
         let new = Value::Array(
             new.iter()
@@ -7460,6 +7460,8 @@ wire_api = "chat"
         std::fs::write(&config, &seeded).unwrap();
         let mut provider = listed_provider("list-prov");
         provider.model_list[0].output_modalities = vec![Modality::Text];
+        let root = config.parent().unwrap();
+        let entries = std::fs::read_dir(root).unwrap().count();
 
         let err = commit_sync(&instance, &adapter, &provider).unwrap_err();
         let err = format!("{err}");
@@ -7472,6 +7474,11 @@ wire_api = "chat"
             std::fs::read_to_string(&config).unwrap(),
             seeded,
             "nothing was written"
+        );
+        assert_eq!(
+            std::fs::read_dir(root).unwrap().count(),
+            entries,
+            "a refused sync leaves no backup behind"
         );
         drop(std::fs::remove_dir_all(&dir));
     }
