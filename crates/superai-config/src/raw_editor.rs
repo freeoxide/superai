@@ -567,8 +567,9 @@ pub fn lexical_diff(old: &[u8], new: &[u8]) -> String {
 }
 
 fn redact_line_for_preview(line: &str, lower: &mut String) -> String {
+    let code = strip_line_comment(line);
     lower.clear();
-    lower.push_str(line);
+    lower.push_str(code);
     lower.make_ascii_lowercase();
     if !contains_secret_marker(lower) {
         return line.to_owned();
@@ -951,8 +952,9 @@ fn find_redaction_spans_str(text: &str) -> Vec<RedactionSpan> {
             .strip_suffix('\n')
             .and_then(|l| l.strip_suffix('\r'))
             .unwrap_or(line_with_nl.trim_end_matches('\n'));
+        let code = strip_line_comment(line);
         lower.clear();
-        lower.push_str(line);
+        lower.push_str(code);
         lower.make_ascii_lowercase();
         if let Some(span) = redaction_span_for_line(line, &lower, offset) {
             spans.push(span);
@@ -962,8 +964,44 @@ fn find_redaction_spans_str(text: &str) -> Vec<RedactionSpan> {
     spans
 }
 
+/// Strip a `#` or `//` comment outside string literals.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            escaped = b == b'\\';
+            in_double = b != b'"';
+            i += 1;
+            continue;
+        }
+        if in_single {
+            in_single = b != b'\'';
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'#' => return line.get(..i).unwrap_or_default(),
+            b'/' if bytes.get(i + 1) == Some(&b'/') => return line.get(..i).unwrap_or_default(),
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
 fn redaction_span_for_line(line: &str, lower: &str, line_offset: usize) -> Option<RedactionSpan> {
-    if !contains_secret_marker(lower) && !lower.contains("auth") {
+    if !contains_secret_marker(lower) {
         return None;
     }
     let Some(pos) = line.find(':').or_else(|| line.find('=')) else {
@@ -989,15 +1027,107 @@ fn redaction_span_for_line(line: &str, lower: &str, line_offset: usize) -> Optio
     })
 }
 
-/// Secret markers shared by redaction and span detection (spans also match `auth`).
-fn contains_secret_marker(lower: &str) -> bool {
-    lower.contains("apikey")
-        || lower.contains("api_key")
-        || lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("password")
-        || lower.contains("authorization")
-        || lower.contains("bearer")
+/// Whether `lower` carries an `sk-` token prefix at a non-alphanumeric boundary
+/// (so words like `ask-first` or `task-1` do not trigger false positives).
+fn has_sk_prefix(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = lower.get(from..).and_then(|rest| rest.find("sk-")) {
+        let start = from + rel;
+        let boundary_ok = start == 0
+            || bytes
+                .get(start.saturating_sub(1))
+                .is_some_and(|b| !b.is_ascii_alphanumeric());
+        let after = start + 3;
+        let has_payload = bytes.get(after).is_some_and(u8::is_ascii_alphanumeric);
+        if boundary_ok && has_payload {
+            return true;
+        }
+        from = after;
+    }
+    false
+}
+
+fn is_secret_key_name(key_lower: &str) -> bool {
+    let trimmed = key_lower.trim().trim_matches('"').trim_matches('\'').trim();
+    trimmed.contains("apikey")
+        || trimmed.contains("api_key")
+        || trimmed.contains("api-key")
+        || trimmed.contains("secret")
+        || trimmed.contains("token")
+        || trimmed.contains("password")
+        || trimmed.contains("passwd")
+        || trimmed.contains("auth")
+        || trimmed.contains("bearer")
+        || trimmed.contains("cookie")
+        || trimmed.contains("credential")
+        || trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "key")
+}
+
+fn next_quoted_key(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+    let mut i = start;
+    while let Some(&b) = bytes.get(i) {
+        if b != b'"' {
+            i += 1;
+            continue;
+        }
+        let content_start = i + 1;
+        let mut j = content_start;
+        while let Some(&inner) = bytes.get(j) {
+            if inner == b'\\' {
+                j += 2;
+                continue;
+            }
+            if inner == b'"' {
+                break;
+            }
+            j += 1;
+        }
+        let mut after = j + 1;
+        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after += 1;
+        }
+        if matches!(bytes.get(after), Some(b':' | b'=')) {
+            return Some((content_start, j, after + 1));
+        }
+        i = j + 1;
+    }
+    None
+}
+
+fn has_secret_key(code_lower: &str) -> bool {
+    let bytes = code_lower.as_bytes();
+    let mut pos = 0;
+    while let Some((start, end, next)) = next_quoted_key(bytes, pos) {
+        if let Some(key) = code_lower.get(start..end)
+            && is_secret_key_name(key)
+        {
+            return true;
+        }
+        pos = next;
+    }
+    let trimmed = code_lower.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    if let Some(sep) = trimmed.find([':', '='])
+        && let Some(lhs) = trimmed.get(..sep)
+    {
+        let key = lhs.strip_prefix("export ").unwrap_or(lhs);
+        return is_secret_key_name(key);
+    }
+    false
+}
+
+/// Secret markers shared by preview redaction, span detection, and exposure warnings.
+fn contains_secret_marker(code_lower: &str) -> bool {
+    has_secret_key(code_lower)
+        || has_sk_prefix(code_lower)
+        || code_lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "bearer")
 }
 
 /// Read fresh, detecting kind via extension; missing is an error, not empty.
@@ -1028,6 +1158,23 @@ pub fn read(path: &Path) -> Result<RawDocument> {
 /// conflict; failure rolls back exactly the created file and owned parents.
 pub fn create_file(path: &Path, new_content: &[u8]) -> Result<CommitReport> {
     create_file_with_injector(path, new_content, None)
+}
+
+/// The ancestors of `path` that do not exist yet, parents first.
+fn missing_ancestors(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut probe = path.parent();
+    while let Some(dir) = probe
+        && !dir.as_os_str().is_empty()
+    {
+        if dir.exists() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        probe = dir.parent();
+    }
+    missing.reverse();
+    missing
 }
 
 /// [`create_file`] with a fault injector driving real creation-path failures.
@@ -1064,18 +1211,7 @@ pub fn create_file_with_injector(
     // Each missing ancestor is its own owned CreateDir step, parents-first,
     // so rollback removes exactly the created file and empty owned parents.
     let mut steps: Vec<crate::transaction::FileAction> = Vec::new();
-    let mut missing_ancestors: Vec<PathBuf> = Vec::new();
-    let mut probe = path.parent();
-    while let Some(dir) = probe
-        && !dir.as_os_str().is_empty()
-    {
-        if dir.exists() {
-            break;
-        }
-        missing_ancestors.push(dir.to_path_buf());
-        probe = dir.parent();
-    }
-    missing_ancestors.reverse();
+    let missing_ancestors = missing_ancestors(path);
     let owned_ancestors = missing_ancestors.clone();
     for dir in missing_ancestors {
         steps.push(crate::transaction::FileAction::CreateDir { path: dir });
@@ -1142,10 +1278,12 @@ pub fn create_file_with_injector(
         new_digest,
         new_snapshot: snapshot_with_bytes(path, &read_back),
         is_noop: false,
+        warnings: tx.warnings().to_vec(),
     })
 }
 
-/// Report after a successful commit.
+/// Outcome of a raw-editor commit: previous backup (if any), verified digest,
+/// fresh snapshot, no-op flag, and non-fatal warnings from the boundary.
 #[derive(Debug, Clone)]
 pub struct CommitReport {
     /// Backup of the previous file, if it existed.
@@ -1156,6 +1294,9 @@ pub struct CommitReport {
     pub new_snapshot: Snapshot,
     /// Whether the commit was a no-op (content already equal).
     pub is_noop: bool,
+    /// Non-fatal warnings the write recorded, among them a file that holds a
+    /// secret other users can read or write.
+    pub warnings: Vec<String>,
 }
 
 /// `Some(expected_digest)` must match the on-disk digest or the commit
@@ -1165,7 +1306,18 @@ pub fn commit(
     new_content: &[u8],
     expected_digest: Option<&str>,
 ) -> Result<CommitReport> {
-    commit_inner(path, new_content, expected_digest, None, None)
+    commit_inner(path, new_content, expected_digest, None, None, None)
+}
+
+/// [`commit`] with explicit Unix permission bits applied to the staged fd
+/// before bytes are written and before the rename into place.
+pub fn commit_with_mode(
+    path: &Path,
+    new_content: &[u8],
+    expected_digest: Option<&str>,
+    mode: u32,
+) -> Result<CommitReport> {
+    commit_inner(path, new_content, expected_digest, None, None, Some(mode))
 }
 
 /// Commit with an explicit [`Snapshot`] conflict token.
@@ -1175,7 +1327,7 @@ pub fn commit_with_snapshot(
     expected: Option<&Snapshot>,
 ) -> Result<CommitReport> {
     let digest_opt = expected.and_then(|s| s.digest.as_deref());
-    commit_inner(path, new_content, digest_opt, expected, None)
+    commit_inner(path, new_content, digest_opt, expected, None, None)
 }
 
 /// [`commit_with_snapshot`] with the fragment bytes the caller read from
@@ -1189,7 +1341,7 @@ pub fn commit_with_snapshot_and_base(
     base: &[u8],
 ) -> Result<CommitReport> {
     let digest_opt = expected.and_then(|s| s.digest.as_deref());
-    commit_inner(path, new_content, digest_opt, expected, Some(base))
+    commit_inner(path, new_content, digest_opt, expected, Some(base), None)
 }
 
 /// DOC-08 gate: both sides need well-formed sentinels and identical bytes
@@ -1307,12 +1459,26 @@ fn validate_for_commit(path: &Path, content: &[u8], kind: DocumentKind) -> Resul
     }
 }
 
+#[cfg(unix)]
+fn file_matches_mode(path: &Path, expected_mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path)
+        .ok()
+        .is_some_and(|meta| meta.permissions().mode() & 0o777 == expected_mode & 0o777)
+}
+
+#[cfg(not(unix))]
+fn file_matches_mode(_path: &Path, _expected_mode: u32) -> bool {
+    true
+}
+
 fn commit_inner(
     path: &Path,
     new_content: &[u8],
     expected_digest: Option<&str>,
     expected_snapshot: Option<&Snapshot>,
     base: Option<&[u8]>,
+    file_mode: Option<u32>,
 ) -> Result<CommitReport> {
     let kind = DocumentKind::from_path(path);
 
@@ -1380,6 +1546,7 @@ fn commit_inner(
 
     if let Some(existing_bytes) = existing.as_deref()
         && existing_bytes == new_content
+        && file_mode.is_none_or(|mode| file_matches_mode(path, mode))
     {
         let new_digest = compute_digest(new_content);
         return Ok(CommitReport {
@@ -1387,6 +1554,7 @@ fn commit_inner(
             new_digest,
             new_snapshot: current_snapshot,
             is_noop: true,
+            warnings: Vec::new(),
         });
     }
 
@@ -1406,7 +1574,8 @@ fn commit_inner(
     // The conflict token is the caller's expected snapshot when supplied;
     // the fresh snapshot's pre-rename recheck covers the no-token case.
     let token = expected_snapshot.unwrap_or(&current_snapshot);
-    let staged = crate::transaction::stage_temp_file(path, new_content, None)?;
+    let (staged, warning) =
+        crate::transaction::stage_temp_file_audited(path, new_content, file_mode, None)?;
     if let Err(e) = crate::transaction::commit_staged_file(path, &staged, Some(token), None) {
         if let Err(cleanup) = std::fs::remove_file(&staged) {
             crate::atomic::warn_io("staged cleanup", &staged, &cleanup);
@@ -1425,6 +1594,7 @@ fn commit_inner(
         new_digest,
         new_snapshot,
         is_noop: false,
+        warnings: warning.into_iter().collect(),
     })
 }
 
@@ -1454,6 +1624,30 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert_eq!(format!("{secret}"), "[REDACTED]");
         assert_eq!(secret.expose(), b"my-secret-api-key-123");
+    }
+
+    /// A raw-editor commit into a file other users can reach reports it when
+    /// the file holds a secret; the same commit into a private file is silent.
+    #[cfg(unix)]
+    #[test]
+    fn commit_reports_a_secret_left_where_others_can_reach_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, path) = unique_scratch("raw-audit", ".env");
+        std::fs::write(&path, b"MODEL=opus\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        let report = commit(&path, b"API_KEY=sk-not-a-key\n", None).unwrap();
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].contains("read or write"),
+            "{:?}",
+            report.warnings
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let report = commit(&path, b"API_KEY=sk-rotated\n", None).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        drop(std::fs::remove_file(&path));
     }
 
     #[test]
@@ -1839,6 +2033,40 @@ mod tests {
             !res.lexical_unified_diff.contains("super-secret-value"),
             "lexical diff should be redacted preview"
         );
+    }
+
+    #[test]
+    fn lexical_diff_redacts_workspace_credential_markers_and_auth() {
+        let old = b"{}\n";
+        let cases = [
+            ("Set-Cookie", "cookie-secret-01"),
+            ("key", "key-secret-02"),
+            ("SSH_PRIVATE_KEY", "ssh-secret-03"),
+            ("X-Auth", "xauth-secret-04"),
+            ("X-Passwd", "xpasswd-secret-05"),
+            ("X-Credential", "xcred-secret-06"),
+            ("Ocp-Apim-Subscription-Key", "ocp-secret-07"),
+            ("GITLAB_DEPLOY_KEY", "gitlab-secret-08"),
+            ("value", "sk-prefix-secret-09"),
+        ];
+        for (name, secret) in cases {
+            let new = format!("{{\"{name}\": \"{secret}\"}}\n");
+            let diff_out = lexical_diff(old, new.as_bytes());
+            assert!(
+                !diff_out.contains(secret),
+                "lexical_diff leaked `{name}`: {diff_out}"
+            );
+            assert!(
+                diff_out.contains("[REDACTED]"),
+                "lexical_diff missed marker for `{name}`: {diff_out}"
+            );
+        }
+
+        // Non-secret lookalikes stay visible in the preview diff.
+        let plain = b"{\"keybindings\": \"ctrl+k\", \"task\": \"task-1\"}\n";
+        let plain_diff = lexical_diff(old, plain);
+        assert!(plain_diff.contains("ctrl+k"), "{plain_diff}");
+        assert!(plain_diff.contains("task-1"), "{plain_diff}");
     }
 
     #[test]

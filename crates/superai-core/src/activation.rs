@@ -208,6 +208,9 @@ pub struct ActivationOutcome {
     /// Launch guidance (always present) and outcome (when the option
     /// launched the app).
     pub launch: Option<LaunchOutcome>,
+    /// Non-fatal warnings from every write the activation made, among them a
+    /// file that holds a secret other users can read or write.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,12 +389,13 @@ impl FixedPathProfileStore {
     }
 
     /// Fresh-read the current fixed-path config into profile `name`; the
-    /// stored content is verbatim bytes, never interpreted or rewritten.
+    /// stored content is verbatim bytes, never interpreted or rewritten. The
+    /// warnings are those of the store writes.
     pub fn save_active_profile(
         &self,
         name: &InstanceName,
         fixed_path: &Path,
-    ) -> Result<ProfileSummary> {
+    ) -> Result<(ProfileSummary, Vec<String>)> {
         self.require_fixed_path(fixed_path)?;
         let content = std::fs::read(fixed_path).map_err(|e| CoreError::Validation {
             field: "fixed_path".to_owned(),
@@ -409,7 +413,7 @@ impl FixedPathProfileStore {
         name: &InstanceName,
         fixed_path: &Path,
         content: &[u8],
-    ) -> Result<ProfileSummary> {
+    ) -> Result<(ProfileSummary, Vec<String>)> {
         std::fs::create_dir_all(self.harness_dir()).map_err(|e| CoreError::Validation {
             field: "profile_store".to_owned(),
             reason: format!("cannot create {}: {e}", self.harness_dir().display()),
@@ -422,25 +426,29 @@ impl FixedPathProfileStore {
             saved_at: now_iso8601(),
             fixed_path: fixed_path.display().to_string(),
         };
-        commit_file(
+        let mut warnings = commit_file(
             "profile-content",
             &self.content_path(name),
             content,
             DocumentKind::Opaque,
         )
-        .map_err(CoreError::Config)?;
+        .map_err(CoreError::Config)?
+        .warnings;
         let meta = serde_json::to_vec_pretty(&summary).map_err(|e| CoreError::Validation {
             field: "profile_metadata".to_owned(),
             reason: format!("cannot serialize profile metadata: {e}"),
         })?;
-        commit_file(
-            "profile-metadata",
-            &self.meta_path(name),
-            &meta,
-            DocumentKind::StrictJson,
-        )
-        .map_err(CoreError::Config)?;
-        Ok(summary)
+        warnings.extend(
+            commit_file(
+                "profile-metadata",
+                &self.meta_path(name),
+                &meta,
+                DocumentKind::StrictJson,
+            )
+            .map_err(CoreError::Config)?
+            .warnings,
+        );
+        Ok((summary, warnings))
     }
 
     fn load_profile(&self, name: &InstanceName) -> Result<(ProfileSummary, Vec<u8>)> {
@@ -597,9 +605,15 @@ impl FixedPathProfileStore {
 
         let (summary, content) = self.load_profile(name)?;
 
+        let mut warnings = Vec::new();
         let current = std::fs::read(fixed_path).ok();
-        let captured =
-            self.reconcile_external_edit(name, fixed_path, choice, current.as_deref())?;
+        let captured = self.reconcile_external_edit(
+            name,
+            fixed_path,
+            choice,
+            current.as_deref(),
+            &mut warnings,
+        )?;
 
         let op_id =
             TxOperationId::new(&format!("activate-{}-{}", self.harness, name)).map_err(|e| {
@@ -639,6 +653,7 @@ impl FixedPathProfileStore {
             .commit
             .map(|c| c.backups.into_iter().map(|b| b.backup_path).collect())
             .unwrap_or_default();
+        warnings.extend_from_slice(transaction.warnings());
 
         let applied = std::fs::read(fixed_path).map_err(|e| CoreError::Verification {
             path: fixed_path.to_path_buf(),
@@ -670,13 +685,14 @@ impl FixedPathProfileStore {
                 field: "active_identity".to_owned(),
                 reason: format!("cannot serialize active identity: {e}"),
             })?;
-        commit_file(
+        let identity_report = commit_file(
             "active-identity",
             &self.active_path(),
             &active_bytes,
             DocumentKind::StrictJson,
         )
         .map_err(CoreError::Config)?;
+        warnings.extend(identity_report.warnings);
 
         // Launch only after the swap verified and the possibly-writing marker
         // is recorded, so a launch failure never loses the write-window fact.
@@ -697,12 +713,14 @@ impl FixedPathProfileStore {
             captured,
             activated,
             launch,
+            warnings,
         })
     }
 
     /// Record whether the app may still be writing (WRP-06): `true` opens
-    /// the write window, `false` confirms the app stopped.
-    pub fn mark_app_writes(&self, may_write: bool) -> Result<ActiveIdentity> {
+    /// the write window, `false` confirms the app stopped. The warnings are
+    /// those of the identity write.
+    pub fn mark_app_writes(&self, may_write: bool) -> Result<(ActiveIdentity, Vec<String>)> {
         let mut identity = self
             .active_identity()?
             .ok_or_else(|| CoreError::Validation {
@@ -714,14 +732,14 @@ impl FixedPathProfileStore {
             field: "active_identity".to_owned(),
             reason: format!("cannot serialize active identity: {e}"),
         })?;
-        commit_file(
+        let report = commit_file(
             "active-identity-mark",
             &self.active_path(),
             &bytes,
             DocumentKind::StrictJson,
         )
         .map_err(CoreError::Config)?;
-        Ok(identity)
+        Ok((identity, report.warnings))
     }
 
     fn reconcile_external_edit(
@@ -730,6 +748,7 @@ impl FixedPathProfileStore {
         fixed_path: &Path,
         choice: &ReconcileChoice,
         current: Option<&[u8]>,
+        warnings: &mut Vec<String>,
     ) -> Result<Option<ProfileSummary>> {
         let Some(current) = current else {
             return Ok(None);
@@ -756,11 +775,10 @@ impl FixedPathProfileStore {
                         ),
                     });
                 }
-                Ok(Some(self.write_profile(
-                    capture_name,
-                    fixed_path,
-                    current,
-                )?))
+                let (captured, captured_warnings) =
+                    self.write_profile(capture_name, fixed_path, current)?;
+                warnings.extend(captured_warnings);
+                Ok(Some(captured))
             }
             ReconcileChoice::Discard => Ok(None),
         }
@@ -818,7 +836,7 @@ mod tests {
         let fx = Fixture::new("act-swap");
         let opts = ActivationOptions::default();
 
-        let p1 = fx
+        let (p1, _) = fx
             .store
             .save_active_profile(&Fixture::name("p1"), &fx.fixed_path)
             .unwrap();
@@ -1281,6 +1299,116 @@ mod tests {
         );
     }
 
+    /// Swapping a key onto a fixed path others can read is reported; a
+    /// private file, a fresh store copy and the identity record are not.
+    #[cfg(unix)]
+    #[test]
+    fn activation_warns_when_a_key_lands_in_a_readable_fixed_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = Fixture::new("act-exposed");
+        let opts = ActivationOptions::default();
+        fs::write(&fx.fixed_path, br#"{"api_key":"sk-act-never-leak"}"#).unwrap();
+        fs::set_permissions(&fx.fixed_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (_summary, saved) = fx
+            .store
+            .save_active_profile(&Fixture::name("p1"), &fx.fixed_path)
+            .unwrap();
+        assert!(
+            saved.is_empty(),
+            "a stored copy is created private: {saved:?}"
+        );
+
+        let out = fx
+            .store
+            .activate_profile(
+                &Fixture::name("p1"),
+                &fx.fixed_path,
+                &ReconcileChoice::Abort,
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        let warning = &out.warnings[0];
+        assert!(
+            warning.contains(&fx.fixed_path.display().to_string()) && warning.contains("644"),
+            "{warning}"
+        );
+        assert!(!warning.contains("sk-act-never-leak"), "{warning}");
+        let mode = fs::metadata(&fx.fixed_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "the swap keeps the file's own mode and warns");
+
+        fs::set_permissions(&fx.fixed_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let quiet = fx
+            .store
+            .activate_profile(
+                &Fixture::name("p1"),
+                &fx.fixed_path,
+                &ReconcileChoice::Abort,
+                &opts,
+            )
+            .unwrap();
+        assert!(quiet.warnings.is_empty(), "{:?}", quiet.warnings);
+
+        let (_identity, marked) = fx.store.mark_app_writes(false).unwrap();
+        assert!(marked.is_empty(), "{marked:?}");
+    }
+
+    /// A profile written over a store file others can read is reported, when
+    /// saved from the fixed path or captured from an external edit.
+    #[cfg(unix)]
+    #[test]
+    fn profile_writes_warn_when_the_stored_copy_is_readable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = Fixture::new("act-store-exposed");
+        let opts = ActivationOptions::default();
+        let (p1, p2) = (Fixture::name("p1"), Fixture::name("p2"));
+        for name in [&p1, &p2] {
+            fx.store.save_active_profile(name, &fx.fixed_path).unwrap();
+        }
+        fx.store
+            .activate_profile(&p2, &fx.fixed_path, &ReconcileChoice::Abort, &opts)
+            .unwrap();
+        let stored = fx
+            .store
+            .harness_dir()
+            .join(format!("p1{PROFILE_CONTENT_SUFFIX}"));
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&fx.fixed_path, br#"{"api_key":"sk-store-never-leak"}"#).unwrap();
+        let reported = |warnings: &[String]| {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains(&stored.display().to_string()) && warnings[0].contains("644"),
+                "{}",
+                warnings[0]
+            );
+            assert!(
+                !warnings[0].contains("sk-store-never-leak"),
+                "{}",
+                warnings[0]
+            );
+        };
+
+        let (_summary, warnings) = fx.store.save_active_profile(&p1, &fx.fixed_path).unwrap();
+        reported(&warnings);
+
+        // The fixed path differs from the active identity, so capturing the
+        // edit stores it over the readable copy of p1.
+        let out = fx
+            .store
+            .activate_profile(
+                &p2,
+                &fx.fixed_path,
+                &ReconcileChoice::CaptureAsProfile(p1),
+                &opts,
+            )
+            .unwrap();
+        assert!(out.captured.is_some(), "the edit was captured");
+        reported(&out.warnings);
+    }
+
     #[test]
     fn journaled_activation_leaves_no_journal_residue_on_success() {
         let fx = Fixture::new("act-journal");
@@ -1435,7 +1563,7 @@ mod tests {
             other => panic!("expected AppMayStillWrite, got {other:?}"),
         }
 
-        let cleared = fx.store.mark_app_writes(false).unwrap();
+        let (cleared, _) = fx.store.mark_app_writes(false).unwrap();
         assert!(!cleared.app_may_write);
         let third = fx
             .store

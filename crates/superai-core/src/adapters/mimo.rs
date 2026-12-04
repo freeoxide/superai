@@ -45,6 +45,15 @@ pub const OWNED_SELECTORS: &[&str] = &[
     "permission",
 ];
 
+// The wrapper sets MIMOCODE_HOME to the instance root, and MiMo Code reads
+// `<MIMOCODE_HOME>/config/` and `/data/`, so each id carries its directory.
+const CONFIG_SURFACE: &str = "config/mimocode.jsonc";
+const CONFIG_JSON_SURFACE: &str = "config/mimocode.json";
+const TUI_SURFACE: &str = "config/tui.json";
+const AUTH_SURFACE: &str = "data/auth.json";
+const MCP_AUTH_SURFACE: &str = "data/mcp-auth.json";
+const PLUGINS_SURFACE: &str = "config/plugins";
+
 /// Concrete adapter for `MiMo` Code.
 #[derive(Debug, Clone)]
 pub struct MimoAdapter {
@@ -232,7 +241,7 @@ impl Adapter for MimoAdapter {
             "~/.config/mimocode/mimocode.jsonc",
         );
         let mut mimocode_surface = ConfigSurface::new(
-            "mimocode.jsonc",
+            CONFIG_SURFACE,
             mimocode_resolver,
             DocumentKind::Jsonc,
             ConfigScope::User,
@@ -252,7 +261,7 @@ impl Adapter for MimoAdapter {
             "~/.config/mimocode/mimocode.json",
         );
         let mut mimocode_json = ConfigSurface::new(
-            "mimocode.json",
+            CONFIG_JSON_SURFACE,
             mimocode_json_resolver,
             DocumentKind::Json,
             ConfigScope::User,
@@ -282,7 +291,7 @@ impl Adapter for MimoAdapter {
             "~/.config/mimocode/tui.json",
         );
         let mut tui = ConfigSurface::new(
-            "tui.json",
+            TUI_SURFACE,
             tui_resolver,
             DocumentKind::Json,
             ConfigScope::User,
@@ -299,7 +308,7 @@ impl Adapter for MimoAdapter {
             "~/.local/share/mimocode/auth.json",
         );
         let mut auth = ConfigSurface::new(
-            "auth.json",
+            AUTH_SURFACE,
             auth_resolver,
             DocumentKind::Json,
             ConfigScope::User,
@@ -317,7 +326,7 @@ impl Adapter for MimoAdapter {
             "~/.local/share/mimocode/mcp-auth.json",
         );
         let mut mcp_auth = ConfigSurface::new(
-            "mcp-auth.json",
+            MCP_AUTH_SURFACE,
             mcp_auth_resolver,
             DocumentKind::Json,
             ConfigScope::User,
@@ -363,7 +372,7 @@ impl Adapter for MimoAdapter {
             "~/.config/mimocode/plugins/<name>",
         );
         let mut plugins = ConfigSurface::new(
-            "plugins",
+            PLUGINS_SURFACE,
             plugins_resolver,
             DocumentKind::Opaque,
             ConfigScope::User,
@@ -435,10 +444,18 @@ impl Adapter for MimoAdapter {
         super::skill_modes_link_first()
     }
 
+    fn provider_shape(&self) -> Option<crate::adapter::ProviderShape> {
+        Some(crate::adapter::ProviderShape::OpenCodeProviderMap)
+    }
+
+    fn documents_provider_models(&self) -> bool {
+        true
+    }
+
     /// `mcp` record (Local/Remote/disabled) inside mimocode.jsonc.
     fn mcp_decl(&self) -> Option<crate::adapter::McpAdapterDecl> {
         Some(crate::adapter::McpAdapterDecl::new(
-            "mimocode.jsonc",
+            CONFIG_SURFACE,
             "mcp",
             DocumentKind::Jsonc,
             ConfigScope::User,
@@ -463,7 +480,10 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
-    use super::{CONFIG_ENV_VAR, HARNESS_ID_STR, MimoAdapter, OWNED_SELECTORS};
+    use super::{
+        CONFIG_ENV_VAR, CONFIG_JSON_SURFACE, CONFIG_SURFACE, HARNESS_ID_STR, MimoAdapter,
+        OWNED_SELECTORS,
+    };
     use crate::adapter::{Adapter, ConfigScope, DocumentKind, SurfaceOwnership};
     use crate::error::CoreError;
     use crate::ids::{HarnessId, InstanceId, InstanceName};
@@ -557,8 +577,8 @@ mod tests {
         assert!(surfaces.len() >= 5);
         let primary = surfaces
             .iter()
-            .find(|s| s.id == "mimocode.jsonc")
-            .expect("mimocode.jsonc surface must exist");
+            .find(|s| s.id == CONFIG_SURFACE)
+            .expect("the mimocode.jsonc surface must exist");
         assert_eq!(primary.kind, DocumentKind::Jsonc);
         assert_eq!(primary.ownership, SurfaceOwnership::UserEditable);
         assert_eq!(primary.scope, ConfigScope::User);
@@ -578,8 +598,8 @@ mod tests {
 
         let second = surfaces
             .iter()
-            .find(|s| s.id == "mimocode.json")
-            .expect("mimocode.json");
+            .find(|s| s.id == CONFIG_JSON_SURFACE)
+            .expect("the mimocode.json surface");
         assert_eq!(second.kind, DocumentKind::Json);
     }
 
@@ -615,7 +635,7 @@ mod tests {
                 "exclusions must contain {pat}"
             );
         }
-        assert!(!exclusions.contains(&"mimocode.jsonc".to_owned()));
+        assert!(!exclusions.contains(&CONFIG_SURFACE.to_owned()));
     }
 
     #[test]
@@ -623,10 +643,62 @@ mod tests {
         let a = adapter();
         let exclusions = a.plan_mirror_exclusions();
         let is_excluded = |file: &str| crate::adapters::exclusion_matches(&exclusions, file);
-        assert!(!is_excluded("mimocode.jsonc"));
+        assert!(!is_excluded(CONFIG_SURFACE));
         assert!(is_excluded("sessions/abc.jsonl") || is_excluded("sessions/abc.yaml"));
         assert!(is_excluded("cache/data") || is_excluded("cache/file"));
         assert!(is_excluded("logs/app.log"));
+    }
+
+    /// Each surface sits where its own resolver says under the wrapper's
+    /// `MIMOCODE_HOME`, and the MCP dest is the main config.
+    #[test]
+    fn wrapper_and_surfaces_agree_on_where_mimo_reads() {
+        let a = adapter();
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".mimo-work"));
+        let home = a
+            .plan_wrapper(&inst)
+            .unwrap()
+            .env_vars
+            .into_iter()
+            .find(|(name, _)| name == CONFIG_ENV_VAR)
+            .map(|(_, value)| PathBuf::from(value))
+            .unwrap();
+        assert_eq!(home, inst.config_root.as_path());
+        let root = inst.config_root.as_path();
+        let surfaces = a.config_surfaces();
+        for surface in surfaces
+            .iter()
+            .filter(|surface| surface.path_resolver.linux.is_some())
+        {
+            let hint = surface.path_resolver.linux.as_deref().unwrap();
+            let reads = PathBuf::from(
+                hint.replace(&format!("${CONFIG_ENV_VAR}"), &home.display().to_string()),
+            );
+            let at = root.join(&surface.id);
+            if matches!(
+                surface.kind,
+                DocumentKind::Opaque | DocumentKind::TextFragment
+            ) {
+                // Directory surfaces: their resolvers name a file inside.
+                assert!(
+                    reads.starts_with(&at),
+                    "{}: {}",
+                    surface.id,
+                    reads.display()
+                );
+            } else {
+                assert_eq!(at, reads, "{}", surface.id);
+            }
+        }
+        let reads = home.join("config").join("mimocode.jsonc");
+        assert!(
+            surfaces
+                .iter()
+                .any(|surface| root.join(&surface.id) == reads),
+            "a surface addresses the file MiMo reads"
+        );
+        let decl = a.mcp_decl().unwrap();
+        assert_eq!(root.join(&decl.dest_file), reads);
     }
 
     #[test]
@@ -722,7 +794,7 @@ mod tests {
     fn path_resolution_resolver_fallbacks() {
         let a = adapter();
         let surfaces = a.config_surfaces();
-        let primary = surfaces.iter().find(|s| s.id == "mimocode.jsonc").unwrap();
+        let primary = surfaces.iter().find(|s| s.id == CONFIG_SURFACE).unwrap();
         assert_eq!(
             primary.path_resolver.fallback,
             "~/.config/mimocode/mimocode.jsonc"

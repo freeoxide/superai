@@ -1,0 +1,6 @@
+{
+  "access_token": "gemini-access-token-sentinel-fake",
+  "refresh_token": "gemini-refresh-token-sentinel-fake",
+  "expiry_date": 1760378400000,
+  "project": "gemini-project-fixture"
+}

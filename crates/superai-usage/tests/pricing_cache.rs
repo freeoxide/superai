@@ -1,11 +1,12 @@
 //! Pricing-cache tests (USG-05): TTL, atomic writes, unknown-model
 //! cooldown, plausibility gate, bounded fetch, cache-root isolation.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     // Lib deps that ride along as externs of this target without being
     // referenced directly.
@@ -17,20 +18,8 @@ mod tests {
     use thiserror as _;
     use ureq as _;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-usage-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("usage", tag)
     }
 
     fn ts_utc(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> Timestamp {
@@ -47,7 +36,7 @@ mod tests {
     };
 
     const PLAUSIBLE_CATALOG: &str = r#"{
-  "anthropic": { "models": { "claude-sonnet-4-5": { "cost": { "input": 3, "output": 15 } } } },
+  "anthropic": { "models": { "claude-sonnet-4-5": { "cost": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75, "tiers": [{ "input": 6, "output": 22.5, "tier": { "type": "context", "size": 200000 } }] } } } },
   "openai": { "models": { "gpt-5.1": { "cost": { "input": 1.25, "output": 10 } } } }
 }"#;
 
@@ -137,6 +126,13 @@ mod tests {
             .unwrap_or_else(|| panic!("cache must load right after store"));
         assert_eq!(loaded.fetched_at, fetched_at);
         assert_eq!(loaded.rates, sample_table());
+        let sonnet = loaded
+            .rates
+            .lookup("anthropic", "claude-sonnet-4-5")
+            .unwrap_or_else(|| panic!("sonnet missing after reload"));
+        assert_eq!(sonnet.tiers.len(), 1);
+        assert_eq!(sonnet.tiers[0].above, 200_000);
+        assert_eq!(sonnet.tiers[0].rates.input.to_string(), "6");
         drop(fs::remove_dir_all(&dir));
     }
 
@@ -179,7 +175,27 @@ mod tests {
 
         fs::write(
             cache.path(),
-            r#"{"schema_version": 99, "fetched_at": "2026-10-13T00:00:00Z", "rates": {}}"#,
+            r#"{"schema_version": 2, "fetched_at": "2026-10-13T00:00:00Z", "rates": {"providers": {}}}"#,
+        )
+        .unwrap();
+        assert!(
+            cache.load().is_some(),
+            "baseline schema 2 fixture must deserialize so version checks below are not vacuous"
+        );
+
+        fs::write(
+            cache.path(),
+            r#"{"schema_version": 1, "fetched_at": "2026-10-13T00:00:00Z", "rates": {"providers": {}}}"#,
+        )
+        .unwrap();
+        assert!(
+            cache.load().is_none(),
+            "schema 1 caches predate tiers and must read as missing"
+        );
+
+        fs::write(
+            cache.path(),
+            r#"{"schema_version": 99, "fetched_at": "2026-10-13T00:00:00Z", "rates": {"providers": {}}}"#,
         )
         .unwrap();
         assert!(cache.load().is_none());

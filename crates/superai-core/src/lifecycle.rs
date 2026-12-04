@@ -23,10 +23,10 @@ use crate::error::{CoreError, Result};
 use crate::ids::{HarnessId, InstanceId, InstanceName, OperationId, ProviderId};
 use crate::instance::{Instance, TemplateRef, WrapperRef};
 use crate::operation::{
-    ActionKind, AuthStep, BackupPlan, CompletedAction, Conflict, Limitation, OperationKind,
-    OperationPreview, OperationResult, PlannedAction, Precondition, PreconditionKind, RedactedDiff,
-    RequestedTarget, ResolvedResource, RollbackPlan, RollbackStatus, RollbackStep,
-    VerificationKind, VerificationResult, Warning,
+    ActionKind, AuthStep, BackupPlan, BackupRecord, CompletedAction, Conflict, Limitation,
+    OperationKind, OperationPreview, OperationResult, PlannedAction, Precondition,
+    PreconditionKind, RedactedDiff, RequestedTarget, ResolvedResource, RollbackPlan,
+    RollbackStatus, RollbackStep, VerificationKind, VerificationResult, Warning,
 };
 use crate::paths::{AbsolutePath, WrapperPath};
 use crate::registry::{Registry, now_iso8601};
@@ -224,8 +224,8 @@ pub struct MirrorEntry {
     pub kind: MirrorKind,
     /// Human-readable reason for include/exclude.
     pub reason: String,
-    /// Unix permission bits observed on the source at plan time; applied to
-    /// the copy so modes survive the mirror (INS-03 "preserve modes").
+    /// Unix permission bits observed on the source at plan time, a link's from
+    /// the file it points at; the copy keeps their read, write and execute part.
     pub mode: Option<u32>,
 }
 
@@ -420,9 +420,9 @@ fn observed_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::symlink_metadata(path)
-            .ok()
-            .map(|m| m.permissions().mode())
+        // A link is copied as the file it points at, so the copy takes that
+        // file's bits, never the link's own.
+        std::fs::metadata(path).ok().map(|m| m.permissions().mode())
     }
     #[cfg(not(unix))]
     {
@@ -1549,6 +1549,32 @@ fn parse_df_available_bytes(stdout: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
+/// The conflicts a planned provider raises against the catalog under `home`: one that will
+/// not load blocks every provider, so it is named apart from an id the catalog does not hold.
+fn provider_catalog_conflicts(provider_id: &ProviderId, home: Option<&Path>) -> Vec<Conflict> {
+    let catalog = crate::provider::load_all_providers(home);
+    let known = catalog.as_ref().is_ok_and(|providers| {
+        providers
+            .iter()
+            .any(|p| p.id.as_str().eq_ignore_ascii_case(provider_id.as_str()))
+    });
+    if let Err(e) = catalog {
+        return vec![Conflict {
+            code: "provider_catalog_unavailable".to_owned(),
+            message: format!("cannot load the provider catalog: {e}"),
+            paths: vec![],
+        }];
+    }
+    if known {
+        return Vec::new();
+    }
+    vec![Conflict {
+        code: "provider_unknown".to_owned(),
+        message: format!("planned provider {provider_id} is not in the provider catalog"),
+        paths: vec![],
+    }]
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single orchestration flow: plan, snapshot, execute, verify read linearly"
@@ -1601,14 +1627,16 @@ fn preflight_create(
             }
         }
         // WRP-03: destination checks run through the real resolver (PATH
-        // collisions, case folding, registry collisions, unowned-file refusal).
+        // collisions, case folding, registry collisions, unowned-file refusal)
+        // and refuse a directory other users can write to.
         let bin_dir = wrapper_path
             .as_path()
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        if let Err(e) =
+        let destination =
             wrapper_helper::resolve_wrapper_destination(&bin_dir, &request.name, registry)
-        {
+                .and_then(|_| wrapper_helper::check_wrapper_dir(&bin_dir));
+        if let Err(e) = destination {
             conflicts.push(Conflict {
                 code: "wrapper_destination".to_owned(),
                 message: format!("wrapper destination {wp_str} rejected: {e}"),
@@ -1929,20 +1957,12 @@ fn preflight_create(
     }
 
     // Provider input validity (INS-02): a planned provider must exist in the
-    // bundled catalog; an unknown id blocks, never a silent pass.
+    // provider catalog; an unknown id blocks, never a silent pass.
     if let Some(provider_id) = &request.provider {
-        let known = crate::provider::load_bundled_providers().is_ok_and(|providers| {
-            providers
-                .iter()
-                .any(|p| p.id.as_str().eq_ignore_ascii_case(provider_id.as_str()))
-        });
-        if !known {
-            conflicts.push(Conflict {
-                code: "provider_unknown".to_owned(),
-                message: format!("planned provider {provider_id} is not in the provider catalog"),
-                paths: vec![],
-            });
-        }
+        conflicts.extend(provider_catalog_conflicts(
+            provider_id,
+            home_dir().as_deref(),
+        ));
     }
 
     // INS-02/WRP-07: an explicitly chosen daemon port must be free now; a
@@ -2584,22 +2604,6 @@ fn wrapper_plan_for(instance: &Instance, adapter: &dyn Adapter) -> WrapperPlan {
     })
 }
 
-// Best-effort: a chmod failure never fails the create after bytes landed.
-fn apply_observed_mode(path: &Path, mode: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        use std::os::unix::fs::PermissionsExt as _;
-        let permissions = std::fs::Permissions::from_mode(mode);
-        if let Err(e) = std::fs::set_permissions(path, permissions) {
-            eprintln!("superai-core: chmod failed for {}: {e}", path.display());
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-    }
-}
-
 // Failure-path cleanup: the operation is already failing, so a cleanup error
 // goes to stderr instead of masking the real one.
 fn cleanup_logged<E: std::fmt::Display>(
@@ -2771,6 +2775,14 @@ pub fn create_mirrored(
         &mirror_plan,
     )?;
 
+    // Left to the transaction, a missing launcher directory would be created
+    // with whatever the umask allows; it is created at most 0755 and checked.
+    if let Some(wrapper_path) = &request.wrapper
+        && let Some(wrapper_dir) = wrapper_path.as_path().parent()
+    {
+        wrapper_helper::ensure_wrapper_dir(wrapper_dir)?;
+    }
+
     let op_id_str = crate::registry::unique_operation_string("op");
     let tx_op_id = superai_config::transaction::OperationId::new(&op_id_str).map_err(|e| {
         CoreError::Validation {
@@ -2784,6 +2796,21 @@ pub fn create_mirrored(
     })?;
 
     let mut transaction = Transaction::new(tx_op_id, steps);
+    // INS-03: each copy is staged at its source's mode, so the mode survives
+    // the mirror and the boundary audits the copy at the mode it keeps.
+    for entry in mirror_plan
+        .copied
+        .iter()
+        .chain(mirror_plan.transformed.iter())
+    {
+        if let Some(mode) = entry.mode {
+            transaction = transaction.with_write_mode(&entry.target, mode);
+        }
+    }
+    // Run by name, the launcher is staged executable and no wider.
+    if let Some(wrapper_path) = &request.wrapper {
+        transaction = transaction.with_write_mode(wrapper_path.as_path(), 0o755);
+    }
     let outcome = transaction.execute().map_err(CoreError::Config)?;
 
     if !outcome.success {
@@ -2920,16 +2947,6 @@ pub fn create_mirrored(
         });
     }
 
-    // INS-03: the plan's observed source modes are re-applied so permission
-    // bits survive the mirror.
-    for entry in mirror_plan
-        .copied
-        .iter()
-        .chain(mirror_plan.transformed.iter())
-    {
-        apply_observed_mode(&entry.target, entry.mode);
-    }
-
     // Registry record last, behind a fresh collision re-check.
     let mut fresh_registry = Registry::load(registry_path)?;
     if fresh_registry
@@ -2972,6 +2989,13 @@ pub fn create_mirrored(
         },
     ];
 
+    let mut diagnostics = vec![format!(
+        "mirrored {} -> {}",
+        source_root.display(),
+        target_root.display()
+    )];
+    diagnostics.extend(transaction.warnings().iter().cloned());
+
     Ok(OperationResult {
         id: op_id,
         kind: OperationKind::MirrorInstance,
@@ -2986,11 +3010,7 @@ pub fn create_mirrored(
         backups: Vec::new(),
         verification,
         rollback_status: RollbackStatus::NotNeeded,
-        diagnostics_redacted: vec![format!(
-            "mirrored {} -> {}",
-            source_root.display(),
-            target_root.display()
-        )],
+        diagnostics_redacted: diagnostics,
         success: true,
     })
 }
@@ -3337,12 +3357,24 @@ pub enum ReconfigureAction {
         /// Model id or alias to make the default.
         model: String,
     },
+    /// Write a provider's model list into its entry, where the harness
+    /// documents one: each model by name and token limits, nothing removed.
+    SyncProviderModels {
+        /// Provider whose models to list (its entry must already be there).
+        provider: ProviderId,
+    },
     /// Remove a provider's owned entries; dangling defaults are caught.
     RemoveProvider {
         /// Provider to remove.
         provider: ProviderId,
         /// Provider to reassign dangling defaults to, if any.
         reassign_to: Option<ProviderId>,
+    },
+    /// Put back what a provider's recorded writes replaced, from the
+    /// backups that hold it; no provider definition is needed.
+    UnwireProvider {
+        /// Provider whose writes to undo.
+        provider: ProviderId,
     },
     /// Re-apply a template's settings mutation to the instance target only
     /// (foreign keys preserved; JSONC content refused, never stripped).
@@ -3384,11 +3416,14 @@ impl ReconfigureRequest {
     }
 }
 
-fn resolve_bundled_provider(
+/// Resolve a provider id against the catalog: the bundled definitions and
+/// those stored under `home`, read fresh.
+fn resolve_catalog_provider(
     provider_id: &ProviderId,
+    home: Option<&Path>,
 ) -> Result<crate::provider::ProviderDefinition> {
     let providers =
-        crate::provider::load_bundled_providers().map_err(|e| CoreError::Validation {
+        crate::provider::load_all_providers(home).map_err(|e| CoreError::Validation {
             field: "provider".to_owned(),
             reason: format!("cannot load provider catalog: {e}"),
         })?;
@@ -3401,24 +3436,28 @@ fn resolve_bundled_provider(
         })
 }
 
+/// The definitions a provider action needs: the one it names, and the one a
+/// removal hands dangling defaults to. `home` scopes the stored definitions.
 fn resolve_action_providers(
     action: &ReconfigureAction,
+    home: Option<&Path>,
 ) -> Result<(
     crate::provider::ProviderDefinition,
     Option<crate::provider::ProviderDefinition>,
 )> {
     match action {
         ReconfigureAction::ApplyProvider { provider }
-        | ReconfigureAction::SwitchDefaultModel { provider, .. } => {
-            Ok((resolve_bundled_provider(provider)?, None))
+        | ReconfigureAction::SwitchDefaultModel { provider, .. }
+        | ReconfigureAction::SyncProviderModels { provider } => {
+            Ok((resolve_catalog_provider(provider, home)?, None))
         }
         ReconfigureAction::RemoveProvider {
             provider,
             reassign_to,
         } => Ok((
-            resolve_bundled_provider(provider)?,
+            resolve_catalog_provider(provider, home)?,
             match reassign_to {
-                Some(id) => Some(resolve_bundled_provider(id)?),
+                Some(id) => Some(resolve_catalog_provider(id, home)?),
                 None => None,
             },
         )),
@@ -3444,6 +3483,9 @@ fn provider_change_with<'a>(
                 model,
             })
         }
+        ReconfigureAction::SyncProviderModels { .. } => {
+            Ok(crate::provider_render::ProviderChange::SyncModelList { provider: primary })
+        }
         ReconfigureAction::RemoveProvider { provider, .. } => {
             Ok(crate::provider_render::ProviderChange::RemoveProvider {
                 provider_id: provider,
@@ -3455,6 +3497,41 @@ fn provider_change_with<'a>(
             reason: "not a provider action".to_owned(),
         }),
     }
+}
+
+/// Whether the action goes through the provider commit, and so rewrites the
+/// write record under the instance root.
+fn is_provider_action(action: &ReconfigureAction) -> bool {
+    matches!(
+        action,
+        ReconfigureAction::ApplyProvider { .. }
+            | ReconfigureAction::SwitchDefaultModel { .. }
+            | ReconfigureAction::SyncProviderModels { .. }
+            | ReconfigureAction::RemoveProvider { .. }
+            | ReconfigureAction::UnwireProvider { .. }
+    )
+}
+
+/// Commit a provider action. An unwire needs no provider definition, so it
+/// skips the catalog the other four resolve through, under `home`.
+fn commit_provider_action(
+    instance: &Instance,
+    adapter: &dyn Adapter,
+    action: &ReconfigureAction,
+    home: Option<&Path>,
+    journal_root: Option<&Path>,
+) -> Result<crate::provider_render::ProviderChangeOutcome> {
+    let options = crate::provider_render::ProviderChangeOptions {
+        journal_root: journal_root.map(PathBuf::from),
+    };
+    if let ReconfigureAction::UnwireProvider { provider } = action {
+        return crate::provider_render::commit_unwire_provider(
+            instance, adapter, provider, &options,
+        );
+    }
+    let (primary, reassign) = resolve_action_providers(action, home)?;
+    let change = provider_change_with(action, &primary, reassign.as_ref())?;
+    crate::provider_render::commit_provider_change(instance, adapter, &change, &options)
 }
 
 pub(crate) fn redacted_line_diff(old: &str, new: &str, max_lines: usize) -> String {
@@ -3544,7 +3621,7 @@ pub fn preview_reconfigure(
     preview_reconfigure_with_home(registry, name, adapter, request, home_dir().as_deref())
 }
 
-/// [`preview_reconfigure`] with an explicit home scope, so plugin/skills
+/// [`preview_reconfigure`] with an explicit home scope, so plugin, skills and stored provider
 /// resolution (and tests) stay hermetic. Read-only regardless.
 #[expect(
     clippy::too_many_lines,
@@ -3580,6 +3657,7 @@ pub fn preview_reconfigure_with_home(
     }];
 
     let mut diffs: Vec<RedactedDiff> = Vec::new();
+    let mut backups: Vec<BackupPlan> = Vec::new();
     let mut preconditions: Vec<Precondition> = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut warnings: Vec<Warning> = Vec::new();
@@ -3612,21 +3690,41 @@ pub fn preview_reconfigure_with_home(
         match action {
             ReconfigureAction::ApplyProvider { .. }
             | ReconfigureAction::SwitchDefaultModel { .. }
-            | ReconfigureAction::RemoveProvider { .. } => {
-                match resolve_action_providers(action).and_then(|(primary, reassign)| {
-                    let change = provider_change_with(action, &primary, reassign.as_ref())?;
-                    Ok(crate::provider_render::preview_provider_change(
-                        instance, adapter, &change,
-                    ))
-                }) {
+            | ReconfigureAction::SyncProviderModels { .. }
+            | ReconfigureAction::RemoveProvider { .. }
+            | ReconfigureAction::UnwireProvider { .. } => {
+                let unwire = matches!(action, ReconfigureAction::UnwireProvider { .. });
+                let planned = match action {
+                    ReconfigureAction::UnwireProvider { provider } => {
+                        Ok(crate::provider_render::preview_unwire_provider(
+                            instance, adapter, provider,
+                        ))
+                    }
+                    _ => resolve_action_providers(action, home).and_then(|(primary, reassign)| {
+                        let change = provider_change_with(action, &primary, reassign.as_ref())?;
+                        Ok(crate::provider_render::preview_provider_change(
+                            instance, adapter, &change,
+                        ))
+                    }),
+                };
+                match planned {
                     Ok(preview) => {
                         if !preview.supported {
+                            let reason = preview.unsupported_reason.unwrap_or_default();
+                            let (code, message) = if unwire {
+                                (
+                                    "provider_unwire_refused",
+                                    format!("provider unwire refused: {reason}"),
+                                )
+                            } else {
+                                (
+                                    "provider_unsupported",
+                                    format!("harness refuses the provider change: {reason}"),
+                                )
+                            };
                             conflicts.push(Conflict {
-                                code: "provider_unsupported".to_owned(),
-                                message: format!(
-                                    "harness cannot express the provider change: {}",
-                                    preview.unsupported_reason.unwrap_or_default()
-                                ),
+                                code: code.to_owned(),
+                                message,
                                 paths: vec![],
                             });
                             continue;
@@ -3638,24 +3736,30 @@ pub fn preview_reconfigure_with_home(
                                 path: None,
                             });
                         }
+                        backups.extend(preview.backups.iter().cloned());
                         diffs.push(RedactedDiff {
                             path: AbsolutePath::from_path(&preview.path)
                                 .unwrap_or_else(|_| instance.config_root.clone()),
                             surface: preview.surface_id.clone(),
                             lexical_redacted: preview.edits.join("\n"),
                             semantic_redacted: format!(
-                                "provider mutation on {} (foreign keys preserved)",
+                                "provider {} on {} (foreign keys preserved)",
+                                if unwire { "unwire" } else { "mutation" },
                                 preview.surface_id
                             ),
-                            redacted_fields: vec!["api_key".to_owned()],
+                            redacted_fields: preview.redacted_fields,
                         });
                         actions.push(PlannedAction {
                             order,
                             kind: ActionKind::WriteFile,
                             target: AbsolutePath::from_path(&preview.path)
                                 .unwrap_or_else(|_| instance.config_root.clone()),
-                            description: "apply provider mutation via provider rendering"
-                                .to_owned(),
+                            description: if unwire {
+                                "put back what the provider change replaced"
+                            } else {
+                                "apply provider mutation via provider rendering"
+                            }
+                            .to_owned(),
                             requires_backup: true,
                         });
                     }
@@ -3945,7 +4049,7 @@ pub fn preview_reconfigure_with_home(
         preconditions,
         actions,
         diffs,
-        backups: Vec::new(),
+        backups,
         warnings,
         conflicts,
         limitations: Vec::new(),
@@ -3966,7 +4070,7 @@ pub fn reconfigure(
     reconfigure_with_home(registry_path, name, adapter, request, home_dir().as_deref())
 }
 
-/// [`reconfigure`] with an explicit home scope: journal, skills, and plugin
+/// [`reconfigure`] with an explicit home scope: journal, skills, plugin and stored provider
 /// roots resolve under the caller's home (tests stay hermetic).
 #[expect(
     clippy::too_many_lines,
@@ -4012,6 +4116,7 @@ pub fn reconfigure_with_home(
         .map(|a| (a.order, a.target.as_path().to_path_buf()))
         .collect();
     let mut reverts: Vec<AppliedRevert> = Vec::new();
+    let mut backups: Vec<BackupRecord> = Vec::new();
 
     for (order, action) in request.actions.iter().enumerate() {
         for target in write_targets
@@ -4020,7 +4125,15 @@ pub fn reconfigure_with_home(
         {
             capture_revert(&target.1, &mut reverts);
         }
-        if let Err(failure) = apply_reconfigure_action(
+        // A provider action rewrites the write record too; a rollback takes
+        // it back with the file, or the two disagree afterwards.
+        if is_provider_action(action) {
+            capture_revert(
+                &crate::provider_writes::record_path(&instance),
+                &mut reverts,
+            );
+        }
+        let committed = apply_reconfigure_action(
             &instance,
             adapter,
             action,
@@ -4029,26 +4142,31 @@ pub fn reconfigure_with_home(
             &mut applied,
             &mut diagnostics,
             &mut verification,
-        ) {
-            // First action failed: nothing applied, the typed error stands; a mid-list
-            // failure rolls the applied actions back.
-            if order == 0 {
-                return Err(failure);
+        );
+        let taken = match committed {
+            Ok(taken) => taken,
+            Err(failure) => {
+                // First action failed: nothing applied unless its error says the
+                // change stands; a mid-list failure rolls the applied actions back.
+                if order == 0 {
+                    return Err(failure);
+                }
+                let (rollback_status, notes) = rollback_applied_reverts(&reverts);
+                diagnostics.push(format!("action {order} failed: {failure}"));
+                diagnostics.extend(notes);
+                return Ok(OperationResult {
+                    id: preview_id,
+                    kind: OperationKind::ReconfigureInstance,
+                    actions_completed: Vec::new(),
+                    backups: Vec::new(),
+                    verification,
+                    rollback_status,
+                    diagnostics_redacted: diagnostics,
+                    success: false,
+                });
             }
-            let (rollback_status, notes) = rollback_applied_reverts(&reverts);
-            diagnostics.push(format!("action {order} failed: {failure}"));
-            diagnostics.extend(notes);
-            return Ok(OperationResult {
-                id: preview_id,
-                kind: OperationKind::ReconfigureInstance,
-                actions_completed: Vec::new(),
-                backups: Vec::new(),
-                verification,
-                rollback_status,
-                diagnostics_redacted: diagnostics,
-                success: false,
-            });
-        }
+        };
+        backups.extend(taken);
     }
 
     // Registry changes only for superai-owned provenance/version facts,
@@ -4076,11 +4194,17 @@ pub fn reconfigure_with_home(
     adapter.validate_instance(updated_instance)?;
 
     // Re-resolve capabilities and health without persisting mirrors (INS-06);
-    // reconfigure never fires a live network probe.
-    let capability_sources = crate::capability_resolver::InstanceCapabilitySources::default();
+    // reconfigure never fires a live network probe, and names a catalog that will not load.
+    let (providers, catalog_unavailable) = match crate::provider::load_all_providers(home) {
+        Ok(providers) => (providers, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+    let capability_sources = crate::capability_resolver::InstanceCapabilitySources {
+        providers: &providers,
+        ..crate::capability_resolver::InstanceCapabilitySources::default()
+    };
     let resolved =
         crate::capability_resolver::resolve_for_instance(updated_instance, &capability_sources);
-    let providers = crate::provider::load_bundled_providers().unwrap_or_default();
     let effective =
         crate::provider_render::inspect_effective_provider(updated_instance, adapter, &providers);
     let capability_summary = if resolved.is_empty() {
@@ -4114,6 +4238,9 @@ pub fn reconfigure_with_home(
         Err(e) => format!("effective provider inspection unavailable: {e}"),
     };
     diagnostics.push(format!("reconfigured {name}: {} applied", applied.len()));
+    if let Some(reason) = catalog_unavailable {
+        diagnostics.push(format!("provider catalog unavailable: {reason}"));
+    }
     diagnostics.push(format!("capabilities re-resolved: {capability_summary}"));
     diagnostics.push(format!("health: {health_summary}"));
 
@@ -4131,7 +4258,7 @@ pub fn reconfigure_with_home(
                 elapsed_ms: None,
             })
             .collect(),
-        backups: Vec::new(),
+        backups,
         verification,
         rollback_status: RollbackStatus::NotNeeded,
         diagnostics_redacted: diagnostics,
@@ -4140,7 +4267,7 @@ pub fn reconfigure_with_home(
 }
 
 /// Apply ONE reconfigure action; errors flow to the caller's compensator
-/// in [`reconfigure_with_home`].
+/// in [`reconfigure_with_home`]. The backups it took come back with `Ok`.
 #[expect(
     clippy::too_many_lines,
     reason = "one commit pass over every reconfigure action kind"
@@ -4158,30 +4285,31 @@ fn apply_reconfigure_action(
     applied: &mut Vec<String>,
     diagnostics: &mut Vec<String>,
     verification: &mut Vec<VerificationResult>,
-) -> Result<()> {
+) -> Result<Vec<BackupRecord>> {
     match action {
         ReconfigureAction::ApplyProvider { .. }
         | ReconfigureAction::SwitchDefaultModel { .. }
-        | ReconfigureAction::RemoveProvider { .. } => {
-            let (primary, reassign) = resolve_action_providers(action)?;
-            let change = provider_change_with(action, &primary, reassign.as_ref())?;
-            let options = crate::provider_render::ProviderChangeOptions {
-                journal_root: journal_root.map(PathBuf::from),
-            };
-            let outcome = crate::provider_render::commit_provider_change(
-                instance, adapter, &change, &options,
-            )?;
+        | ReconfigureAction::SyncProviderModels { .. }
+        | ReconfigureAction::RemoveProvider { .. }
+        | ReconfigureAction::UnwireProvider { .. } => {
+            let outcome = commit_provider_action(instance, adapter, action, home, journal_root)?;
             applied.extend(outcome.applied.iter().cloned());
             for warning in &outcome.warnings {
                 diagnostics.push(format!("provider change warning: {warning}"));
             }
+            let done = if matches!(action, ReconfigureAction::UnwireProvider { .. }) {
+                "unwired"
+            } else {
+                "mutated"
+            };
             verification.push(VerificationResult {
                 path: AbsolutePath::from_path(&outcome.path)
                     .unwrap_or_else(|_| instance.config_root.clone()),
                 kind: VerificationKind::Parse,
                 passed: true,
-                message: "provider mutation committed (foreign entries preserved)".to_owned(),
+                message: format!("provider {done} committed (foreign entries preserved)"),
             });
+            return Ok(outcome.backups);
         }
         ReconfigureAction::ReapplyTemplate { template } => {
             let settings_path = instance.config_root.as_path().join("settings.json");
@@ -4228,6 +4356,9 @@ fn apply_reconfigure_action(
                     ),
                 });
             }
+            for warning in tx.warnings() {
+                diagnostics.push(format!("template re-apply warning: {warning}"));
+            }
             let verify_bytes = std::fs::read(&settings_path).map_err(|e| {
                 CoreError::Config(ConfigError::Io {
                     path: settings_path.clone(),
@@ -4262,7 +4393,10 @@ fn apply_reconfigure_action(
                     field: "mcp.server".to_owned(),
                     reason: format!("invalid server id: {e}"),
                 })?;
-            crate::mcp::set_mcp_enabled(&path, &decl, &server_id, *enabled)?;
+            let outcome = crate::mcp::set_mcp_enabled(&path, &decl, &server_id, *enabled)?;
+            for warning in &outcome.warnings {
+                diagnostics.push(format!("mcp warning: {warning}"));
+            }
             applied.push(format!(
                 "mcp server `{server}` {}",
                 if *enabled { "enabled" } else { "disabled" }
@@ -4374,7 +4508,7 @@ fn apply_reconfigure_action(
             }
         }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 struct AppliedRevert {
@@ -4418,7 +4552,12 @@ fn rollback_applied_reverts(reverts: &[AppliedRevert]) -> (RollbackStatus, Vec<S
                     bytes,
                     superai_config::document::DocumentKind::TextFragment,
                 ) {
-                    Ok(_) => notes.push(format!("rolled back {}", revert.path.display())),
+                    Ok(report) => {
+                        notes.push(format!("rolled back {}", revert.path.display()));
+                        for warning in report.warnings {
+                            notes.push(format!("rollback warning: {warning}"));
+                        }
+                    }
                     Err(e) => {
                         failed += 1;
                         notes.push(format!(
@@ -7148,6 +7287,818 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
+    /// legacy-kimi-cli owns the selectors a provider entry needs and declares
+    /// `configure_provider` unsupported; the commit leaves the instance root empty.
+    #[test]
+    fn reconfigure_refuses_a_provider_action_the_harness_declares_unsupported() {
+        let tmp = unique_temp("reconfigure_declared_unsupported");
+        let home = tmp.join("home");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".kimi-work");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        let inst = Instance {
+            id: InstanceId::new("id-reconf-blocked").unwrap(),
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("legacy-kimi-cli").unwrap(),
+            config_root: AbsolutePath::from_path(&root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: None,
+            created_at: now_iso8601(),
+            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+        };
+        registry.insert(inst).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::legacy_kimi::LegacyKimiAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: ProviderId::new("glm").unwrap(),
+        }]);
+
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &request, Some(&home))
+                .unwrap();
+        assert!(
+            preview.actions.is_empty() && preview.diffs.is_empty(),
+            "actions: {:?}, diffs: {:?}",
+            preview.actions,
+            preview.diffs
+        );
+        let conflict = preview
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.code == "provider_unsupported")
+            .expect("the preview reports the declared support");
+        assert!(
+            conflict.message.contains("configure_provider"),
+            "{}",
+            conflict.message
+        );
+
+        match reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)) {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "preview");
+                assert!(reason.contains("provider_unsupported"), "{reason}");
+            }
+            Err(other) => panic!("expected the preview conflict to stop the commit, got {other:?}"),
+            Ok(result) => panic!("the change went through: {:?}", result.diagnostics_redacted),
+        }
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing reaches the instance root"
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// A valid definition as a user might store one, with an anthropic variant for harnesses
+    /// that pin the messages base.
+    const STORED_PROVIDER: &str = r#"{
+  "id": "stored-prov",
+  "display_name": "Stored",
+  "base_url": "http://127.0.0.1:9000/providers/x/v1",
+  "auth_style": "bearer",
+  "protocol": "openai_chat",
+  "auth": {"env_var_names": ["STORED_KEY"]},
+  "model_list": [{"id": "model-a"}],
+  "defaults": {"default_model": "model-a"},
+  "endpoints": [{"name": "anthropic", "base_url": "http://127.0.0.1:9000/providers/x",
+                 "protocols": ["anthropic"]}]
+}"#;
+
+    /// A definition stored under `<home>/.superai/providers` resolves like a
+    /// bundled one, and only under the home it is stored in.
+    #[test]
+    fn reconfigure_resolves_a_stored_provider_under_its_home() {
+        let tmp = unique_temp("reconfigure_stored_provider");
+        let home = tmp.join("home");
+        let root = tmp.join(".claude-stored");
+        std::fs::create_dir_all(&root).unwrap();
+        let providers = crate::provider::user_providers_dir(&home);
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(providers.join("stored.json"), STORED_PROVIDER).unwrap();
+
+        let registry_path = tmp.join("registry.json");
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "claude-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+        let claude = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: ProviderId::new("stored-prov").unwrap(),
+        }]);
+        let loaded = Registry::load(&registry_path).unwrap();
+
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &claude, &request, Some(&elsewhere))
+                .unwrap();
+        let conflict = preview
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.code == "provider_change_failed")
+            .expect("another home does not know the stored provider");
+        assert!(
+            conflict.message.contains("not in the catalog"),
+            "{}",
+            conflict.message
+        );
+
+        let result =
+            reconfigure_with_home(&registry_path, "work", &claude, &request, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            after["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:9000/providers/x"
+        );
+        assert_eq!(after["model"], "model-a");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn reconfigure_provider_diff_hides_a_key_inside_an_entry() {
+        // INS-06: a literal key already inside an entry the change merges
+        // into reaches neither the diff nor the result; the diff names the leaf.
+        let tmp = unique_temp("reconfigure_nested_key");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".opencode-work");
+        std::fs::create_dir_all(&root).unwrap();
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        std::fs::write(
+            root.join("opencode.json"),
+            format!(
+                r#"{{"provider": {{"glm": {{"npm": "@ai-sdk/openai-compatible", "options": {{"apiKey": "{sentinel}"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        let inst = Instance {
+            id: InstanceId::new("id-reconf-nested").unwrap(),
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("opencode").unwrap(),
+            config_root: AbsolutePath::from_path(&root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: None,
+            created_at: now_iso8601(),
+            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+        };
+        registry.insert(inst).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: ProviderId::new("glm").unwrap(),
+        }]);
+
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview = preview_reconfigure(&loaded, "work", &adapter, &request).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        assert!(
+            !format!("{preview:?}").contains(sentinel),
+            "preview leaked the key: {preview:?}"
+        );
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|d| d.surface == "opencode.json")
+            .expect("the provider diff");
+        assert!(
+            diff.redacted_fields
+                .contains(&"provider.glm.options.apiKey".to_owned()),
+            "{diff:?}"
+        );
+
+        let result = reconfigure(&registry_path, "work", &adapter, &request).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        assert!(
+            !format!("{result:?}").contains(sentinel),
+            "result leaked the key: {result:?}"
+        );
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("opencode.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            after["provider"]["glm"]["options"]["apiKey"],
+            "{env:ZHIPUAI_API_KEY}"
+        );
+
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// INS-06: `SyncProviderModels` writes a provider's models into the entry
+    /// an earlier `ApplyProvider` left on an `OpenCode` instance, through the
+    /// same preview and commit; with no entry to list them under, the commit
+    /// refuses and the file stays as it was.
+    #[test]
+    fn reconfigure_lists_a_providers_models_in_its_entry() {
+        let tmp = unique_temp("reconfigure_model_list");
+        let original = r#"{"theme": "tokyonight"}"#;
+        let (registry_path, home, config) = opencode_work(&tmp, original);
+
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let glm = ProviderId::new("glm").unwrap();
+        let sync = ReconfigureRequest::new(vec![ReconfigureAction::SyncProviderModels {
+            provider: glm.clone(),
+        }]);
+
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &sync, Some(&home)).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("apply the provider first")),
+            "{:?}",
+            preview.warnings
+        );
+        match reconfigure_with_home(&registry_path, "work", &adapter, &sync, Some(&home)) {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "provider");
+                assert!(reason.contains("apply the provider first"), "{reason}");
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        assert_eq!(
+            std::fs::read_dir(config.parent().unwrap()).unwrap().count(),
+            1,
+            "a refused sync leaves no backup behind"
+        );
+
+        let apply =
+            ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider { provider: glm }]);
+        reconfigure_with_home(&registry_path, "work", &adapter, &apply, Some(&home)).unwrap();
+        assert!(
+            !std::fs::read_to_string(&config)
+                .unwrap()
+                .contains("\"models\""),
+            "applying a provider lists no models"
+        );
+
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &sync, Some(&home)).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|diff| diff.surface == "opencode.json")
+            .expect("the provider diff");
+        assert!(
+            diff.lexical_redacted
+                .contains("provider.glm.models.glm-4.5.limit.context: (absent) -> 128000")
+                && diff.lexical_redacted.contains(
+                    "provider.glm.models.glm-4.5.modalities.input: (absent) -> [\"text\"]"
+                )
+                && diff
+                    .lexical_redacted
+                    .contains("provider.glm.models: keeps (none)"),
+            "{diff:?}"
+        );
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &sync, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let models = after["provider"]["glm"]["models"].as_object().unwrap();
+        assert_eq!(
+            models.keys().collect::<Vec<_>>(),
+            ["glm-4.5", "glm-4.5-air", "glm-4", "glm-4v"]
+        );
+        assert_eq!(
+            models["glm-4.5"],
+            serde_json::json!({
+                "name": "GLM-4.5",
+                "limit": {"context": 128_000, "output": 4_096},
+                "modalities": {"input": ["text"], "output": ["text"]}
+            })
+        );
+        assert_eq!(models["glm-4v"]["name"], "GLM-4V");
+        assert_eq!(after["theme"], "tokyonight", "foreign keys survive");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// An `OpenCode` config with one entry whose key field holds `key`.
+    fn opencode_seed(key: &str) -> String {
+        format!(r#"{{"provider": {{"glm": {{"options": {{"apiKey": "{key}"}}}}}}}}"#)
+    }
+
+    /// An `OpenCode` instance named `work` with `seed` as its `opencode.json`:
+    /// the registry path, a home under the temp dir and the config path.
+    fn opencode_work(tmp: &Path, seed: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let home = tmp.join("home");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".opencode-work");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("opencode.json");
+        std::fs::write(&config, seed).unwrap();
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "opencode"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+        (registry_path, home, config)
+    }
+
+    /// INS-06: `UnwireProvider` goes through the same preview and commit as the other
+    /// provider actions; the key the apply replaced returns and reaches no output.
+    #[test]
+    fn reconfigure_unwires_a_provider_from_its_recorded_writes() {
+        let tmp = unique_temp("reconfigure_unwire");
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        let (registry_path, home, config) = opencode_work(&tmp, &opencode_seed(sentinel));
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let glm = ProviderId::new("glm").unwrap();
+        let apply = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: glm.clone(),
+        }]);
+        let applied =
+            reconfigure_with_home(&registry_path, "work", &adapter, &apply, Some(&home)).unwrap();
+        assert!(applied.success, "{:?}", applied.diagnostics_redacted);
+        assert_eq!(applied.backups.len(), 1, "{:?}", applied.backups);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["provider"]["glm"]["options"]["apiKey"],
+            "{env:ZHIPUAI_API_KEY}"
+        );
+
+        let unwire =
+            ReconfigureRequest::new(vec![ReconfigureAction::UnwireProvider { provider: glm }]);
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &unwire, Some(&home)).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        assert_eq!(preview.backups.len(), 1, "{:?}", preview.backups);
+        assert_eq!(
+            preview.backups[0].backup_id, applied.backups[0].backup_id,
+            "the backup the apply took is the one unwire reads"
+        );
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|diff| diff.surface == "opencode.json")
+            .expect("the unwire diff");
+        assert!(
+            diff.redacted_fields
+                .contains(&"provider.glm.options.apiKey".to_owned()),
+            "{diff:?}"
+        );
+        assert!(
+            diff.lexical_redacted
+                .contains("provider.glm.options.apiKey: [REDACTED"),
+            "{diff:?}"
+        );
+        assert!(
+            !format!("{preview:?}").contains(sentinel),
+            "preview leaked the key: {preview:?}"
+        );
+
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &unwire, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        assert_eq!(result.backups.len(), 1, "{:?}", result.backups);
+        assert!(result.backups[0].created);
+        assert_ne!(
+            result.backups[0].backup_id, applied.backups[0].backup_id,
+            "unwire takes a backup of its own"
+        );
+        assert!(
+            !format!("{result:?}").contains(sentinel),
+            "result leaked the key: {result:?}"
+        );
+        assert!(
+            result.verification.iter().any(|checked| checked.message
+                == "provider unwired committed (foreign entries preserved)"),
+            "{:?}",
+            result.verification
+        );
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(after["provider"]["glm"]["options"]["apiKey"], sentinel);
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// INS-06: an unwire with nothing recorded is refused at the preview as an unwire
+    /// refusal, plans no write, and the commit stops at that conflict.
+    #[test]
+    fn an_unwire_with_nothing_recorded_is_refused_at_the_preview() {
+        let tmp = unique_temp("reconfigure_unwire_refused");
+        let sentinel = "not-shaped-like-a-key-sentinel-12345";
+        let seed = opencode_seed(sentinel);
+        let (registry_path, home, config) = opencode_work(&tmp, &seed);
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let unwire = ReconfigureRequest::new(vec![ReconfigureAction::UnwireProvider {
+            provider: ProviderId::new("glm").unwrap(),
+        }]);
+
+        let loaded = Registry::load(&registry_path).unwrap();
+        let refused =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &unwire, Some(&home)).unwrap();
+        assert!(
+            refused.actions.is_empty() && refused.diffs.is_empty() && refused.backups.is_empty(),
+            "{refused:?}"
+        );
+        assert_eq!(refused.conflicts.len(), 1, "{:?}", refused.conflicts);
+        assert_eq!(refused.conflicts[0].code, "provider_unwire_refused");
+        assert_eq!(
+            refused.conflicts[0].message,
+            "provider unwire refused: provider `glm` has no recorded write on this instance; \
+             nothing to put back"
+        );
+        match reconfigure_with_home(&registry_path, "work", &adapter, &unwire, Some(&home)) {
+            Err(CoreError::Validation { field, reason }) => {
+                assert_eq!(field, "preview");
+                assert!(reason.contains("provider_unwire_refused"), "{reason}");
+            }
+            other => panic!("expected the refusal, got {:?}", other.is_ok()),
+        }
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        assert_eq!(
+            std::fs::read_dir(config.parent().unwrap()).unwrap().count(),
+            1,
+            "no record, no backup"
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// INS-06: a provider action changes the write record with the file, so a rolled-back
+    /// request takes the record back too and the provider can still be unwired.
+    #[test]
+    fn a_rolled_back_request_takes_the_write_record_back_with_the_file() {
+        let tmp = unique_temp("reconfigure_rollback_record");
+        let home = tmp.join("home");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("settings.json");
+        let seed = r#"{"model":"sonnet","env":{"ANTHROPIC_BASE_URL":"https://user.example.com"}}"#;
+        std::fs::write(&settings, seed).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "claude-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let anthropic = ProviderId::new("anthropic").unwrap();
+        let apply = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: anthropic.clone(),
+        }]);
+        reconfigure_with_home(&registry_path, "work", &adapter, &apply, Some(&home)).unwrap();
+        let applied = std::fs::read(&settings).unwrap();
+        let record = root.join(crate::provider_writes::PROVIDER_WRITES_FILE);
+        let recorded = std::fs::read(&record).unwrap();
+        assert_ne!(std::fs::read_to_string(&settings).unwrap(), seed);
+
+        // The unwire lands; the relink after it needs a home, so it fails and
+        // the request rolls back.
+        let request = ReconfigureRequest::new(vec![
+            ReconfigureAction::UnwireProvider {
+                provider: anthropic.clone(),
+            },
+            ReconfigureAction::RelinkSkills,
+        ]);
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, None).unwrap();
+        assert!(!result.success, "{:?}", result.diagnostics_redacted);
+        assert_eq!(
+            result.rollback_status,
+            RollbackStatus::Succeeded,
+            "{:?}",
+            result.diagnostics_redacted
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            applied,
+            "the file is back"
+        );
+        assert_eq!(
+            std::fs::read(&record).unwrap(),
+            recorded,
+            "and so is the record"
+        );
+
+        // So the provider unwires afterwards as if nothing had happened.
+        let unwire = ReconfigureRequest::new(vec![ReconfigureAction::UnwireProvider {
+            provider: anthropic,
+        }]);
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &unwire, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            serde_json::from_str::<serde_json::Value>(seed).unwrap()
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// The reconfigure succeeded, and its result reports `provider` as the effective
+    /// one, compatible with the harness.
+    fn assert_detected(result: &OperationResult, provider: &str) {
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let expected = format!("effective provider {provider}, compat Compatible");
+        assert!(
+            result
+                .diagnostics_redacted
+                .iter()
+                .any(|line| line.contains(&expected)),
+            "the result reports the provider it wrote: {:?}",
+            result.diagnostics_redacted
+        );
+    }
+
+    /// INS-06: `ApplyProvider` writes a bundled provider into a Zed instance as an
+    /// `openai_compatible` entry where the wrapped Zed reads it, and the result detects it.
+    #[test]
+    fn reconfigure_applies_a_bundled_provider_to_a_zed_instance() {
+        let tmp = unique_temp("reconfigure_zed_provider");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".zed-work");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        let inst = make_instance("work", &root, "zed-acp");
+        registry.insert(inst.clone()).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::zed_acp::ZedAcpAdapter::new().unwrap();
+        let loaded = Registry::load(&registry_path).unwrap();
+        let apply = |provider: &str| {
+            ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+                provider: ProviderId::new(provider).unwrap(),
+            }])
+        };
+
+        let preview = preview_reconfigure(&loaded, "work", &adapter, &apply("glm")).unwrap();
+        assert!(preview.diffs.is_empty(), "{:?}", preview.diffs);
+        let conflict = preview
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.code == "provider_unsupported")
+            .expect("the preview names the variable Zed reads");
+        assert!(
+            conflict.message.contains("`GLM_API_KEY`")
+                && conflict.message.contains("`ZHIPUAI_API_KEY`"),
+            "{}",
+            conflict.message
+        );
+
+        // Zed reads `<XDG_CONFIG_HOME>/zed/settings.json`; the wrapper superai writes
+        // for this instance points that variable at the instance root.
+        let wrapper = adapter.plan_wrapper(&inst).unwrap();
+        assert!(
+            wrapper
+                .env_vars
+                .contains(&("XDG_CONFIG_HOME".to_owned(), root.display().to_string())),
+            "{:?}",
+            wrapper.env_vars
+        );
+        let config = root.join("zed").join("settings.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, r#"{"theme": "one dark"}"#).unwrap();
+
+        let minimax = bundled("minimax");
+        let entry = "language_models.openai_compatible.minimax";
+        let with_window: Vec<&str> = minimax
+            .model_list
+            .iter()
+            .filter(|model| {
+                model.status != crate::provider::ModelStatus::Retired
+                    && model.limits.context_tokens.is_some_and(|window| window > 0)
+            })
+            .map(|model| model.id.as_str())
+            .collect();
+        assert!(!with_window.is_empty(), "the fixture needs a listed model");
+        let request = apply("minimax");
+        let preview = preview_reconfigure(&loaded, "work", &adapter, &request).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|diff| diff.surface == "zed/settings.json")
+            .expect("the provider diff");
+        assert_eq!(diff.path.as_path(), config, "{diff:?}");
+        for expected in [
+            format!("{entry}.api_url: (absent) -> {}", minimax.base_url),
+            "agent.default_model.provider: (absent) -> minimax".to_owned(),
+            "agent.default_model.model: (absent) -> MiniMax-M2".to_owned(),
+            format!("{entry}.available_models[name={}]", with_window[0]),
+        ] {
+            assert!(diff.lexical_redacted.contains(&expected), "{diff:?}");
+        }
+
+        let result = reconfigure(&registry_path, "work", &adapter, &request).unwrap();
+        assert_detected(&result, "minimax");
+        assert!(!root.join("settings.json").exists());
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(!text.contains("sk-"), "no secret embedded: {text}");
+        let after: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entry = &after["language_models"]["openai_compatible"]["minimax"];
+        assert_eq!(entry["api_url"], minimax.base_url);
+        assert_eq!(
+            after["agent"]["default_model"],
+            serde_json::json!({"provider": "minimax", "model": "MiniMax-M2"})
+        );
+        let items = entry["available_models"].as_array().unwrap();
+        assert_zed_model_items(items, &minimax.model_list, &with_window);
+        assert_eq!(after["theme"], "one dark", "foreign keys survive");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    fn assert_zed_model_items(
+        items: &[serde_json::Value],
+        catalog: &[crate::provider::ModelInfo],
+        expected_ids: &[&str],
+    ) {
+        let listed: Vec<&str> = items
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, expected_ids);
+        let mut saw_reasoning = false;
+        let mut saw_plain = false;
+        for item in items {
+            let name = item["name"].as_str().unwrap();
+            let model = catalog
+                .iter()
+                .find(|m| m.id == name)
+                .expect("listed model exists in catalog");
+            let keys: Vec<&String> = item.as_object().unwrap().keys().collect();
+            if model.supports_reasoning {
+                saw_reasoning = true;
+                assert_eq!(
+                    keys,
+                    ["name", "display_name", "max_tokens", "reasoning_effort"],
+                    "reasoning model carries effort: {item}"
+                );
+                assert_eq!(item["reasoning_effort"], "high");
+            } else {
+                saw_plain = true;
+                assert_eq!(
+                    keys,
+                    ["name", "display_name", "max_tokens"],
+                    "non-reasoning model omits effort: {item}"
+                );
+            }
+        }
+        assert!(saw_reasoning && saw_plain, "fixture covers both branches");
+    }
+
+    /// A bundled provider definition by id.
+    fn bundled(id: &str) -> crate::provider::ProviderDefinition {
+        crate::provider::load_bundled_providers()
+            .unwrap()
+            .into_iter()
+            .find(|provider| provider.id.as_str() == id)
+            .unwrap()
+    }
+
+    /// Where the Cline the wrapper launches reads an instance's providers: the
+    /// wrapper's `CLINE_DATA_DIR`, then `settings/providers.json`.
+    fn cline_providers(adapter: &crate::adapters::cline::ClineAdapter, inst: &Instance) -> PathBuf {
+        let data_dir = adapter
+            .plan_wrapper(inst)
+            .unwrap()
+            .env_vars
+            .into_iter()
+            .find(|(name, _)| name == crate::adapters::cline::DATA_DIR_ENV_VAR)
+            .map(|(_, value)| PathBuf::from(value))
+            .unwrap();
+        assert_eq!(data_dir, inst.config_root.as_path());
+        data_dir.join("settings").join("providers.json")
+    }
+
+    /// INS-06: `ApplyProvider` on a Cline instance writes the three flat keys into
+    /// the `settings/providers.json` the wrapped Cline reads, and the result
+    /// detects the provider it wrote.
+    #[test]
+    fn reconfigure_applies_a_bundled_provider_to_a_cline_instance() {
+        let tmp = unique_temp("reconfigure_cline_provider");
+        let registry_path = tmp.join("registry.json");
+        let home = tmp.join("home");
+        let root = tmp.join(".cline-work");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        let inst = make_instance("work", &root, "cline");
+        registry.insert(inst.clone()).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::cline::ClineAdapter::new().unwrap();
+        let loaded = Registry::load(&registry_path).unwrap();
+        let providers = cline_providers(&adapter, &inst);
+        std::fs::create_dir_all(providers.parent().unwrap()).unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::ApplyProvider {
+            provider: ProviderId::new("glm").unwrap(),
+        }]);
+        let glm = bundled("glm");
+        // Not `sk-` shaped: only its name keeps it out of a line.
+        let key = "zq7-user-key-without-a-recognized-shape-319";
+        std::fs::write(
+            &providers,
+            format!(
+                r#"{{"apiProvider": "openai-compatible", "openAiApiKey": "{key}", "modelId": "old"}}"#
+            ),
+        )
+        .unwrap();
+
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &request, Some(&home))
+                .unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|diff| diff.surface == "settings/providers.json")
+            .expect("the provider diff");
+        assert_eq!(diff.path.as_path(), providers);
+        let lines: Vec<String> = diff
+            .lexical_redacted
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "apiProvider: openai-compatible -> openai-compatible".to_owned(),
+                format!("openAiBaseUrl: (absent) -> {}", glm.base_url),
+                format!(
+                    "openAiModelId: (absent) -> {}",
+                    glm.defaults.default_model.as_deref().unwrap()
+                ),
+            ]
+        );
+        assert!(diff.redacted_fields.is_empty(), "{diff:?}");
+        assert!(!format!("{preview:?}").contains(key), "{preview:?}");
+
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        assert!(!format!("{result:?}").contains(key), "{result:?}");
+        let diagnostics = &result.diagnostics_redacted;
+        assert!(
+            diagnostics.iter().any(|line| line.contains(
+                "effective provider glm, compat Compatible, credential present at openAiApiKey"
+            )),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|line| line.starts_with("capabilities re-resolved: ")
+                    && !line.contains("provider not detected")),
+            "{diagnostics:?}"
+        );
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&providers).unwrap()).unwrap();
+        assert_eq!(after["apiProvider"], "openai-compatible");
+        assert_eq!(after["openAiBaseUrl"], glm.base_url);
+        assert_eq!(after["openAiModelId"], "glm-4.5");
+        assert_eq!(
+            after["openAiApiKey"], key,
+            "the key stays in the file, and only there"
+        );
+        assert_eq!(after["modelId"], "old", "foreign keys survive");
+        let settings = providers.parent().unwrap();
+        let written: Vec<String> = std::fs::read_dir(settings)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            written
+                .iter()
+                .all(|name| name.starts_with("providers.json")),
+            "the sibling surface owns the same selectors and is not written: {written:?}"
+        );
+        assert!(
+            !root.join("providers.json").exists(),
+            "nothing lands at the root of the instance"
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
     #[test]
     fn reconfigure_refuses_jsonc_settings_instead_of_stripping() {
         // codec-honesty (DOC-05): JSONC settings fail with the typed
@@ -7606,6 +8557,79 @@ mod tests {
                 .diagnostics_redacted
                 .iter()
                 .any(|d| d.contains("rolled back")),
+            "{:?}",
+            result.diagnostics_redacted
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// The rollback that puts the request-start bytes back is a write of its
+    /// own: a key restored into a file others can read is reported, not shown.
+    #[cfg(unix)]
+    #[test]
+    fn reconfigure_rollback_surfaces_exposure_warning_on_the_restored_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = unique_temp("reconfigure_rollback_exposed");
+        let home = tmp.join("home");
+        let skills_root = home.join(".superai").join("skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+        std::fs::write(skills_root.join("registry.json"), "{ not json").unwrap();
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let mcp_path = root.join(".mcp.json");
+        let original_mcp = r#"{
+  "mcpServers": {
+    "owned-server": {"command": "npx", "args": ["-y", "owned-server"], "env": {"API_KEY": "sk-rollback-never-leak"}}
+  }
+}
+"#;
+        std::fs::write(&mcp_path, original_mcp).unwrap();
+        std::fs::set_permissions(&mcp_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "claude-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![
+            ReconfigureAction::SetMcpEnabled {
+                server: "owned-server".to_owned(),
+                enabled: false,
+            },
+            // The corrupt skills registry passes the preview and fails here.
+            ReconfigureAction::RelinkSkills,
+        ]);
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
+        assert!(
+            !result.success,
+            "the corrupt-registry action must fail: {:?}",
+            result.diagnostics_redacted
+        );
+        assert_eq!(result.rollback_status, RollbackStatus::Succeeded);
+        assert_eq!(
+            std::fs::read_to_string(&mcp_path).unwrap(),
+            original_mcp,
+            "the key must be back in the file the rollback restored"
+        );
+        assert!(
+            result
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("rollback warning") && d.contains("644")),
+            "{:?}",
+            result.diagnostics_redacted
+        );
+        assert!(
+            !result
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("sk-rollback-never-leak")),
             "{:?}",
             result.diagnostics_redacted
         );
@@ -8438,6 +9462,90 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
+    /// A stored definition that will not load blocks preflight for every provider, and the
+    /// conflict names the catalog, not the planned provider; a sound one is known under its home.
+    #[test]
+    fn preflight_names_a_broken_catalog_apart_from_an_unknown_provider() {
+        let tmp = unique_temp("preflight_catalog");
+        let home = tmp.join("home");
+        let dir = crate::provider::user_providers_dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.json"), "{").unwrap();
+        let bundled = ProviderId::new("anthropic").unwrap();
+        let stored = ProviderId::new("stored-prov").unwrap();
+        let unknown = ProviderId::new("no-such-provider").unwrap();
+        // The one conflict a planned provider raises.
+        let only = |provider: &ProviderId, home: Option<&Path>| {
+            let conflicts = provider_catalog_conflicts(provider, home);
+            let [conflict] = conflicts.as_slice() else {
+                panic!("one conflict: {conflicts:?}");
+            };
+            (conflict.code.clone(), conflict.message.clone())
+        };
+
+        let (code, message) = only(&bundled, Some(&home));
+        assert_eq!(code, "provider_catalog_unavailable");
+        assert!(message.contains("broken.json"), "{message}");
+
+        std::fs::remove_file(dir.join("broken.json")).unwrap();
+        assert!(provider_catalog_conflicts(&bundled, Some(&home)).is_empty());
+        assert_eq!(only(&unknown, Some(&home)).0, "provider_unknown");
+
+        std::fs::write(dir.join("stored.json"), STORED_PROVIDER).unwrap();
+        assert!(provider_catalog_conflicts(&stored, Some(&home)).is_empty());
+        assert_eq!(only(&stored, None).0, "provider_unknown");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// A reconfigure with no provider action of its own goes through under a catalog that
+    /// will not load, and its result names the catalog.
+    #[test]
+    fn a_reconfigure_result_names_a_catalog_that_will_not_load() {
+        let tmp = unique_temp("reconfigure_catalog");
+        let home = tmp.join("home");
+        std::fs::create_dir_all(home.join(".superai").join("skills")).unwrap();
+        let root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let registry_path = tmp.join("registry.json");
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "claude-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::RelinkSkills]);
+        let named = |result: &OperationResult| {
+            result
+                .diagnostics_redacted
+                .iter()
+                .any(|line| line.starts_with("provider catalog unavailable: "))
+        };
+
+        let sound =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
+        assert!(sound.success, "{:?}", sound.diagnostics_redacted);
+        assert!(
+            !named(&sound),
+            "a catalog that loads is not reported: {:?}",
+            sound.diagnostics_redacted
+        );
+
+        let dir = crate::provider::user_providers_dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.json"), "{").unwrap();
+        let broken =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
+        assert!(broken.success, "{:?}", broken.diagnostics_redacted);
+        let line = broken
+            .diagnostics_redacted
+            .iter()
+            .find(|line| line.starts_with("provider catalog unavailable: "))
+            .unwrap_or_else(|| panic!("{:?}", broken.diagnostics_redacted));
+        assert!(line.contains("broken.json"), "{line}");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
     #[test]
     fn mirror_plan_classifies_linked_and_transformed() {
         // claude-code declares `skills` link-safe: a skills dir in the
@@ -8549,6 +9657,376 @@ mod tests {
             .mode();
         assert_eq!(settings_mode & 0o777, 0o640);
         drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// A copy is audited at its source's mode, not the temp's, and keeps it:
+    /// a readable source is reported by the copy's path, a private one not.
+    #[cfg(unix)]
+    #[test]
+    fn create_mirrored_surfaces_exposure_warning_on_readable_secret_copies() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = unique_temp("mirror_exposed_warnings");
+        let adapter = make_adapter("claude-code");
+        let source = tmp.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("settings.json"), r#"{"model":"x"}"#).unwrap();
+        for (name, mode) in [("shared.json", 0o644), ("private.json", 0o600)] {
+            let path = source.join(name);
+            std::fs::write(&path, r#"{"api_key":"sk-mirror-never-leak"}"#).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        let target = tmp.join("target");
+        let request = CreateRequest {
+            name: InstanceName::new("exposed").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: None,
+            target_root: Some(AbsolutePath::from_path(&target).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+        let registry_path = tmp.join("registry.json");
+        let result = create_mirrored(&request, &registry_path, &adapter).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+
+        let about_copy: Vec<&String> = result
+            .diagnostics_redacted
+            .iter()
+            .filter(|d| d.contains("shared.json") || d.contains("private.json"))
+            .collect();
+        assert_eq!(about_copy.len(), 1, "{:?}", result.diagnostics_redacted);
+        assert!(
+            about_copy[0].contains("644"),
+            "the copy is reported at the mode it keeps: {}",
+            about_copy[0]
+        );
+        assert!(
+            !result
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("sk-mirror-never-leak")),
+            "{:?}",
+            result.diagnostics_redacted
+        );
+        let copy_mode = std::fs::metadata(target.join("shared.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(copy_mode, 0o644, "the copy keeps the source's mode");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// A launcher is never written into a directory other users can write to
+    /// (the preview names the conflict), and one created for it stays closed.
+    #[cfg(unix)]
+    #[test]
+    fn create_mirrored_refuses_a_wrapper_directory_others_can_write_to() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_util::also_under_loose_umask(
+            "lifecycle::tests::create_mirrored_refuses_a_wrapper_directory_others_can_write_to",
+        );
+        let tmp = unique_temp("mirror_open_bin");
+        let registry_path = tmp.join("registry.json");
+        let adapter = make_adapter("claude-code");
+        let source_root = tmp.join("source_claude");
+        std::fs::create_dir_all(&source_root).unwrap();
+        std::fs::write(source_root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let target_root = tmp.join("target_work");
+        let wrapper_path = WrapperPath::new(&bin.join("work").to_string_lossy()).unwrap();
+        let request = CreateRequest {
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source_root).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: Some(wrapper_path.clone()),
+            target_root: Some(AbsolutePath::from_path(&target_root).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+        let set_mode = |mode| {
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o777);
+        let registry = Registry::load(&registry_path).unwrap();
+        let preview = preview_create_mirrored(&request, &registry, &adapter).unwrap();
+        let refused: Vec<&str> = preview
+            .conflicts
+            .iter()
+            .filter(|c| c.code == "wrapper_destination")
+            .map(|c| c.message.as_str())
+            .collect();
+        assert_eq!(refused.len(), 1, "{:?}", preview.conflicts);
+        assert!(
+            refused[0].contains(&bin.display().to_string()) && refused[0].contains("777"),
+            "{}",
+            refused[0]
+        );
+
+        let err = create_mirrored(&request, &registry_path, &adapter).unwrap_err();
+        assert!(err.to_string().contains("wrapper_destination"), "{err}");
+        assert!(
+            !wrapper_path.as_path().exists(),
+            "no launcher may land there"
+        );
+        assert!(!target_root.exists(), "no instance may be created");
+
+        // A directory that does not exist yet is created closed to other
+        // users, whatever the umask, and the launcher lands in it.
+        std::fs::remove_dir(&bin).unwrap();
+        let result = create_mirrored(&request, &registry_path, &adapter).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        assert!(wrapper_path.as_path().exists());
+        let mode = std::fs::metadata(&bin).unwrap().permissions().mode();
+        assert_eq!(mode & 0o022, 0, "launcher directory mode {mode:o}");
+    }
+
+    /// The launcher a mirror writes can run, and it is not open to other
+    /// users' writes, whatever the umask.
+    #[cfg(unix)]
+    #[test]
+    fn create_mirrored_writes_a_launcher_that_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_util::also_under_loose_umask(
+            "lifecycle::tests::create_mirrored_writes_a_launcher_that_runs",
+        );
+        let tmp = unique_temp("mirror_launcher_mode");
+        let registry_path = tmp.join("registry.json");
+        let adapter = make_adapter("claude-code");
+        let source_root = tmp.join("source_claude");
+        std::fs::create_dir_all(&source_root).unwrap();
+        std::fs::write(source_root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let bin = tmp.join("bin");
+        let target_root = tmp.join("target_work");
+        let wrapper_path = WrapperPath::new(&bin.join("work").to_string_lossy()).unwrap();
+        let request = CreateRequest {
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source_root).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: Some(wrapper_path.clone()),
+            target_root: Some(AbsolutePath::from_path(&target_root).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+        let result = create_mirrored(&request, &registry_path, &adapter).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let launcher = std::fs::metadata(wrapper_path.as_path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(launcher & 0o111, 0, "the launcher cannot run: {launcher:o}");
+        assert_eq!(
+            launcher & 0o022,
+            0,
+            "the launcher is open to other users' writes: {launcher:o}"
+        );
+    }
+
+    /// A source that is a link is copied as the file it points at, at that
+    /// file's own bits; the link's never reach the copy.
+    #[cfg(unix)]
+    #[test]
+    fn create_mirrored_copies_a_linked_source_at_the_referents_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = unique_temp("mirror_linked_source");
+        let registry_path = tmp.join("registry.json");
+        let adapter = make_adapter("claude-code");
+        let source_root = tmp.join("source_claude");
+        std::fs::create_dir_all(&source_root).unwrap();
+        let referent = tmp.join("elsewhere").join("settings.json");
+        std::fs::create_dir_all(referent.parent().unwrap()).unwrap();
+        std::fs::write(&referent, r#"{"model":"sonnet"}"#).unwrap();
+        std::fs::set_permissions(&referent, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&referent, source_root.join("settings.json")).unwrap();
+        let target_root = tmp.join("target_work");
+        let request = CreateRequest {
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source_root).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: None,
+            target_root: Some(AbsolutePath::from_path(&target_root).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+        let result = create_mirrored(&request, &registry_path, &adapter).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let copy = std::fs::metadata(target_root.join("settings.json")).unwrap();
+        assert!(copy.file_type().is_file(), "the copy is a regular file");
+        assert_eq!(
+            copy.permissions().mode() & 0o777,
+            0o600,
+            "the link's own bits reached the copy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_create_mirrored_refuses_missing_wrapper_dir_under_world_writable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = unique_temp("mirror_open_parent_missing_bin");
+        let registry_path = tmp.join("registry.json");
+        let adapter = make_adapter("claude-code");
+        let source_root = tmp.join("source_claude");
+        std::fs::create_dir_all(&source_root).unwrap();
+        std::fs::write(source_root.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+
+        let open_parent = tmp.join("open_777");
+        std::fs::create_dir_all(&open_parent).unwrap();
+        std::fs::set_permissions(&open_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let missing_bin = open_parent.join("new_bin");
+        let target_root = tmp.join("target_work");
+        let wrapper_path = WrapperPath::new(&missing_bin.join("work").to_string_lossy()).unwrap();
+
+        let request = CreateRequest {
+            name: InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            source: CreateSource::ConfigRoot(AbsolutePath::from_path(&source_root).unwrap()),
+            isolation: Isolation::RelocatedRoot,
+            template: None,
+            wrapper: Some(wrapper_path),
+            target_root: Some(AbsolutePath::from_path(&target_root).unwrap()),
+            daemon_port: None,
+            provider: None,
+            asset_inheritance: AssetInheritance::InheritDeclared,
+        };
+
+        let registry = Registry::load(&registry_path).unwrap();
+        let preview = preview_create_mirrored(&request, &registry, &adapter).unwrap();
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|c| c.code == "wrapper_destination" && c.message.contains("777")),
+            "{:?}",
+            preview.conflicts
+        );
+        let err = create_mirrored(&request, &registry_path, &adapter).unwrap_err();
+        assert!(err.to_string().contains("wrapper_destination"), "{err}");
+        assert!(
+            !missing_bin.exists(),
+            "missing wrapper dir must not be created under a world-writable parent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconfigure_surfaces_exposure_warnings_on_template_and_mcp_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = unique_temp("reconfigure_exposed_warnings");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let settings = root.join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"model":"sonnet","env":{"ANTHROPIC_API_KEY":"sk-reapply-never-leak"}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mcp_path = root.join(".mcp.json");
+        std::fs::write(
+            &mcp_path,
+            r#"{"mcpServers":{"owned":{"command":"npx","args":["-y","srv"],"env":{"API_KEY":"sk-mcp-reconf-never-leak"}}}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mcp_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(Instance {
+                id: InstanceId::new("id-reconf-exposed").unwrap(),
+                name: InstanceName::new("work").unwrap(),
+                harness: HarnessId::new("claude-code").unwrap(),
+                config_root: AbsolutePath::from_path(&root).unwrap(),
+                binary: None,
+                wrapper: None,
+                isolation: Isolation::RelocatedRoot,
+                origin: InstanceOrigin::Created,
+                ownership: Ownership::SuperaiCreated,
+                template: None,
+                created_at: now_iso8601(),
+                adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+            })
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let tpl_req = ReconfigureRequest::new(vec![ReconfigureAction::ReapplyTemplate {
+            template: TemplateRef {
+                name: TemplateId::new("glm").unwrap(),
+                version: TemplateVersion::new("1.2.0").unwrap(),
+            },
+        }]);
+        let tpl_out = reconfigure(&registry_path, "work", &adapter, &tpl_req).unwrap();
+        assert!(
+            tpl_out
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("template re-apply warning") && d.contains("644")),
+            "{:?}",
+            tpl_out.diagnostics_redacted
+        );
+        assert!(
+            !tpl_out
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("sk-reapply-never-leak")),
+            "{:?}",
+            tpl_out.diagnostics_redacted
+        );
+
+        let mcp_req = ReconfigureRequest::new(vec![ReconfigureAction::SetMcpEnabled {
+            server: "owned".to_owned(),
+            enabled: false,
+        }]);
+        let mcp_out = reconfigure(&registry_path, "work", &adapter, &mcp_req).unwrap();
+        assert!(
+            mcp_out
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("mcp warning") && d.contains("644")),
+            "{:?}",
+            mcp_out.diagnostics_redacted
+        );
+        assert!(
+            !mcp_out
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("sk-mcp-reconf-never-leak")),
+            "{:?}",
+            mcp_out.diagnostics_redacted
+        );
+
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private_tpl = reconfigure(&registry_path, "work", &adapter, &tpl_req).unwrap();
+        assert!(
+            !private_tpl
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("template re-apply warning")),
+            "{:?}",
+            private_tpl.diagnostics_redacted
+        );
     }
 
     /// INS-04 step 4 end to end: adapter-declared shared assets are installed
@@ -8811,7 +10289,7 @@ mod tests {
         let root = tmp.join(".claude-work");
         std::fs::create_dir_all(&root).unwrap();
         let bin = tmp.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_util::create_fixture_dir(&bin).unwrap();
         let adapter = make_adapter("claude-code");
 
         // Generate + write the wrapper for instance "work" at bin/work.
@@ -8905,7 +10383,7 @@ mod tests {
         let root = tmp.join(".claude-work");
         std::fs::create_dir_all(&root).unwrap();
         let bin = tmp.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_util::create_fixture_dir(&bin).unwrap();
         let adapter = make_adapter("claude-code");
 
         let harness = HarnessId::new("claude-code").unwrap();

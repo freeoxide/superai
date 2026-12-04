@@ -1,6 +1,7 @@
 //! JSONL transcript and rollout readers (USG-03): claude-code projects,
 //! codex-cli rollouts, pi/omp sessions. Zero network, zero writes; token
-//! counts and model ids are the only artifact bytes that ever leave a file.
+//! counts, model ids, and session ids are the only artifact bytes that ever
+//! leave a file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -9,17 +10,14 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use super::{
-    CLAUDE_LINE_CAP, CODEX_LINE_CAP, PI_LINE_CAP, ScanOutcome, for_each_line, jsonl_files,
+    CLAUDE_LINE_CAP, CODEX_LINE_CAP, PI_LINE_CAP, ScanOutcome, for_each_line, identifier,
+    jsonl_files,
 };
 use crate::cost::UsageEvent;
 
 const ANTHROPIC: &str = "anthropic";
 const OPENAI: &str = "openai";
 const AMAZON_BEDROCK: &str = "amazon-bedrock";
-
-/// `CodexBar`'s identifier cap: longer model or session strings are refused
-/// whole, never truncated into a lookalike id.
-const MAX_IDENTIFIER_BYTES: usize = 1024;
 
 const PROFILE_REFUSAL: &str = "OMP_PROFILE/PI_PROFILE is not a valid profile name";
 const CONFIG_REFUSAL: &str = "PI_CONFIG_DIR must be a relative path inside HOME";
@@ -89,14 +87,24 @@ pub fn claude_projects_roots(
     dedup_roots(roots)
 }
 
+fn codex_base_dir(codex_home: Option<&str>, home: &Path) -> PathBuf {
+    match codex_home.map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(dir) => Path::new(dir).to_path_buf(),
+        None => home.join(".codex"),
+    }
+}
+
 /// Codex rollout roots (`CodexBar`'s `CostUsageScanner`): `CODEX_HOME/sessions`
 /// else `~/.codex/sessions`, plus the `archived_sessions` sibling.
 pub fn codex_sessions_roots(codex_home: Option<&str>, home: &Path) -> Vec<PathBuf> {
-    let base = match codex_home.map(str::trim).filter(|dir| !dir.is_empty()) {
-        Some(dir) => Path::new(dir).to_path_buf(),
-        None => home.join(".codex"),
-    };
+    let base = codex_base_dir(codex_home, home);
     vec![base.join("sessions"), base.join("archived_sessions")]
+}
+
+/// Codex sign-in file path: `CODEX_HOME/auth.json` when `CODEX_HOME` is set
+/// and non-blank, else `~/.codex/auth.json`.
+pub fn codex_auth_path(codex_home: Option<&str>, home: &Path) -> PathBuf {
+    codex_base_dir(codex_home, home).join("auth.json")
 }
 
 /// Environment selectors for pi/omp session roots; each field is the
@@ -487,10 +495,6 @@ fn normalize_profile(value: Option<&str>) -> ProfileValue {
     }
 }
 
-fn identifier(text: &str) -> Option<&str> {
-    (!text.is_empty() && text.len() <= MAX_IDENTIFIER_BYTES).then_some(text)
-}
-
 fn parse_object(bytes: &[u8]) -> Option<Value> {
     let value = serde_json::from_slice::<Value>(bytes).ok()?;
     value.is_object().then_some(value)
@@ -662,10 +666,12 @@ fn claude_line(bytes: &[u8]) -> LineOutcome<ClaudeRow> {
     // zero output (+Claude.swift:220); cache counters play no part.
     let estimate_only =
         message.get("stop_reason") == Some(&Value::Null) && input_tokens > 0 && output_tokens == 0;
+    let session_id = claude_session_id(&line, message).map(str::to_owned);
     let event = UsageEvent {
         timestamp,
         provider: ANTHROPIC.to_owned(),
         model: model.to_owned(),
+        session_id,
         input_tokens,
         output_tokens,
         cache_read_tokens: Some(cache_read_tokens),
@@ -690,9 +696,9 @@ fn claude_line(bytes: &[u8]) -> LineOutcome<ClaudeRow> {
                     message: message_id,
                     request: request.to_owned(),
                 }),
-                None => claude_session_id(&line, message).map(|session| ClaudeKey::Session {
+                None => event.session_id.clone().map(|session| ClaudeKey::Session {
                     message: message_id,
-                    session: session.to_owned(),
+                    session,
                 }),
             }
         });
@@ -782,6 +788,7 @@ impl CodexTotals {
 
 #[derive(Default)]
 struct CodexFile {
+    session: Option<String>,
     model: Option<String>,
     watermark: Option<CodexTotals>,
 }
@@ -817,7 +824,12 @@ fn absorb(watermark: &mut Option<CodexTotals>, emitted: CodexTotals) {
     *watermark = Some(merged);
 }
 
-fn codex_row(timestamp: Timestamp, model: &str, tokens: CodexTotals) -> LineOutcome<UsageEvent> {
+fn codex_row(
+    timestamp: Timestamp,
+    model: &str,
+    session_id: Option<&str>,
+    tokens: CodexTotals,
+) -> LineOutcome<UsageEvent> {
     if tokens.is_zero() {
         return LineOutcome::Parsed;
     }
@@ -825,6 +837,7 @@ fn codex_row(timestamp: Timestamp, model: &str, tokens: CodexTotals) -> LineOutc
         timestamp,
         provider: OPENAI.to_owned(),
         model: model.to_owned(),
+        session_id: session_id.map(str::to_owned),
         input_tokens: tokens.input.saturating_sub(tokens.cache_read),
         output_tokens: tokens.output,
         cache_read_tokens: Some(tokens.cache_read),
@@ -842,6 +855,15 @@ fn codex_line(bytes: &[u8], file: &mut CodexFile) -> LineOutcome<UsageEvent> {
     };
     let payload = line.get("payload");
     match kind {
+        "session_meta" => {
+            if file.session.is_none() {
+                file.session = payload
+                    .filter(|p| p.is_object())
+                    .and_then(|p| text_field(p, &["id"]))
+                    .map(str::to_owned);
+            }
+            LineOutcome::Parsed
+        }
         "token_usage_record" => {
             let Some(payload) = payload.filter(|p| p.is_object()) else {
                 return LineOutcome::Skipped;
@@ -866,7 +888,8 @@ fn codex_line(bytes: &[u8], file: &mut CodexFile) -> LineOutcome<UsageEvent> {
             else {
                 return LineOutcome::Skipped;
             };
-            codex_row(timestamp, model, advance(&mut file.watermark, total))
+            let tokens = advance(&mut file.watermark, total);
+            codex_row(timestamp, model, file.session.as_deref(), tokens)
         }
         "turn_context" => {
             let model = payload
@@ -879,58 +902,64 @@ fn codex_line(bytes: &[u8], file: &mut CodexFile) -> LineOutcome<UsageEvent> {
             }
             LineOutcome::Parsed
         }
-        "event_msg" => {
-            let Some(payload) = payload.filter(|p| p.is_object()) else {
-                return LineOutcome::Skipped;
-            };
-            let Some(payload_type) = payload.get("type").and_then(Value::as_str) else {
-                return LineOutcome::Skipped;
-            };
-            if payload_type != "token_count" {
-                return LineOutcome::Parsed;
-            }
-            let Some(timestamp) = line
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(rfc3339)
-            else {
-                return LineOutcome::Skipped;
-            };
-            let Some(info) = payload.get("info").filter(|i| i.is_object()) else {
-                return LineOutcome::Skipped;
-            };
-            let model = text_field(info, &["model", "model_name"])
-                .or(text_field(payload, &["model", "model_name"]))
-                .or(text_field(&line, &["model", "model_name"]))
-                .or(file.model.as_deref());
-            let Some(model) = model else {
-                return LineOutcome::Skipped;
-            };
-            let total = match info.get("total_token_usage").filter(|t| t.is_object()) {
-                Some(raw) => match CodexTotals::read(raw) {
-                    Some(total) => Some(total),
-                    None => return LineOutcome::Skipped,
-                },
-                None => None,
-            };
-            let tokens = match total {
-                Some(total) => advance(&mut file.watermark, total),
-                None => match info
-                    .get("last_token_usage")
-                    .filter(|l| l.is_object())
-                    .and_then(CodexTotals::read)
-                {
-                    Some(last) => {
-                        absorb(&mut file.watermark, last);
-                        last
-                    }
-                    None => return LineOutcome::Skipped,
-                },
-            };
-            codex_row(timestamp, model, tokens)
-        }
+        "event_msg" => codex_event_msg(&line, payload, file),
         _ => LineOutcome::Parsed,
     }
+}
+
+fn codex_event_msg(
+    line: &Value,
+    payload: Option<&Value>,
+    file: &mut CodexFile,
+) -> LineOutcome<UsageEvent> {
+    let Some(payload) = payload.filter(|p| p.is_object()) else {
+        return LineOutcome::Skipped;
+    };
+    let Some(payload_type) = payload.get("type").and_then(Value::as_str) else {
+        return LineOutcome::Skipped;
+    };
+    if payload_type != "token_count" {
+        return LineOutcome::Parsed;
+    }
+    let Some(timestamp) = line
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(rfc3339)
+    else {
+        return LineOutcome::Skipped;
+    };
+    let Some(info) = payload.get("info").filter(|i| i.is_object()) else {
+        return LineOutcome::Skipped;
+    };
+    let model = text_field(info, &["model", "model_name"])
+        .or(text_field(payload, &["model", "model_name"]))
+        .or(text_field(line, &["model", "model_name"]))
+        .or(file.model.as_deref());
+    let Some(model) = model else {
+        return LineOutcome::Skipped;
+    };
+    let total = match info.get("total_token_usage").filter(|t| t.is_object()) {
+        Some(raw) => match CodexTotals::read(raw) {
+            Some(total) => Some(total),
+            None => return LineOutcome::Skipped,
+        },
+        None => None,
+    };
+    let tokens = match total {
+        Some(total) => advance(&mut file.watermark, total),
+        None => match info
+            .get("last_token_usage")
+            .filter(|l| l.is_object())
+            .and_then(CodexTotals::read)
+        {
+            Some(last) => {
+                absorb(&mut file.watermark, last);
+                last
+            }
+            None => return LineOutcome::Skipped,
+        },
+    };
+    codex_row(timestamp, model, file.session.as_deref(), tokens)
 }
 
 enum PiContext {
@@ -1084,6 +1113,7 @@ fn pi_assistant(line: &Value, message: &Value, file: &PiFile) -> LineOutcome<PiR
         timestamp,
         provider: provider.to_owned(),
         model: model.to_owned(),
+        session_id: file.session.clone(),
         input_tokens,
         output_tokens: output,
         cache_read_tokens: Some(cache_read),

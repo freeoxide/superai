@@ -13,7 +13,7 @@ mod tests {
     use thiserror as _;
     use ureq as _;
 
-    use superai_usage::cost::{CostError, ModelRates, RateTable, Usd};
+    use superai_usage::cost::{CostError, ModelRates, RateTable, Usd, normalize_model_id};
 
     const FLAT_CATALOG: &str = r#"{
   "anthropic": {
@@ -108,6 +108,7 @@ mod tests {
                 output: Usd::parse_rate_per_mtok("99").unwrap(),
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         remote.insert(
@@ -118,6 +119,7 @@ mod tests {
                 output: Usd::parse_rate_per_mtok("2.5").unwrap(),
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         let merged = RateTable::bundled().unwrap().merge_additive(&remote);
@@ -214,6 +216,7 @@ mod tests {
                 output: Usd::parse_rate_per_mtok("99").unwrap(),
                 cache_read: None,
                 cache_write: None,
+                tiers: Vec::new(),
             },
         );
         let merged = table.merge_additive(&remote);
@@ -232,5 +235,226 @@ mod tests {
                 "bundled `{provider}/{model}` must survive the merge unchanged"
             );
         }
+    }
+
+    #[test]
+    fn context_tiers_parse_sort_inherit_base_and_filter_non_context_or_zero_size() {
+        let catalog = r#"{
+          "anthropic": {
+            "id": "anthropic",
+            "models": {
+              "claude-tiered": {
+                "cost": {
+                  "input": 3,
+                  "output": 15,
+                  "cache_read": 0.3,
+                  "cache_write": 3.75,
+                  "tiers": [
+                    { "input": 10, "output": 30, "tier": { "type": "context", "size": 256000 } },
+                    { "input": 6, "output": 22.5, "cache_read": 0.6, "tier": { "type": "context", "size": 32000 } },
+                    { "input": 99, "output": 99, "tier": { "type": "time", "size": 1000 } },
+                    { "input": 88, "output": 88, "tier": { "type": "context", "size": 0 } },
+                    "not-an-object"
+                  ]
+                }
+              },
+              "claude-over-precise-tier": {
+                "cost": {
+                  "input": 3,
+                  "output": 15,
+                  "tiers": [
+                    { "input": 0.12345678, "output": 20, "tier": { "type": "context", "size": 200000 } }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let table = RateTable::from_models_dev_json(catalog.as_bytes()).unwrap();
+        let tiered = table
+            .lookup("anthropic", "claude-tiered")
+            .unwrap_or_else(|| panic!("claude-tiered missing"));
+        assert_eq!(tiered.tiers.len(), 2);
+        assert_eq!(tiered.tiers[0].above, 32_000);
+        assert_eq!(tiered.tiers[0].rates.input.to_string(), "6");
+        assert_eq!(
+            tiered.tiers[0].rates.cache_write.map(|r| r.to_string()),
+            Some("3.75".into()),
+            "omitted cache_write must inherit the base rate"
+        );
+        assert_eq!(tiered.tiers[1].above, 256_000);
+        assert_eq!(tiered.tiers[1].rates.input.to_string(), "10");
+        assert_eq!(
+            tiered.tiers[1].rates.cache_read.map(|r| r.to_string()),
+            Some("0.3".into()),
+            "omitted cache_read must inherit the base rate"
+        );
+        assert!(
+            table
+                .lookup("anthropic", "claude-over-precise-tier")
+                .is_none(),
+            "a tier rate past six fractional digits must skip the whole model"
+        );
+    }
+
+    #[test]
+    fn model_aliases_resolve_within_their_provider_without_colliding_across_models() {
+        assert_eq!(
+            normalize_model_id("claude-sonnet-4-5-20250929"),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            normalize_model_id("anthropic/Claude-Sonnet-4.5@20250929"),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(normalize_model_id("kimi-k3-1-pro-261024"), "kimi-k3-1-pro");
+        assert_eq!(normalize_model_id("kimi-k3.1-pro"), "kimi-k3-1-pro");
+        assert_eq!(
+            normalize_model_id("accounts/fireworks/models/deepseek-v3p1"),
+            "deepseek-v3-1"
+        );
+        // Variants, 4-digit releases, dashed dates, and invalid months stay distinct.
+        assert_ne!(
+            normalize_model_id("gpt-5.1-codex"),
+            normalize_model_id("gpt-5.1")
+        );
+        assert_ne!(
+            normalize_model_id("kimi-k3.1-pro-2610"),
+            normalize_model_id("kimi-k3.1-pro")
+        );
+        assert_ne!(
+            normalize_model_id("kimi-k3.1-pro-261324"),
+            normalize_model_id("kimi-k3.1-pro")
+        );
+        assert_ne!(
+            normalize_model_id("gpt-4o-2024-08-06"),
+            normalize_model_id("gpt-4o")
+        );
+
+        let bundled = RateTable::bundled().unwrap();
+        let sonnet = bundled.lookup("anthropic", "claude-sonnet-4-5").unwrap();
+        for alias in [
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4.5",
+            "claude_sonnet_4_5",
+            "anthropic/claude-sonnet-4-5@20250929",
+            "Claude Sonnet 4.5",
+        ] {
+            assert_eq!(
+                bundled.lookup("anthropic", alias),
+                Some(sonnet),
+                "alias `{alias}` must resolve to claude-sonnet-4-5"
+            );
+        }
+        let gpt = bundled.lookup("openai", "gpt-5.1").unwrap();
+        for alias in ["gpt-5-1", "openai/gpt-5.1-20260801", "GPT-5.1"] {
+            assert_eq!(
+                bundled.lookup("openai", alias),
+                Some(gpt),
+                "alias `{alias}` must resolve to gpt-5.1"
+            );
+        }
+        // Cross-provider isolation and distinct model variants stay unpriced.
+        assert!(
+            bundled
+                .lookup("openai", "claude-sonnet-4-5-20250929")
+                .is_none()
+        );
+        assert!(bundled.lookup("openai", "gpt-5.1-codex").is_none());
+        assert!(
+            bundled
+                .lookup("anthropic", "claude-sonnet-4-5:batch")
+                .is_none()
+        );
+        assert!(bundled.lookup("anthropic", "   ").is_none());
+    }
+
+    #[test]
+    fn colliding_aliases_return_none_on_disagreeing_rates_and_resolve_when_agreed() {
+        // Exact key wins when both an undated model and a dated snapshot carry
+        // distinct rates, while an uncatalogued alias stays unpriced rather
+        // than guessing between disagreeing rates.
+        let mut custom = RateTable::bundled().unwrap();
+        custom.insert(
+            "anthropic",
+            "claude-sonnet-4-5-20250929",
+            ModelRates {
+                input: Usd::parse_rate_per_mtok("4").unwrap(),
+                output: Usd::parse_rate_per_mtok("20").unwrap(),
+                cache_read: None,
+                cache_write: None,
+                tiers: Vec::new(),
+            },
+        );
+        assert_eq!(
+            custom
+                .lookup("anthropic", "claude-sonnet-4-5-20250929")
+                .unwrap()
+                .input
+                .to_string(),
+            "4"
+        );
+        assert!(
+            custom
+                .lookup("anthropic", "claude-sonnet-4-5-20251001")
+                .is_none(),
+            "disagreeing colliding keys must leave an unknown alias unpriced"
+        );
+
+        // Colliding vendor-prefixed entries under one aggregator provider keep
+        // their exact rates, never borrow another vendor's rate on an alias,
+        // and still resolve when every colliding entry agrees on rates.
+        let mut aggregator = RateTable::default();
+        let make_rate = |input: &str| ModelRates {
+            input: Usd::parse_rate_per_mtok(input).unwrap(),
+            output: Usd::parse_rate_per_mtok("10").unwrap(),
+            cache_read: None,
+            cache_write: None,
+            tiers: Vec::new(),
+        };
+        aggregator.insert("gateway", "openai/gpt-5.5", make_rate("5"));
+        aggregator.insert("gateway", "azure/gpt-5.5", make_rate("4"));
+        aggregator.insert("gateway", "aws-mantle/gpt-5.5", make_rate("5.5"));
+        assert_eq!(
+            aggregator
+                .lookup("gateway", "openai/gpt-5.5")
+                .unwrap()
+                .input
+                .to_string(),
+            "5"
+        );
+        assert_eq!(
+            aggregator
+                .lookup("gateway", "azure/gpt-5.5")
+                .unwrap()
+                .input
+                .to_string(),
+            "4"
+        );
+        assert!(
+            aggregator
+                .lookup("gateway", "openai/gpt-5.5-20260201")
+                .is_none(),
+            "must not guess another vendor's rate when colliding keys disagree"
+        );
+        assert!(
+            aggregator
+                .lookup("gateway", "aws-mantle/gpt-5.5-20260201")
+                .is_none(),
+            "must not guess another vendor's rate when colliding keys disagree"
+        );
+
+        let mut agreed = RateTable::default();
+        agreed.insert("anthropic", "claude-sonnet-4-5", make_rate("3"));
+        agreed.insert("anthropic", "claude-sonnet-4-5-20250929", make_rate("3"));
+        assert_eq!(
+            agreed
+                .lookup("anthropic", "claude-sonnet-4-5-20251001")
+                .unwrap()
+                .input
+                .to_string(),
+            "3",
+            "colliding entries with identical rates resolve unambiguously"
+        );
     }
 }

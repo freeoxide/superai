@@ -1,11 +1,12 @@
 //! Local-reader root-resolution tests (USG-03): env overrides, fallback
 //! order, swap slots, profiles, dedup, and selector refusals.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use jiff as _;
     use rusqlite as _;
@@ -13,25 +14,13 @@ mod tests {
     use serde_json as _;
     use superai_core as _;
     use superai_usage::reader::jsonl::{
-        PiSelectors, claude_projects_roots, codex_sessions_roots, pi_session_roots,
+        PiSelectors, claude_projects_roots, codex_auth_path, codex_sessions_roots, pi_session_roots,
     };
     use thiserror as _;
     use ureq as _;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-reader-roots-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("reader-roots", tag)
     }
 
     fn fixtures() -> PathBuf {
@@ -151,6 +140,31 @@ mod tests {
                 home.join(".codex").join("sessions"),
                 home.join(".codex").join("archived_sessions")
             ]
+        );
+    }
+
+    #[test]
+    fn codex_auth_path_follows_codex_home_and_falls_back_to_dot_codex() {
+        let home = temp_dir("codex-auth-home");
+        assert_eq!(
+            codex_auth_path(Some("/opt/codex"), &home),
+            PathBuf::from("/opt/codex/auth.json")
+        );
+        assert_eq!(
+            codex_auth_path(Some("  /opt/codex  "), &home),
+            PathBuf::from("/opt/codex/auth.json")
+        );
+        assert_eq!(
+            codex_auth_path(Some("   "), &home),
+            home.join(".codex").join("auth.json")
+        );
+        assert_eq!(
+            codex_auth_path(Some(""), &home),
+            home.join(".codex").join("auth.json")
+        );
+        assert_eq!(
+            codex_auth_path(None, &home),
+            home.join(".codex").join("auth.json")
         );
     }
 

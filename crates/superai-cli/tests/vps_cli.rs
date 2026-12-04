@@ -3,12 +3,13 @@
 //! prove dispatch, validation, and the honesty of that refusal; the
 //! fixture-proven deploy flow lives in superai-core's tests.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::process::{Command, Output, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     // unused_crate_dependencies demands an ack per unreferenced extern.
     use jiff as _;
@@ -19,19 +20,8 @@ mod tests {
     use superai_usage as _;
     use thiserror as _;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_home(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-cli-vps-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp home {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("cli-vps", tag)
     }
 
     fn superai(home: &PathBuf, args: &[&str]) -> Output {

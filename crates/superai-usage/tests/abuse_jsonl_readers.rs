@@ -2,11 +2,12 @@
 //! secrets in ignored fields, malformed lines, oversized records, and
 //! sentinel-named files never reach parsed output, error text, or cost rows.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use jiff::Timestamp;
     use rusqlite as _;
@@ -28,20 +29,8 @@ mod tests {
     use thiserror as _;
     use ureq as _;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_home(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-abuse-jsonl-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("abuse-jsonl", tag)
     }
 
     fn write_lines(path: &Path, lines: &[String]) {

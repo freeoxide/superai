@@ -35,7 +35,7 @@ pub enum AuthStyle {
 }
 
 /// Wire protocol / API variant the provider speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     /// `OpenAI` chat/completions.
@@ -194,6 +194,19 @@ pub struct ProviderDefaults {
     /// Default model identifier.
     #[serde(default)]
     pub default_model: Option<String>,
+    /// Model for each role a harness may pin, e.g. a `haiku`-class model; only
+    /// the roles a harness declares are written, by an env-key render.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_roles: Vec<ModelRoleAssign>,
+}
+
+/// One role pinned to a model of the provider's catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoleAssign {
+    /// Role name a harness declares, e.g. `haiku`.
+    pub role: String,
+    /// Model id or alias, as `default_model` takes one.
+    pub model: String,
 }
 
 /// Base-endpoint variant keyed by region or plan (PRV-01); a requested
@@ -335,10 +348,10 @@ pub struct ProviderDefinition {
     /// Base-endpoint variants by region/plan (PRV-01).
     #[serde(default)]
     pub endpoints: Vec<EndpointVariant>,
-    /// Required request headers (name -> template value).
+    /// Required request headers (name -> literal value; never a credential).
     #[serde(default)]
     pub required_headers: BTreeMap<String, String>,
-    /// Optional request headers (name -> template value).
+    /// Optional request headers (name -> literal value; never a credential).
     #[serde(default)]
     pub optional_headers: BTreeMap<String, String>,
     /// Request parameters applied to every request (never secrets).
@@ -357,6 +370,9 @@ pub struct ProviderDefinition {
     /// Health probe definitions (PRV-06).
     #[serde(default)]
     pub health_probes: Vec<ProbeDefinition>,
+    /// Marks a loopback-only local gateway; probes allow plain http on `127.0.0.1` only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_gateway: bool,
     /// Date the definition was last verified against vendor docs,
     /// `YYYY-MM-DD` (PRV-01).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,14 +402,11 @@ impl ProviderDefinition {
             capability_refs: Vec::new(),
             capabilities: Vec::new(),
             health_probes: Vec::new(),
+            local_gateway: false,
             verified_at: None,
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validation covers the full PRV-01/02 field set"
-    )]
     #[expect(clippy::excessive_nesting, reason = "field-set validation branches")]
     /// Validate the definition before use (PRV-01/02): URLs, ids/aliases,
     /// defaults, limits, headers/params, auth inputs, probes. No network.
@@ -407,28 +420,7 @@ impl ProviderDefinition {
                 ),
             });
         }
-        if self.base_url.trim().is_empty() {
-            return Err(CoreError::Validation {
-                field: "base_url".to_owned(),
-                reason: format!("provider `{}` base_url must not be empty", self.id),
-            });
-        }
-        let (valid, reason) = is_valid_base_url(&self.base_url);
-        if !valid {
-            return Err(CoreError::Validation {
-                field: "base_url".to_owned(),
-                reason: format!("provider `{}` base_url invalid: {reason}", self.id),
-            });
-        }
-        if self.base_url.chars().any(char::is_control) {
-            return Err(CoreError::Validation {
-                field: "base_url".to_owned(),
-                reason: format!(
-                    "provider `{}` base_url must not contain control characters",
-                    self.id
-                ),
-            });
-        }
+        self.validate_base_url()?;
         if let Some(verified) = self.verified_at.as_deref()
             && !is_iso_date(verified)
         {
@@ -489,44 +481,126 @@ impl ProviderDefinition {
             }
         }
         // Default model must exist and be active unless explicitly legacy/retired provider.
-        if let Some(default) = self.defaults.default_model.as_deref() {
-            if default.trim().is_empty() {
+        if let Some(default) = self.defaults.default_model.as_deref()
+            && let Some(refusal) = self.default_model_refusal(default)
+        {
+            return Err(CoreError::Validation {
+                field: "defaults.default_model".to_owned(),
+                reason: format!("provider `{}` default_model {refusal}", self.id),
+            });
+        }
+        self.validate_model_roles()?;
+        Ok(())
+    }
+
+    fn validate_base_url(&self) -> Result<()> {
+        if self.base_url.trim().is_empty() {
+            return Err(CoreError::Validation {
+                field: "base_url".to_owned(),
+                reason: format!("provider `{}` base_url must not be empty", self.id),
+            });
+        }
+        let (valid, reason) = is_valid_base_url(&self.base_url);
+        if !valid {
+            return Err(CoreError::Validation {
+                field: "base_url".to_owned(),
+                reason: format!("provider `{}` base_url invalid: {reason}", self.id),
+            });
+        }
+        if self.base_url.chars().any(char::is_control) {
+            return Err(CoreError::Validation {
+                field: "base_url".to_owned(),
+                reason: format!(
+                    "provider `{}` base_url must not contain control characters",
+                    self.id
+                ),
+            });
+        }
+        if self.local_gateway && !crate::health::is_plain_http_loopback(&self.base_url) {
+            return Err(CoreError::Validation {
+                field: "base_url".to_owned(),
+                reason: format!(
+                    "provider `{}` is marked local_gateway so base_url must be plain http on 127.0.0.1",
+                    self.id
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Why `model` cannot be a default of this provider: blank, missing from
+    /// `model_list`, or retired, deprecated or preview unless it is legacy.
+    fn default_model_refusal(&self, model: &str) -> Option<String> {
+        if model.trim().is_empty() {
+            return Some("must not be empty".to_owned());
+        }
+        let Some(entry) = self
+            .model_list
+            .iter()
+            .find(|entry| entry.id == model || entry.alias.as_deref() == Some(model))
+        else {
+            return Some(format!("`{model}` not found in model_list"));
+        };
+        let is_legacy = matches!(
+            self.status,
+            ProviderStatus::Deprecated | ProviderStatus::Retired
+        );
+        (!is_legacy
+            && matches!(
+                entry.status,
+                ModelStatus::Retired | ModelStatus::Deprecated | ModelStatus::Preview
+            ))
+        .then(|| {
+            format!(
+                "`{model}` is {} but provider is not legacy (deprecated/retired)",
+                entry.status
+            )
+        })
+    }
+
+    fn validate_model_roles(&self) -> Result<()> {
+        let mut seen: HashSet<String> = HashSet::new();
+        for assign in &self.defaults.model_roles {
+            let role = assign.role.to_lowercase();
+            if role.trim().is_empty() {
                 return Err(CoreError::Validation {
-                    field: "defaults.default_model".to_owned(),
-                    reason: format!("provider `{}` default_model must not be empty", self.id),
+                    field: "defaults.model_roles".to_owned(),
+                    reason: format!("provider `{}` model role must not be empty", self.id),
                 });
             }
-            let mut found: Option<&ModelInfo> = None;
-            for model in &self.model_list {
-                if model.id == default || model.alias.as_deref() == Some(default) {
-                    found = Some(model);
-                    break;
-                }
-            }
-            let Some(model) = found else {
+            if assign.role.chars().any(char::is_control) {
                 return Err(CoreError::Validation {
-                    field: "defaults.default_model".to_owned(),
+                    field: "defaults.model_roles".to_owned(),
                     reason: format!(
-                        "provider `{}` default_model `{default}` not found in model_list",
+                        "provider `{}` model role contains control characters",
                         self.id
                     ),
                 });
-            };
-            let is_legacy = matches!(
-                self.status,
-                ProviderStatus::Deprecated | ProviderStatus::Retired
-            );
-            if !is_legacy
-                && matches!(
-                    model.status,
-                    ModelStatus::Retired | ModelStatus::Deprecated | ModelStatus::Preview
-                )
-            {
+            }
+            if assign.role.trim() != assign.role {
                 return Err(CoreError::Validation {
-                    field: "defaults.default_model".to_owned(),
+                    field: "defaults.model_roles".to_owned(),
                     reason: format!(
-                        "provider `{}` default_model `{default}` is {} but provider is not legacy (deprecated/retired)",
-                        self.id, model.status
+                        "provider `{}` model role {:?} has surrounding whitespace",
+                        self.id, assign.role
+                    ),
+                });
+            }
+            if !seen.insert(role) {
+                return Err(CoreError::Validation {
+                    field: "defaults.model_roles".to_owned(),
+                    reason: format!(
+                        "provider `{}` duplicate model role `{}`",
+                        self.id, assign.role
+                    ),
+                });
+            }
+            if let Some(refusal) = self.default_model_refusal(&assign.model) {
+                return Err(CoreError::Validation {
+                    field: "defaults.model_roles".to_owned(),
+                    reason: format!(
+                        "provider `{}` role `{}` model {refusal}",
+                        self.id, assign.role
                     ),
                 });
             }
@@ -536,8 +610,9 @@ impl ProviderDefinition {
 
     fn validate_endpoints(&self) -> Result<()> {
         let mut seen_names: HashSet<String> = HashSet::new();
-        let mut seen_urls: HashSet<String> = HashSet::new();
-        seen_urls.insert(self.normalized_base_url());
+        // One URL may serve several protocols: a gateway serves two from one base.
+        let mut seen_urls: HashSet<(String, Protocol)> = HashSet::new();
+        seen_urls.insert((self.normalized_base_url(), self.protocol));
         for variant in &self.endpoints {
             if variant.name.trim().is_empty() {
                 return Err(CoreError::Validation {
@@ -565,12 +640,29 @@ impl ProviderDefinition {
                     ),
                 });
             }
-            let normalized = normalize_endpoint(&variant.base_url);
-            if !seen_urls.insert(normalized) {
+            if self.local_gateway && !crate::health::is_plain_http_loopback(&variant.base_url) {
                 return Err(CoreError::Validation {
                     field: "endpoints.base_url".to_owned(),
                     reason: format!(
-                        "provider `{}` duplicate normalized endpoint for variant `{}`",
+                        "provider `{}` is marked local_gateway so endpoint `{}` base_url must be plain http on 127.0.0.1",
+                        self.id, variant.name
+                    ),
+                });
+            }
+            let normalized = normalize_endpoint(&variant.base_url);
+            // No protocols means the provider's own, so a bare repeat of the base URL still clashes.
+            let own_protocol = variant.protocols.is_empty();
+            let repeated = variant
+                .protocols
+                .iter()
+                .copied()
+                .chain(own_protocol.then_some(self.protocol))
+                .find(|protocol| !seen_urls.insert((normalized.clone(), *protocol)));
+            if let Some(protocol) = repeated {
+                return Err(CoreError::Validation {
+                    field: "endpoints.base_url".to_owned(),
+                    reason: format!(
+                        "provider `{}` duplicate normalized endpoint for variant `{}` under protocol `{protocol}`",
                         self.id, variant.name
                     ),
                 });
@@ -583,10 +675,10 @@ impl ProviderDefinition {
         let mut optional = HashSet::new();
         for (name, value) in &self.optional_headers {
             optional.insert(name.to_ascii_lowercase());
-            validate_header_entry(&self.id, name, value)?;
+            validate_static_header(&self.id, "optional_headers", name, value)?;
         }
         for (name, value) in &self.required_headers {
-            validate_header_entry(&self.id, name, value)?;
+            validate_static_header(&self.id, "required_headers", name, value)?;
             if optional.contains(&name.to_ascii_lowercase()) {
                 return Err(CoreError::Validation {
                     field: "required_headers".to_owned(),
@@ -639,10 +731,7 @@ impl ProviderDefinition {
 
     fn validate_auth_inputs(&self) -> Result<()> {
         for name in &self.auth.env_var_names {
-            if name.is_empty()
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                || name.chars().next().is_some_and(|c| c.is_ascii_digit())
-            {
+            if !is_env_var_identifier(name) {
                 return Err(CoreError::Validation {
                     field: "auth.env_var_names".to_owned(),
                     reason: format!(
@@ -765,6 +854,15 @@ impl ProviderDefinition {
                     field: "health_probes.uses_auth".to_owned(),
                     reason: format!(
                         "provider `{}` probe `{}` references auth but provider auth_style is none",
+                        self.id, probe.id
+                    ),
+                });
+            }
+            if self.local_gateway && probe.allow_private_network {
+                return Err(CoreError::Validation {
+                    field: "health_probes.allow_private_network".to_owned(),
+                    reason: format!(
+                        "provider `{}` is marked local_gateway and must not enable allow_private_network on probe `{}`",
                         self.id, probe.id
                     ),
                 });
@@ -968,27 +1066,119 @@ fn is_iso_date(value: &str) -> bool {
     dash_at(4) && dash_at(7) && digits_at((0, 4)) && digits_at((5, 7)) && digits_at((8, 10))
 }
 
-fn validate_header_entry(provider: &ProviderId, name: &str, value: &str) -> Result<()> {
+/// Which half of a header cannot be sent as written.
+enum HeaderFlaw {
+    /// Blank, or holding a space or a control character.
+    Name,
+    /// Holding a control character.
+    Value,
+}
+
+fn header_flaw(name: &str, value: &str) -> Option<HeaderFlaw> {
     if name.trim().is_empty() || name.chars().any(char::is_control) || name.contains(' ') {
-        return Err(CoreError::Validation {
+        Some(HeaderFlaw::Name)
+    } else if value.chars().any(char::is_control) || value.contains('\0') {
+        Some(HeaderFlaw::Value)
+    } else {
+        None
+    }
+}
+
+/// Refuse a probe header that cannot be sent as written.
+fn validate_header_entry(provider: &ProviderId, name: &str, value: &str) -> Result<()> {
+    match header_flaw(name, value) {
+        Some(HeaderFlaw::Name) => Err(CoreError::Validation {
             field: "headers".to_owned(),
             reason: format!("provider `{provider}` header name `{name}` invalid"),
-        });
-    }
-    if value.chars().any(char::is_control) || value.contains('\0') {
-        return Err(CoreError::Validation {
+        }),
+        Some(HeaderFlaw::Value) => Err(CoreError::Validation {
             field: "headers".to_owned(),
             reason: format!(
                 "provider `{provider}` header `{name}` value contains control characters"
             ),
-        });
+        }),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Words that make a static header's name or value read as a credential.
+const CREDENTIAL_WORDS: [&str; 11] = [
+    "authorization",
+    "auth",
+    "bearer",
+    "token",
+    "apikey",
+    "key",
+    "secret",
+    "cookie",
+    "password",
+    "passwd",
+    "credential",
+];
+
+/// Whether a static header's name or value reads as a credential: one of
+/// [`CREDENTIAL_WORDS`] as a word, or a secret-shaped value.
+fn reads_as_credential(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            CREDENTIAL_WORDS
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(word))
+        })
+        || contains_secret_shaped_value(text)
+}
+
+/// Why a static header on `field` cannot go into a harness config as a
+/// literal. The loader and the render both ask; the reason never has the value.
+pub(crate) fn static_header_refusal(field: &str, name: &str, value: &str) -> Option<String> {
+    if reads_as_credential(name) {
+        return Some(format!(
+            "has a credential-bearing header name in `{field}`; provider data must not carry secrets"
+        ));
+    }
+    // Before the checks that name the header: a malformed one may be a header
+    // line pasted whole into the name, whatever shape its secret has.
+    if let Some(flaw) = header_flaw(name, value) {
+        let what = match flaw {
+            HeaderFlaw::Name => "its name is blank or holds a space or a control character",
+            HeaderFlaw::Value => "its value holds a control character",
+        };
+        return Some(format!("has a malformed header in `{field}`: {what}"));
+    }
+    if name.contains('.') {
+        return Some(format!(
+            "header {name:?} in `{field}` cannot be one config key: a header name must not contain `.`"
+        ));
+    }
+    if value.contains("${ENV:") {
+        return Some(format!(
+            "header {name:?} in `{field}` is an env placeholder; a static header carries a literal"
+        ));
+    }
+    reads_as_credential(value).then(|| {
+        format!(
+            "header {name:?} in `{field}` has a secret-bearing value; provider data must not carry secrets"
+        )
+    })
+}
+
+/// Refuse a static header that cannot go into a harness config as a literal.
+fn validate_static_header(
+    provider: &ProviderId,
+    field: &str,
+    name: &str,
+    value: &str,
+) -> Result<()> {
+    static_header_refusal(field, name, value).map_or(Ok(()), |reason| {
+        Err(CoreError::Validation {
+            field: field.to_owned(),
+            reason: format!("provider `{provider}` {reason}"),
+        })
+    })
 }
 
 /// Whether `text` contains `sk-` (or `sk-live-`) followed by a run of 16+
 /// token characters; documentation placeholders like `sk-...` do not match.
-#[cfg(test)]
 pub(crate) fn contains_secret_shaped_value(text: &str) -> bool {
     fn is_token_char(c: char) -> bool {
         c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
@@ -1007,6 +1197,16 @@ pub(crate) fn contains_secret_shaped_value(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `name` is a plain identifier, so it cannot break out of a
+/// reference a harness substitutes, such as `{env:NAME}`.
+pub(crate) fn is_env_var_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn is_valid_base_url(url: &str) -> (bool, String) {
@@ -1166,6 +1366,9 @@ pub struct ApiKeyPreview {
     pub destination: String,
     /// Redacted placeholder (never the raw key).
     pub redacted: String,
+    /// Non-fatal warnings reported by the commit boundary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Validate a raw API key (PRV-04): non-empty, no controls/NUL, 4 KiB cap;
@@ -1321,11 +1524,12 @@ pub fn preview_api_key_placement(
         auth_style: provider.auth_style.clone(),
         destination: dest,
         redacted: RedactedString::placeholder().to_owned(),
+        warnings: Vec::new(),
     })
 }
 
 /// Write an ephemeral key only to the harness-declared sink: backup when
-/// present, atomic write, 0o600 on unix; never registry/logs/wrapper literals.
+/// present, atomic write with 0o600 set on the staged fd; never registry/logs.
 pub fn commit_api_key(
     key: &RedactedString,
     provider: &ProviderDefinition,
@@ -1336,12 +1540,6 @@ pub fn commit_api_key(
     validate_api_key_value(provider, raw)?;
     let sink = resolve_api_key_sink(adapter)?;
     let dest_path = instance.config_root.as_path().join(&sink.surface_id);
-    let preview = ApiKeyPreview {
-        sink: sink.clone(),
-        auth_style: provider.auth_style.clone(),
-        destination: dest_path.display().to_string(),
-        redacted: RedactedString::placeholder().to_owned(),
-    };
     std::fs::create_dir_all(instance.config_root.as_path()).map_err(|e| {
         CoreError::InvalidPath {
             kind: "config_root".to_owned(),
@@ -1349,13 +1547,11 @@ pub fn commit_api_key(
             reason: format!("cannot create config root: {e}"),
         }
     })?;
-    match sink.kind {
+    let warnings = match sink.kind {
         ApiKeySinkKind::ConfigField => {
-            write_config_field(&dest_path, &sink.selector, raw, adapter)?;
+            write_config_field(&dest_path, &sink.selector, raw, adapter)?
         }
-        ApiKeySinkKind::EnvFile => {
-            write_env_file(&dest_path, &sink.selector, raw)?;
-        }
+        ApiKeySinkKind::EnvFile => write_env_file(&dest_path, &sink.selector, raw)?,
         ApiKeySinkKind::WrapperEnvRef | ApiKeySinkKind::Helper => {
             return Err(CoreError::UnsupportedOperation {
                 harness: adapter.id().to_string(),
@@ -1365,33 +1561,16 @@ pub fn commit_api_key(
                         .to_owned(),
             });
         }
-    }
+    };
     // The preview carries the redacted placeholder only; `raw` never leaves
     // this function except into the sink write.
-    harden_permissions(&dest_path)?;
-    Ok(preview)
-}
-
-/// Unix: tighten the sink file to owner-only (0o600). Windows has no mode
-/// bits; the atomic write already creates the file with user-only defaults.
-#[cfg(unix)]
-fn harden_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let perm = std::fs::Permissions::from_mode(0o600);
-    std::fs::set_permissions(path, perm).map_err(|e| CoreError::InvalidPath {
-        kind: "permissions".to_owned(),
-        value: path.display().to_string(),
-        reason: format!("cannot set 0o600: {e}"),
+    Ok(ApiKeyPreview {
+        sink,
+        auth_style: provider.auth_style.clone(),
+        destination: dest_path.display().to_string(),
+        redacted: RedactedString::placeholder().to_owned(),
+        warnings,
     })
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "no-op off unix; callers keep the Result contract"
-)]
-fn harden_permissions(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 fn write_config_field(
@@ -1399,7 +1578,7 @@ fn write_config_field(
     selector: &str,
     secret: &str,
     adapter: &dyn Adapter,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Read the existing document if present, else start an empty object;
     // unmodelled keys ride through untouched.
     let existing: Option<Value> = if dest.exists() {
@@ -1474,11 +1653,12 @@ fn write_config_field(
         value: dest.display().to_string(),
         reason: format!("cannot serialize json: {e}"),
     })?;
-    crate::raw_editor::commit_for_adapter(dest, &new_bytes, None, adapter)?;
-    Ok(())
+    let report =
+        crate::raw_editor::commit_for_adapter_with_mode(dest, &new_bytes, None, adapter, 0o600)?;
+    Ok(report.warnings)
 }
 
-fn write_env_file(dest: &Path, var: &str, secret: &str) -> Result<()> {
+fn write_env_file(dest: &Path, var: &str, secret: &str) -> Result<Vec<String>> {
     if var.trim().is_empty() || var.chars().any(char::is_control) || var.contains('=') {
         return Err(CoreError::Validation {
             field: "env_var".to_owned(),
@@ -1524,16 +1704,16 @@ fn write_env_file(dest: &Path, var: &str, secret: &str) -> Result<()> {
             reason: format!("cannot create parent: {e}"),
         })?;
     }
-    // The mutation boundary stages env content with comment/blank lines
-    // skipped, so preserved lexical material is never refused.
-    superai_config::transaction::commit_file(
+    // Stage with 0o600 on the open fd before bytes land or rename runs.
+    let report = superai_config::transaction::commit_file_with_mode(
         "provider-env",
         dest,
         new_content.as_bytes(),
         superai_config::document::DocumentKind::Env,
+        0o600,
     )
     .map_err(CoreError::Config)?;
-    Ok(())
+    Ok(report.warnings)
 }
 
 /// Load definitions from a file (JSON/YAML) or a directory (every
@@ -1640,7 +1820,8 @@ fn parse_yaml_providers(text: &str, path: &Path) -> Result<Vec<ProviderDefinitio
     }
 }
 
-fn validate_no_duplicates(providers: &[ProviderDefinition]) -> Result<()> {
+/// Refuse two definitions that share an id or a normalized base URL.
+pub(crate) fn validate_no_duplicates(providers: &[ProviderDefinition]) -> Result<()> {
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut seen_urls: HashMap<String, String> = HashMap::new();
     for p in providers {
@@ -1665,6 +1846,33 @@ fn validate_no_duplicates(providers: &[ProviderDefinition]) -> Result<()> {
         seen_urls.insert(norm_url, p.id.to_string());
     }
     Ok(())
+}
+
+/// Where definitions superai stores itself live, under the user's home.
+pub(crate) fn user_providers_dir(home: &Path) -> PathBuf {
+    home.join(".superai").join("providers")
+}
+
+/// The definitions stored under `<home>/.superai/providers`, read fresh on
+/// every call; none stored yet reads as empty.
+pub fn load_user_providers(home: &Path) -> Result<Vec<ProviderDefinition>> {
+    let dir = user_providers_dir(home);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        // Any other state goes through the loader, which names what it cannot read.
+        _ => load_provider_defs(&dir),
+    }
+}
+
+/// Every definition an id can name: the bundled ones and those under
+/// `<home>/.superai/providers`, with a duplicate across the two refused.
+pub(crate) fn load_all_providers(home: Option<&Path>) -> Result<Vec<ProviderDefinition>> {
+    let mut all = bundled_providers()?.to_vec();
+    if let Some(home) = home {
+        all.extend(load_user_providers(home)?);
+    }
+    validate_no_duplicates(&all)?;
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -1910,6 +2118,61 @@ status: active
         .unwrap();
         load_provider_defs(&dir).unwrap_err();
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn stored_definitions_load_beside_the_bundled_ones() {
+        let home = tmp_dir("user-home");
+        assert!(load_user_providers(&home).unwrap().is_empty());
+        let bundled = load_bundled_providers().unwrap().len();
+
+        std::fs::create_dir_all(user_providers_dir(&home)).unwrap();
+        std::fs::write(
+            user_providers_dir(&home).join("stored.json"),
+            single_provider_json("stored-prov", "http://127.0.0.1:9000/providers/x/v1"),
+        )
+        .unwrap();
+        let stored = load_user_providers(&home).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(load_all_providers(Some(&home)).unwrap().len(), bundled + 1);
+        assert_eq!(load_all_providers(None).unwrap().len(), bundled);
+
+        // A second read sees the disk, not the last one: a removed file is gone.
+        std::fs::remove_file(user_providers_dir(&home).join("stored.json")).unwrap();
+        assert_eq!(load_all_providers(Some(&home)).unwrap().len(), bundled);
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    #[test]
+    fn a_stored_file_that_repeats_a_bundled_provider_or_will_not_parse_refuses_the_catalog() {
+        let home = tmp_dir("user-dup");
+        std::fs::create_dir_all(user_providers_dir(&home)).unwrap();
+        let file = user_providers_dir(&home).join("again.json");
+        std::fs::write(
+            &file,
+            single_provider_json("anthropic", "https://else.example.com"),
+        )
+        .unwrap();
+        let err = load_all_providers(Some(&home)).unwrap_err();
+        assert!(err.to_string().contains("duplicate provider id"), "{err}");
+
+        std::fs::write(
+            &file,
+            single_provider_json("same-url", "https://api.anthropic.com/"),
+        )
+        .unwrap();
+        let err = load_all_providers(Some(&home)).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate normalized base_url"),
+            "{err}"
+        );
+
+        std::fs::write(&file, "not a definition").unwrap();
+        assert!(matches!(
+            load_user_providers(&home),
+            Err(CoreError::Parse { .. })
+        ));
+        drop(std::fs::remove_dir_all(&home));
     }
 
     #[test]
@@ -2537,6 +2800,49 @@ status: active
         assert!(def.validate().is_err());
     }
 
+    /// A gateway serves two protocols from one base: the URL may repeat under
+    /// another protocol, and never under one already served there.
+    #[test]
+    fn one_url_serves_each_protocol_once() {
+        let mut def = ProviderDefinition::new(
+            ProviderId::new("gateway").unwrap(),
+            "http://127.0.0.1:3456/providers/x/v1",
+        );
+        let at_base = |name: &str, protocols: Vec<Protocol>| EndpointVariant {
+            name: name.to_owned(),
+            base_url: "http://127.0.0.1:3456/providers/x/v1/".to_owned(),
+            protocols,
+        };
+        def.endpoints = vec![
+            at_base("responses", vec![Protocol::OpenAiResponses]),
+            at_base("gemini", vec![Protocol::Gemini]),
+        ];
+        def.validate().unwrap();
+        assert_eq!(
+            def.endpoint_for_protocol(Protocol::OpenAiChat),
+            Some("http://127.0.0.1:3456/providers/x/v1")
+        );
+        assert_eq!(
+            def.endpoint_for_protocol(Protocol::OpenAiResponses),
+            Some("http://127.0.0.1:3456/providers/x/v1/")
+        );
+
+        // The primary protocol is on the base URL already, bare or spelled out.
+        for repeat in [vec![], vec![Protocol::OpenAiChat]] {
+            def.endpoints.push(at_base("again", repeat));
+            let err = def.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("duplicate normalized endpoint for variant `again`"),
+                "{err}"
+            );
+            def.endpoints.pop();
+        }
+        // A second variant under a protocol another one took there clashes too.
+        def.endpoints
+            .push(at_base("responses-too", vec![Protocol::OpenAiResponses]));
+        assert!(def.validate().is_err());
+    }
+
     #[test]
     fn header_and_param_validation() {
         let mut def = ProviderDefinition::new(
@@ -2565,6 +2871,118 @@ status: active
         def.request_params
             .insert("max_tokens".to_owned(), Value::from(1024u32));
         def.validate().unwrap();
+    }
+
+    /// A static header reaches a harness config as a literal, so each of
+    /// these is refused on both header maps without repeating the value.
+    #[test]
+    fn static_headers_are_literals_that_carry_no_credential() {
+        const VALUE: &str = "sentinel-9f3a";
+        let refusal = |field: &str, name: &str, value: &str| {
+            let mut def = def("static-prov", "https://api.example.com");
+            let headers = if field == "required_headers" {
+                &mut def.required_headers
+            } else {
+                &mut def.optional_headers
+            };
+            headers.insert(name.to_owned(), value.to_owned());
+            let err = def.validate().unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(
+                matches!(err, CoreError::Validation { field: at, .. } if at == field),
+                "{name:?}: {shown}"
+            );
+            assert!(
+                shown.contains("static-prov") && shown.contains(field),
+                "{name:?}: {shown}"
+            );
+            assert!(
+                !shown.contains(value),
+                "refusal of {name:?} leaked the value {value:?}: {shown}"
+            );
+            shown
+        };
+        // A credential-bearing name is refused without repeating the name.
+        for name in [
+            "Authorization",
+            "X-Api-Key",
+            "api_key",
+            "x-auth",
+            "Ocp-Apim-Subscription-Key",
+            "Set-Cookie",
+            "X-Password",
+            "X-Passwd",
+            "X-Credential",
+            "sk-secretname-abcdefghijklmnopqrst",
+        ] {
+            for field in ["required_headers", "optional_headers"] {
+                let shown = refusal(field, name, VALUE);
+                assert!(!shown.contains(name), "{shown}");
+            }
+        }
+        // A header line typed where the name goes, malformed or not, is
+        // refused the same way.
+        for name in [
+            "Authorization: Bearer sk-live-abcdefghijklmnopqrst",
+            "X-Api-Key\tsk-live-abcdefghijklmnopqrst",
+        ] {
+            for field in ["required_headers", "optional_headers"] {
+                let shown = refusal(field, name, VALUE);
+                assert!(
+                    !shown.contains(name)
+                        && !shown.contains("Bearer")
+                        && !shown.contains("sk-live-"),
+                    "{shown}"
+                );
+            }
+        }
+        // Neither is a header that is not shaped like one, whatever it holds.
+        for (name, value) in [
+            ("malformed name-7c1d", VALUE),
+            ("malformed\tname-7c1d", VALUE),
+            ("", VALUE),
+            ("X-Title", "malformed\u{1f}value-7c1d"),
+        ] {
+            for field in ["required_headers", "optional_headers"] {
+                let shown = refusal(field, name, value);
+                assert!(!shown.contains("7c1d"), "{shown}");
+            }
+        }
+        for (name, value) in [
+            ("X-Title", "sk-abcdefghijklmnopqrstuvwx"),
+            ("X-Title", "Bearer abc"),
+            ("X-Title", "token=abc"),
+            ("X-Title", "password=hunter2"),
+            ("X-Title", "${ENV:SITE_TOKEN}"),
+            ("X-Title", "${ENV:SITE_ID}"),
+            ("X.Title", VALUE),
+        ] {
+            for field in ["required_headers", "optional_headers"] {
+                refusal(field, name, value);
+            }
+        }
+
+        // The static headers the Codex docs show are literals and load.
+        let mut def = def("static-prov", "https://api.example.com");
+        def.required_headers.insert(
+            "HTTP-Referer".to_owned(),
+            "https://yourapp.example".to_owned(),
+        );
+        def.optional_headers
+            .insert("X-Title".to_owned(), "Codex".to_owned());
+        def.validate().unwrap();
+
+        // A probe header is a template and may name the credential header.
+        let mut probed = bundled_providers()
+            .unwrap()
+            .iter()
+            .find(|p| p.id.as_str() == "anthropic")
+            .cloned()
+            .expect("anthropic is bundled");
+        probed.health_probes[0]
+            .headers
+            .insert("Authorization".to_owned(), "${AUTH}".to_owned());
+        probed.validate().unwrap();
     }
 
     #[test]
@@ -2746,6 +3164,185 @@ status: active
         def.validate().unwrap();
     }
 
+    /// A definition with the caller's `defaults` over a catalog of an active
+    /// model, an alias `small`, and retired, deprecated and preview models.
+    fn definition_with_defaults(defaults: &str) -> ProviderDefinition {
+        let json = format!(
+            r#"{{
+  "id": "role-prov",
+  "base_url": "https://roles.example.com",
+  "model_list": [
+    {{"id": "big", "status": "active"}},
+    {{"id": "light", "status": "active", "alias": "small"}},
+    {{"id": "old", "status": "retired"}},
+    {{"id": "gone", "status": "deprecated"}},
+    {{"id": "soon", "status": "preview"}}
+  ],
+  "defaults": {defaults}
+}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    /// A role's model is held to the rule for `default_model`, both when
+    /// the definition is validated and when a file carrying the role is loaded.
+    #[test]
+    fn a_role_naming_a_model_the_default_may_not_name_is_refused() {
+        for (model, refusal) in [
+            ("not-there", "`not-there` not found in model_list"),
+            (
+                "old",
+                "`old` is retired but provider is not legacy (deprecated/retired)",
+            ),
+            (
+                "gone",
+                "`gone` is deprecated but provider is not legacy (deprecated/retired)",
+            ),
+            (
+                "soon",
+                "`soon` is preview but provider is not legacy (deprecated/retired)",
+            ),
+            ("   ", "must not be empty"),
+        ] {
+            let roles = format!(r#"{{"model_roles": [{{"role": "haiku", "model": "{model}"}}]}}"#);
+            let err = definition_with_defaults(&roles).validate().unwrap_err();
+            match err {
+                CoreError::Validation { field, reason } => {
+                    assert_eq!(field, "defaults.model_roles");
+                    assert!(
+                        reason.contains("role `haiku`") && reason.contains(refusal),
+                        "got: {reason}"
+                    );
+                }
+                other => panic!("expected a Validation error for `{model}`, got {other:?}"),
+            }
+
+            let defaults = format!(r#"{{"default_model": "{model}"}}"#);
+            let err = definition_with_defaults(&defaults).validate().unwrap_err();
+            match err {
+                CoreError::Validation { field, reason } => {
+                    assert_eq!(field, "defaults.default_model");
+                    assert!(reason.contains(refusal), "got: {reason}");
+                }
+                other => panic!("expected a Validation error for `{model}`, got {other:?}"),
+            }
+        }
+
+        let dir = tmp_dir("role-outside-list");
+        let path = dir.join("bad.json");
+        let outside = definition_with_defaults(
+            r#"{"model_roles": [{"role": "haiku", "model": "not-there"}]}"#,
+        );
+        std::fs::write(&path, serde_json::to_string(&outside).unwrap()).unwrap();
+        let err = load_provider_defs(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("`not-there` not found in model_list"),
+            "got: {err}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn a_role_takes_an_alias_or_a_legacy_model_and_need_not_suit_every_harness() {
+        let roles = r#"{"model_roles": [
+            {"role": "haiku", "model": "small"},
+            {"role": "reviewer", "model": "big"}
+        ]}"#;
+        definition_with_defaults(roles).validate().unwrap();
+
+        let mut legacy =
+            definition_with_defaults(r#"{"model_roles": [{"role": "opus", "model": "old"}]}"#);
+        assert!(legacy.validate().is_err());
+        legacy.status = ProviderStatus::Deprecated;
+        legacy.validate().unwrap();
+    }
+
+    #[test]
+    fn a_role_is_named_once_and_not_blank() {
+        let twice = r#"{"model_roles": [
+            {"role": "haiku", "model": "big"},
+            {"role": "Haiku", "model": "light"}
+        ]}"#;
+        let err = definition_with_defaults(twice)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate model role `Haiku`"), "got: {err}");
+
+        let blank = r#"{"model_roles": [{"role": " ", "model": "big"}]}"#;
+        let err = definition_with_defaults(blank)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("model role must not be empty"), "got: {err}");
+    }
+
+    /// A role the render could never match to a harness's declaration is
+    /// refused at validation, not left for the render to skip.
+    #[test]
+    fn a_role_with_a_control_character_or_surrounding_whitespace_is_refused() {
+        for (role, refusal) in [
+            ("haiku\\n", "contains control characters"),
+            ("h\\taiku", "contains control characters"),
+            (" haiku", "has surrounding whitespace"),
+            ("haiku ", "has surrounding whitespace"),
+        ] {
+            let roles = format!(r#"{{"model_roles": [{{"role": "{role}", "model": "big"}}]}}"#);
+            match definition_with_defaults(&roles).validate().unwrap_err() {
+                CoreError::Validation { field, reason } => {
+                    assert_eq!(field, "defaults.model_roles");
+                    assert!(reason.contains(refusal), "got: {reason}");
+                }
+                other => panic!("expected a Validation error for `{role}`, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn model_roles_round_trip_and_a_definition_without_them_still_loads() {
+        let with_roles = r#"{
+  "id": "roles-rt",
+  "base_url": "https://roles-rt.example.com",
+  "model_list": [{"id": "big", "status": "active"}, {"id": "light", "status": "active"}],
+  "defaults": {
+    "default_model": "big",
+    "model_roles": [{"role": "opus", "model": "big"}, {"role": "haiku", "model": "light"}]
+  }
+}"#;
+        let def: ProviderDefinition = serde_json::from_str(with_roles).unwrap();
+        let json = serde_json::to_string(&def).unwrap();
+        let back: ProviderDefinition = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, def);
+        let yaml = yaml_serde::to_string(&def).unwrap();
+        let from_yaml: ProviderDefinition = yaml_serde::from_str(&yaml).unwrap();
+        assert_eq!(from_yaml.defaults, def.defaults);
+
+        let dir = tmp_dir("roles-load");
+        std::fs::write(dir.join("roles.json"), with_roles).unwrap();
+        std::fs::write(
+            dir.join("plain.json"),
+            single_provider_json("plain-prov", "https://plain.example.com"),
+        )
+        .unwrap();
+        let loaded = load_provider_defs(&dir).unwrap();
+        let from_file = loaded
+            .iter()
+            .find(|p| p.id.as_str() == "roles-rt")
+            .expect("the definition with roles loads");
+        assert_eq!(from_file.defaults, def.defaults);
+        let plain = loaded
+            .iter()
+            .find(|p| p.id.as_str() == "plain-prov")
+            .expect("the definition without roles loads");
+        assert!(plain.defaults.model_roles.is_empty());
+        let text = serde_json::to_string(plain).unwrap();
+        assert!(
+            !text.contains("model_roles"),
+            "an unset list adds no key: {text}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     #[test]
     fn verified_at_format_enforced() {
         let mut def = ProviderDefinition::new(
@@ -2761,6 +3358,78 @@ status: active
         );
         def.verified_at = Some("2026-08-31".to_owned());
         def.validate().unwrap();
+    }
+
+    #[test]
+    fn local_gateway_requires_plain_http_loopback_and_forbids_private_probe_flag() {
+        let mut gw = ProviderDefinition::new(
+            ProviderId::new("local-gw").unwrap(),
+            "http://127.0.0.1:3456/providers/alpha/v1",
+        );
+        gw.local_gateway = true;
+        gw.endpoints.push(EndpointVariant {
+            name: "anthropic".to_owned(),
+            base_url: "http://127.0.0.1:3456/providers/alpha".to_owned(),
+            protocols: vec![Protocol::Anthropic],
+        });
+        gw.health_probes.push(ProbeDefinition {
+            id: "models".to_owned(),
+            kind: crate::health::HealthProbeKind::ModelList,
+            path_suffix: "/models".to_owned(),
+            method: Some("GET".to_owned()),
+            headers: BTreeMap::new(),
+            body_template: None,
+            uses_auth: false,
+            timeout_ms: None,
+            max_response_bytes: None,
+            accepted_status: vec![200],
+            body_contains: Some("data".to_owned()),
+            allow_private_network: false,
+            rate_cost_warning: None,
+        });
+        gw.validate().unwrap();
+
+        let serialized = serde_json::to_string(&gw).unwrap();
+        assert!(
+            serialized.contains("\"local_gateway\":true"),
+            "{serialized}"
+        );
+        let round_trip: ProviderDefinition = serde_json::from_str(&serialized).unwrap();
+        assert!(round_trip.local_gateway);
+
+        let remote = ProviderDefinition::new(
+            ProviderId::new("remote-prov").unwrap(),
+            "https://api.example.com",
+        );
+        assert!(
+            !serde_json::to_string(&remote)
+                .unwrap()
+                .contains("local_gateway")
+        );
+
+        for bad_base in [
+            "https://127.0.0.1:3456/v1",
+            "http://127.0.0.2:3456/v1",
+            "http://10.0.0.1:3456/v1",
+            "http://169.254.169.254/latest",
+            "http://localhost:3456/v1",
+            "https://api.example.com/v1",
+        ] {
+            let mut bad = gw.clone();
+            bad.base_url = bad_base.to_owned();
+            let err = bad.validate().unwrap_err().to_string();
+            assert!(err.contains("local_gateway"), "{bad_base}: {err}");
+        }
+
+        let mut bad_variant = gw.clone();
+        bad_variant.endpoints[0].base_url = "http://10.0.0.2:3456/providers/alpha".to_owned();
+        let err = bad_variant.validate().unwrap_err().to_string();
+        assert!(err.contains("local_gateway"), "{err}");
+
+        let mut bad_probe = gw;
+        bad_probe.health_probes[0].allow_private_network = true;
+        let err = bad_probe.validate().unwrap_err().to_string();
+        assert!(err.contains("allow_private_network"), "{err}");
     }
 
     #[test]
@@ -2832,6 +3501,63 @@ status: active
             value.get("key:providers").is_none(),
             "raw prefix must not become an object: {value}"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_key_writes_land_0600_atomically_and_surface_boundary_warnings() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tmp_dir("api-key-fd-mode-and-warnings");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = write_fake_claude(&bin_dir);
+        let adapter =
+            crate::adapters::claude_code::ClaudeCodeAdapter::with_configured_binary(fake_claude)
+                .unwrap();
+
+        // Pre-existing 0o644 JSON sink with identical content still tightens to 0o600
+        // via staged fd rename without post-rename chmod.
+        let json_dest = dir.join("settings.json");
+        let initial =
+            serde_json::json!({"providers": {"glm": {"apiKey": "sk-same-0123456789abcdef"}}});
+        std::fs::write(&json_dest, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+        std::fs::set_permissions(&json_dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let json_warnings = write_config_field(
+            &json_dest,
+            "key:providers.glm.apiKey",
+            "sk-same-0123456789abcdef",
+            &adapter,
+        )
+        .unwrap();
+        assert!(json_warnings.is_empty(), "{json_warnings:?}");
+        let json_mode = std::fs::metadata(&json_dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(json_mode, 0o600, "json sink must land at 0o600");
+
+        // Pre-existing 0o644 hard-linked .env lands at 0o600 AND surfaces its boundary warning.
+        let env_dest = dir.join(".env");
+        let env_link = dir.join(".env.hardlink");
+        std::fs::write(&env_dest, "OTHER=1\n").unwrap();
+        std::fs::set_permissions(&env_dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&env_dest, &env_link).unwrap();
+
+        let env_warnings =
+            write_env_file(&env_dest, "OPENAI_API_KEY", "sk-env-0123456789abcdef").unwrap();
+        let env_mode = std::fs::metadata(&env_dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(env_mode, 0o600, "env sink must land at 0o600");
+        assert!(
+            env_warnings.iter().any(|w| w.contains("hard link")),
+            "write_env_file must forward boundary warnings: {env_warnings:?}"
+        );
+        assert!(
+            !env_warnings
+                .iter()
+                .any(|w| w.contains("sk-env-0123456789abcdef")),
+            "warnings must never leak the key: {env_warnings:?}"
+        );
+
         drop(std::fs::remove_dir_all(&dir));
     }
 }

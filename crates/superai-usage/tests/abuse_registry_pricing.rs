@@ -2,11 +2,12 @@
 //! data-file fields a provider never asked for, and in fetched catalog
 //! entries, never reach registry output, the pricing cache, or cost rows.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use jiff::Timestamp;
     use rusqlite as _;
@@ -24,20 +25,8 @@ mod tests {
     use thiserror as _;
     use ureq as _;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-abuse-registry-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("abuse-registry", tag)
     }
 
     #[test]
@@ -126,6 +115,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("ts: {e:?}")),
             provider: "anthropic".to_owned(),
             model: "claude-sonnet-4-5".to_owned(),
+            session_id: None,
             input_tokens: 100,
             output_tokens: 40,
             cache_read_tokens: None,

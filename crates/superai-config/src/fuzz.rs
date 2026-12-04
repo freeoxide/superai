@@ -760,7 +760,7 @@ mod tests {
                 );
                 let tmp_path = dir.join(format!("reparse-{iter}.env"));
                 let store_res = crate::env_file::store(&tmp_path, &map);
-                if let Ok(()) = store_res {
+                if store_res.is_ok() {
                     let reload = crate::env_file::load(&tmp_path);
                     assert!(reload.is_ok(), "env re-parse failed at {iter}: {reload:?}");
                     assert_eq!(
@@ -952,7 +952,7 @@ mod tests {
                     ".env" => crate::env_file::edit(&path, |m| {
                         m.insert(format!("FUZZ_KEY_{iter}"), "fuzz_value".to_owned());
                     }),
-                    _ => Ok(()),
+                    _ => Ok(None),
                 }));
             assert!(
                 edit_result.is_ok(),
@@ -960,7 +960,7 @@ mod tests {
             );
             let edit_res = edit_result.expect("catch ok");
 
-            if let Ok(()) = edit_res {
+            if edit_res.is_ok() {
                 let after_bytes = std::fs::read(&path).expect("read after edit");
                 assert!(
                     after_bytes.len() <= MAX_OUTPUT_BYTES,

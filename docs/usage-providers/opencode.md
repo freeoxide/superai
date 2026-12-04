@@ -35,7 +35,8 @@ over `message.data`:
 - `model.providerID`, `model.id` (provider and model ids);
 - `tokens.input`, `tokens.output`, `tokens.reasoning` (reasoning folds into
   output), `tokens.cache.read`, `tokens.cache.write`;
-- `message.time_created` as epoch milliseconds.
+- `message.session_id` (session id, up to 1024 bytes) and
+  `message.time_created` as epoch milliseconds.
 
 Malformed JSON in `data` becomes a counted skip, not a query error. Absent
 token cells read as 0; malformed cells count as unscanned; all-zero rows are

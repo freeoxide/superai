@@ -20,22 +20,22 @@ pub fn load(path: &Path) -> Result<DocumentMut> {
         })
 }
 
-/// Back up, then write through the one mutation boundary; no typed struct
-/// is ever serialized over the source document (DOC-04).
-pub fn store(path: &Path, doc: &DocumentMut) -> Result<()> {
+/// Back up, then write through the mutation boundary, returning its
+/// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
+/// and warnings); no typed struct is ever serialized over the source document (DOC-04).
+pub fn store(path: &Path, doc: &DocumentMut) -> Result<crate::transaction::FileCommitReport> {
     let text = doc.to_string();
     crate::transaction::commit_file(
         "toml-store",
         path,
         text.as_bytes(),
         crate::document::DocumentKind::Toml,
-    )?;
-    Ok(())
+    )
 }
 
 /// Read fresh, apply `edit`, write back only if changed; no-ops keep the
 /// original bytes, changing writes normalize CRLF to LF.
-pub fn edit<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut DocumentMut),
 {
@@ -44,9 +44,9 @@ where
     edit(&mut doc);
     let after = doc.to_string();
     if before == after {
-        return Ok(());
+        return Ok(None);
     }
-    store(path, &doc)
+    store(path, &doc).map(Some)
 }
 
 /// DOC-10 disclosure: changing writes normalize CRLF to LF and may not
@@ -282,5 +282,46 @@ mod tests {
         assert!(after.contains("# comment inside"));
         assert!(after.contains("key = 42"));
         assert!(after.contains("[other]"));
+    }
+
+    /// `edit` and `store` each report a key written into a file others can
+    /// read, stay silent on a private file and on a no-op edit.
+    #[cfg(unix)]
+    #[test]
+    fn edit_and_store_surface_exposure_warning_on_readable_secret_toml() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, path) = scratch("exposed.toml");
+        std::fs::write(&path, "model = \"opus\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let exposed = |warnings: &[String]| {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("644"), "{warnings:?}");
+            assert!(!warnings[0].contains("sk-toml-never-leak"), "{warnings:?}");
+        };
+
+        let edited = edit(&path, |d| {
+            d["api_key"] = toml_edit::value("sk-toml-never-leak");
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        exposed(&edited.warnings);
+
+        exposed(&store(&path, &load(&path).unwrap()).unwrap().warnings);
+
+        assert!(
+            edit(&path, |_| {}).unwrap().is_none(),
+            "a no-op edit writes nothing"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private = edit(&path, |d| {
+            d["model"] = toml_edit::value("sonnet");
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
+        let stored = store(&path, &load(&path).unwrap()).unwrap();
+        assert!(stored.warnings.is_empty(), "{:?}", stored.warnings);
     }
 }

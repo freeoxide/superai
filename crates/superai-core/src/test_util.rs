@@ -1,15 +1,113 @@
 //! Per-test isolated filesystem helper.
 
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// The fixtures a thread created through [`temp_dir_unique`]; it removes
+/// them when it ends, after a panic too.
+struct Fixtures(Vec<PathBuf>);
+
+impl Drop for Fixtures {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            remove_fixture(dir);
+        }
+    }
+}
+
+thread_local! {
+    static FIXTURES: RefCell<Fixtures> = const { RefCell::new(Fixtures(Vec::new())) };
+}
+
+/// Remove one fixture. A test may have left it unreadable, as the checks of
+/// private files do, so the owner's bits go back on first.
+fn remove_fixture(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && meta.is_dir()
+        {
+            let mut permissions = meta.permissions();
+            permissions.set_mode(permissions.mode() | 0o700);
+            if let Err(e) = std::fs::set_permissions(dir, permissions) {
+                eprintln!("superai-core: chmod back failed for {}: {e}", dir.display());
+            }
+        }
+    }
+    #[cfg(windows)]
+    clear_readonly_recursive(dir);
+    if let Err(e) = std::fs::remove_dir_all(dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("superai-core: cleanup failed for {}: {e}", dir.display());
+    }
+}
+
+/// Clear the Windows readonly attribute under `root`: `remove_dir_all`
+/// cannot delete readonly files.
+#[cfg(windows)]
+fn clear_readonly_recursive(root: &Path) {
+    fn visit(path: &Path) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                visit(&entry.path());
+            }
+        } else if meta.is_file() {
+            clear_readonly(path, meta.permissions());
+        }
+    }
+    visit(root);
+}
+
+/// Take the readonly attribute off one file. A `Drop` runs this, so a
+/// failure can only be printed.
+#[cfg(windows)]
+fn clear_readonly(path: &Path, mut permissions: std::fs::Permissions) {
+    if !permissions.readonly() {
+        return;
+    }
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "windows-only path; the readonly attribute is the only permission bit"
+    )]
+    permissions.set_readonly(false);
+    if let Err(e) = std::fs::set_permissions(path, permissions) {
+        eprintln!(
+            "superai-core: clearing readonly failed for {}: {e}",
+            path.display()
+        );
+    }
+}
+
+/// Create a fixture directory, parents included, at most 0755 whatever the
+/// umask: a wider one is refused by the launcher and receipt checks on purpose.
+pub(crate) fn create_fixture_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(path)
+}
+
 /// Create a unique temporary directory for a per-test isolated filesystem
 /// (millis + atomic counter + pid + hash). No `HOME` or cwd mutation.
+/// The thread that asks for it removes it when it ends, after a panic too.
 pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -27,10 +125,44 @@ pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
     ));
     // A test fixture that silently skips creation would fail far away at
     // the first write, so creation errors abort the calling test here.
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    if let Err(e) = create_fixture_dir(&dir) {
         panic!("temp dir creation failed for {}: {e}", dir.display());
     }
+    FIXTURES.with_borrow_mut(|fixtures| fixtures.0.push(dir.clone()));
     dir
+}
+
+/// Set in the child [`also_under_loose_umask`] spawns, so the child runs the
+/// test body instead of spawning again.
+#[cfg(unix)]
+const LOOSE_UMASK_CHILD: &str = "SUPERAI_TEST_LOOSE_UMASK_CHILD";
+
+/// Run the test named `test`, this caller by full name, once more in a child
+/// whose umask is `000` and hold that run to passing: only there is a
+/// directory the code creates closed told from one the umask closed. The
+/// umask belongs to the whole process, so it is never changed here.
+#[cfg(unix)]
+pub(crate) fn also_under_loose_umask(test: &'static str) {
+    if std::env::var_os(LOOSE_UMASK_CHILD).is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current exe: {e}"));
+    let child = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 000 && exec \"$1\" --exact \"$2\"",
+            "umask-child",
+        ])
+        .arg(&exe)
+        .arg(test)
+        .env(LOOSE_UMASK_CHILD, "1")
+        .output()
+        .unwrap_or_else(|e| panic!("spawn the loose-umask child: {e}"));
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "the loose-umask child failed or ran no test: {stdout}"
+    );
 }
 
 /// Cross-platform replacement for unix-only `/tmp/...` literals: a unique,
@@ -54,7 +186,6 @@ pub(crate) fn tmp_abs_str(prefix: &str) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::path::Path;
 
     #[test]
     fn temp_dir_unique_is_isolated_and_exists() {
@@ -64,8 +195,43 @@ mod tests {
         let file = dir.join("probe.txt");
         std::fs::write(&file, b"hello").unwrap();
         assert!(file.exists());
-        drop(std::fs::remove_dir_all(&dir));
-        assert!(!dir.exists());
+    }
+
+    /// A fixture goes with the thread that asked for it, whether that thread
+    /// ended or panicked.
+    #[test]
+    fn fixture_goes_when_its_thread_ends() {
+        let ended = std::thread::spawn(|| temp_dir_unique("core-thread-end"))
+            .join()
+            .expect("the thread ended");
+        // The path leaves the thread before the panic does; a JoinError carries nothing.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let panicked = std::thread::spawn(move || {
+            let dir = temp_dir_unique("core-thread-panic");
+            std::fs::write(dir.join("left.txt"), b"left").unwrap();
+            tx.send(dir).unwrap();
+            panic!("the test failed");
+        })
+        .join();
+        assert!(panicked.is_err(), "the thread ends by panic");
+        let panicked = rx.recv().unwrap();
+        for dir in [ended, panicked] {
+            assert!(!dir.exists(), "{} outlived its thread", dir.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixture_goes_after_the_test_made_it_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::thread::spawn(|| {
+            let dir = temp_dir_unique("core-unreadable");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o333)).unwrap();
+            dir
+        })
+        .join()
+        .expect("the thread ended");
+        assert!(!dir.exists(), "{} outlived its thread", dir.display());
     }
 
     #[test]
@@ -87,7 +253,6 @@ mod tests {
         for h in handles {
             let dir = h.join().expect("thread panicked");
             assert!(seen.insert(dir.clone()), "duplicate dir {dir:?}");
-            drop(std::fs::remove_dir_all(&dir));
         }
         assert_eq!(seen.len(), threads);
     }
@@ -100,7 +265,6 @@ mod tests {
                 dir.exists() && dir.is_dir(),
                 "tmp_abs must be created: {dir:?}"
             );
-            drop(std::fs::remove_dir_all(&dir));
         }
         let s = tmp_abs_str("core-tmp-abs-str");
         assert!(
@@ -111,6 +275,5 @@ mod tests {
             Path::new(&s).exists(),
             "tmp_abs_str dir must be created: {s}"
         );
-        drop(std::fs::remove_dir_all(&s));
     }
 }

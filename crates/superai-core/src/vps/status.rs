@@ -177,6 +177,7 @@ fn cert_expiry(remote: &dyn RemoteHost, domain: &str) -> Result<Option<CertView>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::temp_dir_unique;
     use crate::vps::HostKeyPolicy;
     use crate::vps::TunnelKind;
     use crate::vps::execute::{UpgradeRequest, execute_deploy};
@@ -207,17 +208,9 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("superai-vps-status-{tag}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn status_reports_a_deployed_tls_host_with_cert_expiry() {
-        let dir = temp_dir("tls");
+        let dir = temp_dir_unique("vps-status-tls");
         let remote = FixtureRemote::new("root@203.0.113.10");
         let plan = plan_deploy(&tls_request(&dir), &remote).unwrap();
         execute_deploy(&plan, &remote).unwrap();
@@ -248,7 +241,7 @@ mod tests {
 
     #[test]
     fn status_reports_the_wireguard_tunnel_unit_for_tunnel_deploys() {
-        let dir = temp_dir("wg-status");
+        let dir = temp_dir_unique("vps-status-wg");
         let binary = dir.join("llmproxy");
         std::fs::write(&binary, b"musl-bytes").unwrap();
         let env_file = dir.join("wg.env");
@@ -301,7 +294,7 @@ mod tests {
 
     #[test]
     fn upgrade_then_status_still_reports_tls_facts() {
-        let dir = temp_dir("upgrade-status");
+        let dir = temp_dir_unique("vps-status-upgrade");
         let remote = FixtureRemote::new("root@host");
         let plan = plan_deploy(&tls_request(&dir), &remote).unwrap();
         execute_deploy(&plan, &remote).unwrap();

@@ -607,6 +607,9 @@ fn build_agent(timeout: Duration) -> ureq::Agent {
         // base validation before the token is sent.
         .max_redirects(0)
         .max_redirects_will_error(false)
+        // A proxy named in the environment would carry the loopback request,
+        // the admin token included, off this machine.
+        .proxy(None)
         .user_agent(USER_AGENT)
         .build();
     ureq::Agent::new_with_config(config)

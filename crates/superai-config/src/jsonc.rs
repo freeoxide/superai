@@ -286,26 +286,30 @@ fn jsonc_text(path: &Path, value: impl serde::Serialize) -> Result<String> {
     Ok(text)
 }
 
-fn commit_jsonc(path: &Path, text: &str) -> Result<()> {
+fn commit_jsonc(path: &Path, text: &str) -> Result<crate::transaction::FileCommitReport> {
     crate::transaction::commit_file(
         "jsonc-store",
         path,
         text.as_bytes(),
         crate::document::DocumentKind::JsonC,
-    )?;
-    Ok(())
+    )
 }
 
 /// Back up, then write normalized JSON; refused with `LossyWrite` when the
 /// target carries comments or trailing commas (DOC-05).
-pub fn store(path: &Path, config: &Map<String, Value>) -> Result<()> {
+pub fn store(
+    path: &Path,
+    config: &Map<String, Value>,
+) -> Result<crate::transaction::FileCommitReport> {
     ensure_lossless_write(path)?;
     let text = jsonc_text(path, config)?;
     commit_jsonc(path, &text)
 }
 
-/// [`store`] for any root; same lossless-write gate.
-pub fn store_value(path: &Path, value: &Value) -> Result<()> {
+/// [`store`] for any root, returning the boundary's
+/// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
+/// and warnings); same lossless-write gate.
+pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::FileCommitReport> {
     ensure_lossless_write(path)?;
     let text = jsonc_text(path, value)?;
     commit_jsonc(path, &text)
@@ -313,7 +317,7 @@ pub fn store_value(path: &Path, value: &Value) -> Result<()> {
 
 /// Read fresh, apply `edit`, write back only if changed; no-ops stay
 /// byte-identical, changing edits pass the [`store`] gate.
-pub fn edit<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Map<String, Value>),
 {
@@ -321,13 +325,13 @@ where
     let original = config.clone();
     edit(&mut config);
     if config == original {
-        return Ok(());
+        return Ok(None);
     }
-    store(path, &config)
+    store(path, &config).map(Some)
 }
 
 /// [`edit`] over [`Value`]; same gate.
-pub fn edit_value<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit_value<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Value),
 {
@@ -335,9 +339,9 @@ where
     let original = value.clone();
     edit(&mut value);
     if value == original {
-        return Ok(());
+        return Ok(None);
     }
-    store_value(path, &value)
+    store_value(path, &value).map(Some)
 }
 
 /// DOC-10 disclosure; files carrying JSONC material never reformat (their
@@ -765,5 +769,77 @@ mod tests {
         assert_eq!(map["provider"], Value::String("glm".into()));
         let models = map["models"].as_array().unwrap();
         assert_eq!(models.len(), 2);
+    }
+
+    /// Each of `store`, `edit` and `edit_value` reports a key written into a
+    /// file others can read, stays silent on a private file and on a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn store_and_edits_surface_exposure_warning_on_readable_secret_jsonc() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Comment-free, so the changing writes pass the lossless gate.
+        let (_dir, path) = scratch("exposed.jsonc");
+        std::fs::write(&path, r#"{"model":"opus"}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let exposed = |warnings: &[String]| {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("644"), "{warnings:?}");
+            assert!(!warnings[0].contains("sk-jsonc-never-leak"), "{warnings:?}");
+        };
+
+        let mut map = load(&path).unwrap();
+        map.insert(
+            "api_key".into(),
+            Value::String("sk-jsonc-never-leak".into()),
+        );
+        exposed(&store(&path, &map).unwrap().warnings);
+
+        let edited = edit(&path, |c| {
+            c.insert("model".into(), Value::String("sonnet".into()));
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        exposed(&edited.warnings);
+
+        let edited_value = edit_value(&path, |v| {
+            if let Value::Object(c) = v {
+                c.insert("model".into(), Value::String("opus".into()));
+            }
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        exposed(&edited_value.warnings);
+
+        assert!(
+            edit(&path, |_| {}).unwrap().is_none(),
+            "a no-op edit writes nothing"
+        );
+        assert!(
+            edit_value(&path, |_| {}).unwrap().is_none(),
+            "a no-op edit_value writes nothing"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private = store(&path, &map).unwrap();
+        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
+        let edited = edit(&path, |c| {
+            c.insert("model".into(), Value::String("sonnet".into()));
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        assert!(edited.warnings.is_empty(), "{:?}", edited.warnings);
+        let edited_value = edit_value(&path, |v| {
+            if let Value::Object(c) = v {
+                c.insert("model".into(), Value::String("opus".into()));
+            }
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        assert!(
+            edited_value.warnings.is_empty(),
+            "{:?}",
+            edited_value.warnings
+        );
     }
 }

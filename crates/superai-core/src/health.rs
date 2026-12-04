@@ -233,6 +233,54 @@ pub fn validate_base_url_for_probe(url: &str, allow_private: bool) -> Result<()>
     Ok(())
 }
 
+pub(crate) fn is_plain_http_loopback(url: &str) -> bool {
+    if url
+        .chars()
+        .any(|c| char::is_control(c) || char::is_whitespace(c))
+    {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let Some(authority) = rest.get(..end) else {
+        return false;
+    };
+    if authority.contains(['@', '\\']) {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host != "127.0.0.1" {
+        return false;
+    }
+    if let Some(port) = port
+        && (port.is_empty()
+            || port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(port.parse::<u16>(), Ok(n) if n > 0))
+    {
+        return false;
+    }
+    true
+}
+
+fn validate_local_gateway_url(url: &str) -> Result<()> {
+    if is_plain_http_loopback(url) {
+        return Ok(());
+    }
+    Err(CoreError::Validation {
+        field: "probe.url".to_owned(),
+        reason: format!(
+            "local gateway probe `{}` must use plain http scheme on 127.0.0.1 host",
+            redact_url(url)
+        ),
+    })
+}
+
 const SECRET_QUERY_KEYS: &[&str] = &[
     "api_key", "apikey", "api-key", "key", "token", "secret", "password", "auth", "bearer", "sk-",
 ];
@@ -318,7 +366,11 @@ pub fn health_probe(provider: &ProviderDefinition, config: &HealthConfig) -> Hea
     let effective_allow =
         config.allow_private_network || matches!(provider.auth_style, AuthStyle::None);
     let timeout_ok = validate_timeout(config.timeout).is_ok();
-    let url_res = validate_base_url_for_probe(&provider.base_url, effective_allow);
+    let url_res = if provider.local_gateway {
+        validate_local_gateway_url(&provider.base_url)
+    } else {
+        validate_base_url_for_probe(&provider.base_url, effective_allow)
+    };
     let (valid, status, reason) = match (timeout_ok, url_res) {
         (false, _) => (
             false,
@@ -674,7 +726,7 @@ pub fn execute_probe(
         .unwrap_or_else(|| "GET".to_owned())
         .to_ascii_uppercase();
 
-    let agent = build_probe_agent(timeout);
+    let agent = build_probe_agent(timeout, provider.local_gateway);
     let mut current_url = url;
     let mut send_auth = probe.uses_auth;
     let mut stripped_auth_on_redirect = false;
@@ -971,6 +1023,9 @@ fn validate_execution_url(
     probe: &ProbeDefinition,
     config: &HealthConfig,
 ) -> Result<()> {
+    if provider.local_gateway {
+        return validate_local_gateway_url(url);
+    }
     if url.starts_with("file://") || !url.starts_with("https://") && !url.starts_with("http://") {
         return Err(CoreError::Validation {
             field: "probe.url".to_owned(),
@@ -1036,14 +1091,15 @@ fn dispatch_request(
     }
 }
 
-fn build_probe_agent(timeout: Duration) -> ureq::Agent {
-    // Redirects are handled manually so cross-host auth stripping is real.
-    let config = ureq::Agent::config_builder()
+fn build_probe_agent(timeout: Duration, local_gateway: bool) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .max_redirects(0)
-        .user_agent("superai-health-probe")
-        .build();
-    ureq::Agent::new_with_config(config)
+        .user_agent("superai-health-probe");
+    if local_gateway {
+        builder = builder.proxy(None);
+    }
+    ureq::Agent::new_with_config(builder.build())
 }
 
 #[expect(
@@ -1146,6 +1202,7 @@ mod tests {
             }],
             defaults: ProviderDefaults {
                 default_model: Some("m1".to_owned()),
+                model_roles: Vec::new(),
             },
             ..ProviderDefinition::new(ProviderId::new("test-prov").unwrap(), base_url)
         }
@@ -1639,5 +1696,72 @@ mod tests {
         assert!(!res.valid);
         assert!(res.reason.to_ascii_lowercase().contains("timeout"));
         assert_eq!(res.status, HealthStatus::Timeout);
+    }
+
+    #[test]
+    fn local_gateway_probe_allows_only_plain_http_on_loopback() {
+        let cfg = HealthConfig::default();
+        let mut probe = model_list_probe();
+        probe.uses_auth = false;
+
+        let mut gw = test_provider(
+            "http://127.0.0.1:3456/providers/alpha/v1",
+            AuthStyle::Bearer,
+        );
+        gw.local_gateway = true;
+
+        let ok = health_probe(&gw, &cfg);
+        assert!(ok.valid, "{}", ok.reason);
+        assert!(!ok.allow_private_network);
+        assert!(
+            validate_execution_url(
+                "http://127.0.0.1:3456/providers/alpha/v1/models",
+                &gw,
+                &probe,
+                &cfg
+            )
+            .is_ok()
+        );
+        assert!(validate_execution_url("http://127.0.0.1/models", &gw, &probe, &cfg).is_ok());
+
+        for refused in [
+            "https://127.0.0.1:3456/providers/alpha/v1/models",
+            "http://127.0.0.2:3456/hop",
+            "http://10.255.255.1:9/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+            "http://localhost:3456/v1/models",
+            "http://[::1]:3456/v1/models",
+            "http://127.1:3456/v1/models",
+            "http://2130706433:3456/v1/models",
+            "http://user@127.0.0.1:3456/v1/models",
+            "http://127.0.0.1\\@evil.example/v1/models",
+            "http://127.0.0.1:0/v1/models",
+            "http://127.0.0.1:080/v1/models",
+            "https://api.example.com/v1/models",
+        ] {
+            let err = validate_execution_url(refused, &gw, &probe, &cfg)
+                .expect_err("{refused} must be refused for local_gateway");
+            assert!(err.to_string().contains("127.0.0.1"), "{refused}: {err}");
+
+            let mut moved = gw.clone();
+            moved.base_url = refused.to_owned();
+            let res = health_probe(&moved, &cfg);
+            assert!(!res.valid, "{refused} must fail health_probe");
+        }
+
+        let unmarked = test_provider(
+            "http://127.0.0.1:3456/providers/alpha/v1",
+            AuthStyle::Bearer,
+        );
+        assert!(!health_probe(&unmarked, &cfg).valid);
+        assert!(
+            validate_execution_url(
+                "http://127.0.0.1:3456/providers/alpha/v1/models",
+                &unmarked,
+                &probe,
+                &cfg,
+            )
+            .is_err()
+        );
     }
 }

@@ -769,13 +769,13 @@ fn spawn_daemon_process(config: &DaemonStartConfig, port: u16) -> Result<(duct::
     for (k, v) in &env {
         cmd = cmd.env(k, v);
     }
-    let handle = cmd
-        .unchecked()
-        .start()
-        .map_err(|e| CoreError::BinaryDetection {
-            binary: config.executable.clone(),
-            reason: format!("failed to spawn daemon `{}`: {e}", config.executable),
-        })?;
+    let handle = crate::process::spawn_under_pipe_lock(|| {
+        crate::process::retrying_busy(|| cmd.unchecked().start())
+    })
+    .map_err(|e| CoreError::BinaryDetection {
+        binary: config.executable.clone(),
+        reason: format!("failed to spawn daemon `{}`: {e}", config.executable),
+    })?;
     let Some(pid) = handle.pids().first().copied() else {
         return Err(CoreError::BinaryDetection {
             binary: config.executable.clone(),

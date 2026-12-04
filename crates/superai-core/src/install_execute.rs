@@ -18,9 +18,10 @@ use crate::ids::HarnessId;
 use crate::install_catalog::{
     CommandTokens, InstallCatalog, InstallCatalogEntry, InstallMethodKind,
 };
-use crate::install_plan::InstallPlan;
+use crate::install_plan::{InstallPlan, PlanState};
 use crate::process::{
-    ExecuteOpts, MAX_OUTPUT_BYTES, ProcessOutput, display_command, extract_version, run_command,
+    ExecuteOpts, MAX_OUTPUT_BYTES, ProcessOutput, ProcessRunner, display_command, extract_version,
+    run_command,
 };
 use crate::registry::{Registry, now_iso8601};
 use crate::toride_bridge::{HostPlatform, TorideBridge, routed_install_version};
@@ -189,6 +190,27 @@ fn receipt_path(home: &Path, harness: &str, method: &InstallMethodKind) -> PathB
     receipts_root(home).join(format!("{harness}-{}.json", method_id(method)))
 }
 
+/// Check existing ancestors before creating the receipts directory with at most
+/// 0755 bits, then re-check the final directory.
+fn ensure_receipts_dir(home: &Path) -> Result<(), CoreError> {
+    let root = receipts_root(home);
+    superai_config::permissions::check_dir_or_ancestors_not_world_writable(&root)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(&root).map_err(|e| CoreError::InvalidPath {
+        kind: "install_receipts".to_owned(),
+        value: root.display().to_string(),
+        reason: format!("cannot create receipts dir: {e}"),
+    })?;
+    superai_config::permissions::check_dir_not_world_writable(&root)?;
+    Ok(())
+}
+
 /// Persist a verified receipt for an explicit `(harness, method)` key (PKG-06);
 /// called only after `verify_install` claimed a NEW install.
 pub fn persist_receipt(
@@ -197,14 +219,8 @@ pub fn persist_receipt(
     receipt: &InstallReceipt,
 ) -> Result<PathBuf, CoreError> {
     receipt.validate()?;
+    ensure_receipts_dir(home)?;
     let path = receipt_path(home, harness.as_str(), &receipt.method);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| CoreError::InvalidPath {
-            kind: "install_receipts".to_owned(),
-            value: parent.display().to_string(),
-            reason: format!("cannot create receipts dir: {e}"),
-        })?;
-    }
     let bytes = serde_json::to_vec_pretty(receipt).map_err(|e| CoreError::Validation {
         field: "receipt".to_owned(),
         reason: format!("serialize receipt failed: {e}"),
@@ -219,20 +235,63 @@ pub fn persist_receipt(
     Ok(path)
 }
 
+/// The receipts directory's entries, or `None` before any exists. Refuses a
+/// directory other users can write to, where a planted receipt would pass as proof.
+fn read_receipts_dir(home: &Path) -> Result<Option<std::fs::ReadDir>, CoreError> {
+    let root = receipts_root(home);
+    let unreadable = |e: std::io::Error| CoreError::InvalidPath {
+        kind: "install_receipts".to_owned(),
+        value: root.display().to_string(),
+        reason: format!("cannot read receipts dir: {e}"),
+    };
+    match superai_config::permissions::check_dir_not_world_writable(&root) {
+        Ok(()) => {}
+        // A missing directory is for the read below to report on every
+        // platform: off unix the check passes without looking.
+        Err(superai_config::ConfigError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(superai_config::ConfigError::Io { source, .. }) => return Err(unreadable(source)),
+        Err(e) => return Err(CoreError::Config(e)),
+    }
+    match std::fs::read_dir(&root) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(e)),
+    }
+}
+
+/// Read and validate the receipt stored at `path`; an unparseable file is
+/// an error (fail closed), never silently skipped.
+fn read_receipt(path: &Path) -> Result<InstallReceipt, CoreError> {
+    let bytes = std::fs::read(path).map_err(|e| CoreError::InvalidPath {
+        kind: "install_receipt".to_owned(),
+        value: path.display().to_string(),
+        reason: format!("cannot read receipt: {e}"),
+    })?;
+    let receipt: InstallReceipt =
+        serde_json::from_slice(&bytes).map_err(|e| CoreError::Validation {
+            field: "install_receipt".to_owned(),
+            reason: format!("invalid receipt at {}: {e}", path.display()),
+        })?;
+    receipt.validate()?;
+    Ok(receipt)
+}
+
+/// Whether two paths name the same physical binary: equal as written, or
+/// equal once both resolve through symlinks.
+fn same_binary_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
 /// Load every persisted receipt under `home` (PKG-06); unparseable files are
 /// errors (fail closed), never silently skipped.
 pub fn load_receipts(home: &Path) -> Result<Vec<InstallReceipt>, CoreError> {
-    let root = receipts_root(home);
-    let entries = match std::fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(CoreError::InvalidPath {
-                kind: "install_receipts".to_owned(),
-                value: root.display().to_string(),
-                reason: format!("cannot read receipts dir: {e}"),
-            });
-        }
+    let Some(entries) = read_receipts_dir(home)? else {
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -240,71 +299,52 @@ pub fn load_receipts(home: &Path) -> Result<Vec<InstallReceipt>, CoreError> {
         if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
-        let bytes = std::fs::read(&path).map_err(|e| CoreError::InvalidPath {
-            kind: "install_receipt".to_owned(),
-            value: path.display().to_string(),
-            reason: format!("cannot read receipt: {e}"),
-        })?;
-        let receipt: InstallReceipt =
-            serde_json::from_slice(&bytes).map_err(|e| CoreError::Validation {
-                field: "install_receipt".to_owned(),
-                reason: format!("invalid receipt at {}: {e}", path.display()),
-            })?;
-        receipt.validate()?;
-        out.push(receipt);
+        out.push(read_receipt(&path)?);
     }
     out.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     Ok(out)
 }
 
-/// Find the persisted receipt for `(harness, method)` (PKG-08 ownership
-/// preflight). `method: None` matches any method's receipt for the harness.
-pub fn find_receipt(
+/// The receipt that names the binary at `path`; one for another copy of the
+/// harness proves nothing. Two naming it through different managers are an error.
+fn receipt_for_path(
     home: &Path,
     harness: &HarnessId,
-    method: Option<&InstallMethodKind>,
+    path: &Path,
 ) -> Result<Option<InstallReceipt>, CoreError> {
-    let root = receipts_root(home);
     let prefix = format!("{}-", harness.as_str());
-    let wanted = method.map(|m| format!("{prefix}{}.json", method_id(m)));
-    let entries = match std::fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(CoreError::InvalidPath {
-                kind: "install_receipts".to_owned(),
-                value: root.display().to_string(),
-                reason: format!("cannot read receipts dir: {e}"),
-            });
-        }
-    };
+    let entries = read_receipts_dir(home)?.into_iter().flatten();
+    let mut found: Option<(PathBuf, InstallReceipt)> = None;
     for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path
+        let file = entry.path();
+        let name = file
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         if !name.starts_with(&prefix) || !name.to_ascii_lowercase().ends_with(".json") {
             continue;
         }
-        if let Some(w) = &wanted
-            && name != *w
-        {
+        let receipt = read_receipt(&file)?;
+        if !same_binary_path(&receipt.path, path) {
             continue;
         }
-        let bytes = std::fs::read(&path).map_err(|e| CoreError::InvalidPath {
-            kind: "install_receipt".to_owned(),
-            value: path.display().to_string(),
-            reason: format!("cannot read receipt: {e}"),
-        })?;
-        let receipt: InstallReceipt =
-            serde_json::from_slice(&bytes).map_err(|e| CoreError::Validation {
-                field: "install_receipt".to_owned(),
-                reason: format!("invalid receipt at {}: {e}", path.display()),
-            })?;
-        receipt.validate()?;
-        return Ok(Some(receipt));
+        if let Some((first_file, first)) = &found
+            && first.method != receipt.method
+        {
+            let says = |file: &Path, receipt: &InstallReceipt| {
+                format!(
+                    "{} records an install by `{}`",
+                    file.display(),
+                    receipt.method
+                )
+            };
+            return Err(CoreError::AmbiguousOwnership {
+                path: path.to_path_buf(),
+                evidence: vec![says(first_file, first), says(&file, &receipt)],
+            });
+        }
+        found = Some((file, receipt));
     }
-    Ok(None)
+    Ok(found.map(|(_, receipt)| receipt))
 }
 
 pub(crate) fn availability_argv(
@@ -399,7 +439,7 @@ fn version_satisfies(requested: &str, detected: &str) -> bool {
     req_clean == det_token_clean
 }
 
-fn smoke_probe(path: &Path) -> Result<(), CoreError> {
+fn smoke_probe(path: &Path, detect_opts: &DetectOptions) -> Result<(), CoreError> {
     let exe_str = path.to_string_lossy().into_owned();
     let sets: Vec<Vec<String>> = vec![
         vec!["--help".to_owned()],
@@ -418,7 +458,7 @@ fn smoke_probe(path: &Path) -> Result<(), CoreError> {
         redact: false,
     };
     for args in &sets {
-        match run_command(&exe_str, args, &opts) {
+        match detect_opts.runner().run(&exe_str, args, &opts) {
             Ok(out) => {
                 let combined = format!("{} {}", out.stdout, out.stderr).to_ascii_lowercase();
                 if combined.contains("help")
@@ -515,12 +555,7 @@ pub fn verify_install(
     // Same canonical path means the same physical binary: an unknown version
     // on either side is "unknown, not new". A real version change upgrades.
     let pre_has_same = pre_detections.iter().any(|pre| {
-        let same_path = pre.path == best.path
-            || std::fs::canonicalize(&pre.path)
-                .ok()
-                .zip(std::fs::canonicalize(&best.path).ok())
-                .is_some_and(|(a, b)| a == b);
-        if !same_path {
+        if !same_binary_path(&pre.path, &best.path) {
             return false;
         }
         match (&pre.version, &best.version) {
@@ -612,7 +647,7 @@ pub fn verify_install(
         });
     }
 
-    smoke_probe(&best.path)?;
+    smoke_probe(&best.path, detect_opts)?;
 
     let receipt = InstallReceipt {
         method: requested_method.clone(),
@@ -626,8 +661,57 @@ pub fn verify_install(
     Ok(Some(receipt))
 }
 
-/// Execute an install plan and verify it (PKG-05 + PKG-06). External/Direct
-/// plans refuse typed (PKG-10); a satisfying binary on disk declines (PKG-07).
+/// The catalog entry a plan names. A harness outside the catalog has no entry
+/// to hold the plan against, so it is refused here.
+fn catalog_entry(harness: &str) -> Result<&'static InstallCatalogEntry, CoreError> {
+    let id = HarnessId::new(harness).map_err(|e| CoreError::Validation {
+        field: "harness".to_owned(),
+        reason: format!("invalid harness in plan: {e}"),
+    })?;
+    let catalog = InstallCatalog::embedded()?;
+    catalog.get(&id).ok_or_else(|| CoreError::Validation {
+        field: "harness".to_owned(),
+        reason: format!("harness `{id}` not in install catalog"),
+    })
+}
+
+/// An entry that needs administrator rights is refused here: superai never
+/// elevates and never prompts. This runs first, before detection can spawn a probe.
+fn refuse_elevation(
+    harness: &str,
+    operation: &'static str,
+    requires_admin: bool,
+    docs: &str,
+) -> Result<(), CoreError> {
+    if requires_admin {
+        return Err(CoreError::ElevationRequired {
+            harness: harness.to_owned(),
+            operation,
+            instructions: docs.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Every plan is built as a preview. Until it is confirmed it is refused
+/// here, before any detection probe or package manager call.
+fn refuse_preview(
+    harness: &str,
+    operation: &'static str,
+    state: PlanState,
+) -> Result<(), CoreError> {
+    if state == PlanState::Preview {
+        return Err(CoreError::PlanNotConfirmed {
+            harness: harness.to_owned(),
+            operation,
+        });
+    }
+    Ok(())
+}
+
+/// Execute an install plan and verify it (PKG-05 + PKG-06). An unconfirmed
+/// plan, External/Direct plans and an entry needing admin refuse typed (PKG-10);
+/// a satisfying binary on disk declines (PKG-07).
 pub fn execute_and_verify(
     plan: &InstallPlan,
     detect_opts: &DetectOptions,
@@ -646,6 +730,23 @@ fn execute_and_verify_with_bridge(
     home: &Path,
     bridge: &TorideBridge,
 ) -> Result<Option<InstallReceipt>, CoreError> {
+    refuse_elevation(&plan.harness, "install", plan.requires_admin, &plan.docs)?;
+    let entry = catalog_entry(&plan.harness)?;
+    execute_and_verify_for_entry(plan, entry, detect_opts, redact, home, bridge)
+}
+
+/// [`execute_and_verify_with_bridge`] over the catalog entry. The entry's own
+/// claim to elevation is read here, since a plan is data.
+fn execute_and_verify_for_entry(
+    plan: &InstallPlan,
+    entry: &InstallCatalogEntry,
+    detect_opts: &DetectOptions,
+    redact: bool,
+    home: &Path,
+    bridge: &TorideBridge,
+) -> Result<Option<InstallReceipt>, CoreError> {
+    refuse_elevation(&plan.harness, "install", entry.requires_admin, &entry.docs)?;
+    refuse_preview(&plan.harness, "install", plan.state)?;
     let harness = HarnessId::new(&plan.harness).map_err(|e| CoreError::Validation {
         field: "harness".to_owned(),
         reason: format!("invalid harness in plan: {e}"),
@@ -656,11 +757,6 @@ fn execute_and_verify_with_bridge(
             instructions: format!("{} ({})", external.docs, external.reason),
         });
     }
-    let catalog = InstallCatalog::embedded()?;
-    let entry = catalog.get(&harness).ok_or_else(|| CoreError::Validation {
-        field: "harness".to_owned(),
-        reason: format!("harness `{harness}` not in catalog"),
-    })?;
     let pre = detect_all_for_entry(entry, detect_opts);
 
     let requested = plan.version.as_deref().or(plan.channel.as_deref());
@@ -679,7 +775,10 @@ fn execute_and_verify_with_bridge(
     }
 
     plan.command_preview.validate()?;
-    run_install(entry, plan, requested, redact, bridge)?;
+    // Refused before the package manager runs: no receipt could be recorded
+    // afterwards, and the binary would stay installed and unowned.
+    ensure_receipts_dir(home)?;
+    run_install(entry, plan, requested, redact, detect_opts, bridge)?;
 
     let receipt = verify_install(&harness, requested, &plan.method, &pre, detect_opts)?;
     if let Some(receipt) = &receipt {
@@ -696,6 +795,7 @@ fn run_install(
     plan: &InstallPlan,
     requested: Option<&str>,
     redact: bool,
+    detect_opts: &DetectOptions,
     bridge: &TorideBridge,
 ) -> Result<ProcessOutput, CoreError> {
     match plan.method {
@@ -715,7 +815,7 @@ fn run_install(
             },
         ),
         InstallMethodKind::Mise => {
-            let out = run_command(
+            let out = detect_opts.runner().run(
                 &plan.command_preview.executable,
                 &plan.command_preview.args,
                 &structured_opts(redact),
@@ -732,11 +832,7 @@ fn run_install(
                     reason: format!(
                         "install command `{display}` failed with {:?}: {}",
                         out.exit_code,
-                        if redact {
-                            "[REDACTED]"
-                        } else {
-                            out.stderr.trim()
-                        }
+                        out.stderr.trim()
                     ),
                 });
             }
@@ -769,12 +865,31 @@ pub struct CompatImpact {
     pub reason: String,
 }
 
+/// How an update reaches the binary (PKG-07): through the package manager
+/// proven to have installed it, or through the vendor's own updater in the
+/// installed binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateRoute {
+    /// A package manager method; `UpdatePlan::method` names it.
+    #[default]
+    Method,
+    /// The vendor's updater, run as the installed binary at
+    /// `UpdatePlan::current_path`; no receipt names the install, so none is
+    /// written.
+    VendorUpdater,
+}
+
 /// Update plan preview (PKG-07).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatePlan {
     /// Harness being updated.
     pub harness: String,
-    /// Method that will be used (native to current install).
+    /// Route the update takes.
+    #[serde(default)]
+    pub route: UpdateRoute,
+    /// Method that will be used (native to current install). With the
+    /// vendor route this is a catalog method used as a reference label.
     pub method: InstallMethodKind,
     /// Official package name.
     pub package_name: String,
@@ -798,9 +913,21 @@ pub struct UpdatePlan {
     pub blocked_reason: Option<String>,
     /// Documentation link.
     pub docs: String,
+    /// Moved to `Confirmed` by [`confirm`](Self::confirm) alone. It travels
+    /// in no serialized plan, so a plan read back from data must be confirmed
+    /// again before an executor runs it.
+    #[serde(skip)]
+    pub state: PlanState,
 }
 
 impl UpdatePlan {
+    /// Mark the plan as accepted after its preview was shown to the user.
+    #[must_use]
+    pub fn confirm(mut self) -> Self {
+        self.state = PlanState::Confirmed;
+        self
+    }
+
     /// Human display of the update command.
     pub fn command_display(&self) -> String {
         self.command_preview.display()
@@ -857,7 +984,7 @@ fn update_compat_for_versions(current: Option<&str>, available: &str) -> (bool, 
 fn fetch_available_version(
     entry: &InstallCatalogEntry,
     method: &InstallMethodKind,
-    _detect_opts: &DetectOptions,
+    detect_opts: &DetectOptions,
     injected_available: Option<&str>,
 ) -> Option<String> {
     if let Some(v) = injected_available {
@@ -877,7 +1004,10 @@ fn fetch_available_version(
         redact: false,
     };
     let (executable, args) = availability_argv(method, &method_entry.package_name);
-    let out = run_command(executable, &args, &exec_opts).ok()?;
+    let out = detect_opts
+        .runner()
+        .run(executable, &args, &exec_opts)
+        .ok()?;
     if !out.success {
         return None;
     }
@@ -916,8 +1046,8 @@ fn fetch_available_version(
     })
 }
 
-/// Plan an update for `harness` (PKG-07): detect current, fetch available,
-/// compute compat impact, return a preview; never executes.
+/// Plan, never run, an update for `harness` (PKG-07): through a method a
+/// listing or a receipt proves, else the vendor's own updater, else a typed refusal.
 #[expect(
     clippy::too_many_lines,
     reason = "each PKG step runs as one verify/probe/plan flow; splitting scatters the transaction state"
@@ -928,6 +1058,7 @@ pub fn plan_update(
     registry: Option<&Registry>,
     explicit_accept: bool,
     injected_available: Option<&str>,
+    home: &Path,
 ) -> Result<UpdatePlan, CoreError> {
     let catalog = InstallCatalog::embedded()?;
     let entry = catalog.get(harness).ok_or_else(|| CoreError::Validation {
@@ -936,47 +1067,99 @@ pub fn plan_update(
     })?;
 
     let detections = detect_all_for_entry(entry, detect_opts);
-    let best = select_best_detection(&detections);
-    let (current_version, current_path, method) = if let Some(d) = best {
-        let method = detection_source_to_method(&d.source).unwrap_or_else(|| {
-            entry
-                .methods
-                .first()
-                .map_or(InstallMethodKind::Npm, |m| m.kind.clone())
-        });
-        (d.version.clone(), Some(d.path.clone()), method)
-    } else {
-        let default_method = entry.methods.first().ok_or_else(|| CoreError::Validation {
-            field: "methods".to_owned(),
-            reason: format!("no install methods for `{harness}`"),
-        })?;
-        (None, None, default_method.kind.clone())
-    };
+    let best = select_best_detection(&detections).ok_or_else(|| CoreError::Verification {
+        path: PathBuf::from(harness.as_str()),
+        kind: "detect".to_owned(),
+        reason: format!("`{harness}` is not installed: detection found no executable to update"),
+    })?;
+    let (current_version, current_path) = (best.version.clone(), Some(best.path.clone()));
 
-    let method_entry = entry
-        .methods
-        .iter()
-        .find(|m| m.kind == method)
-        .ok_or_else(|| CoreError::Validation {
-            field: "method".to_owned(),
-            reason: format!("method `{method}` not in catalog for `{harness}`"),
-        })?;
-    let command_preview = match method {
-        InstallMethodKind::Npm
-        | InstallMethodKind::Homebrew
-        | InstallMethodKind::HomebrewCask
-        | InstallMethodKind::Cargo
-        | InstallMethodKind::Pipx
-        | InstallMethodKind::Uv => crate::toride_bridge::preview_update(entry, &method)?,
-        InstallMethodKind::Mise => CommandTokens {
-            executable: "mise".to_owned(),
-            args: vec!["upgrade".to_owned(), method_entry.package_name.clone()],
-        },
-        InstallMethodKind::Direct | InstallMethodKind::External => CommandTokens {
-            executable: "open".to_owned(),
-            args: vec![entry.docs.clone()],
-        },
-    };
+    let (route, method, method_entry, command_preview) =
+        match resolve_provenance(entry, home, harness, best)? {
+            Provenance::Method { method, .. } => {
+                let method_entry =
+                    entry
+                        .methods
+                        .iter()
+                        .find(|m| m.kind == method)
+                        .ok_or_else(|| CoreError::Validation {
+                            field: "method".to_owned(),
+                            reason: format!("method `{method}` not in catalog for `{harness}`"),
+                        })?;
+                let preview = match method {
+                    InstallMethodKind::Npm
+                    | InstallMethodKind::Homebrew
+                    | InstallMethodKind::HomebrewCask
+                    | InstallMethodKind::Cargo
+                    | InstallMethodKind::Pipx
+                    | InstallMethodKind::Uv => {
+                        crate::toride_bridge::preview_update(entry, &method)?
+                    }
+                    InstallMethodKind::Mise => CommandTokens {
+                        executable: "mise".to_owned(),
+                        args: vec!["upgrade".to_owned(), method_entry.package_name.clone()],
+                    },
+                    InstallMethodKind::Direct | InstallMethodKind::External => CommandTokens {
+                        executable: "open".to_owned(),
+                        args: vec![entry.docs.clone()],
+                    },
+                };
+                (UpdateRoute::Method, method, method_entry, preview)
+            }
+            Provenance::VendorUpdater { self_update } => {
+                // Only the detection's own path is ever run, and only absolute.
+                if !best.path.is_absolute() {
+                    return Err(CoreError::InstallProvenanceUnknown {
+                        harness: harness.as_str().to_owned(),
+                        path: Some(best.path.clone()),
+                        reason: format!(
+                            "found by `{}` at a relative path, so the vendor updater cannot \
+                             be run by absolute path",
+                            best.source
+                        ),
+                        instructions: format!(
+                            "update it the way it was installed, see {}",
+                            entry.docs
+                        ),
+                    });
+                }
+                let method_entry = entry
+                    .methods
+                    .iter()
+                    .find(|m| {
+                        !matches!(
+                            m.kind,
+                            InstallMethodKind::Direct | InstallMethodKind::External
+                        )
+                    })
+                    .or_else(|| entry.methods.first())
+                    .ok_or_else(|| CoreError::Validation {
+                        field: "methods".to_owned(),
+                        reason: format!("`{harness}` declares no install method"),
+                    })?;
+                (
+                    UpdateRoute::VendorUpdater,
+                    method_entry.kind.clone(),
+                    method_entry,
+                    CommandTokens {
+                        executable: best.path.to_string_lossy().into_owned(),
+                        args: self_update.args,
+                    },
+                )
+            }
+            Provenance::None => {
+                return Err(CoreError::InstallProvenanceUnknown {
+                    harness: harness.as_str().to_owned(),
+                    path: Some(best.path.clone()),
+                    reason: format!(
+                        "found by `{}` and no install receipt names it, so no package manager \
+                         may update it",
+                        best.source
+                    ),
+                    instructions: format!("update it the way it was installed, see {}", entry.docs),
+                });
+            }
+        };
     command_preview.validate()?;
 
     let available_version =
@@ -987,26 +1170,40 @@ pub fn plan_update(
     let support_note = catalog_entry.map_or("unknown harness".to_owned(), |e| {
         format!("{} support: {}", e.display_name, e.support)
     });
-    let (cur_compat, new_compat, reason) = if let Some(avail) = available_version.as_deref() {
-        update_compat_for_versions(current_version.as_deref(), avail)
-    } else {
+    // The vendor route takes the registry's answer as a reference only: the
+    // vendor publishes minutes apart from the registry, and its updater
+    // alone decides the target, so that answer never blocks the update.
+    let vendor_reference = |unknown: &str| {
         (
-            false,
-            false,
-            "available version unknown, cannot assess compat".to_owned(),
+            true,
+            true,
+            format!("vendor updater picks the target; registry says {unknown}"),
         )
     };
+    let compat = |unknown: &str| match available_version.as_deref() {
+        Some(avail) if route == UpdateRoute::Method => {
+            update_compat_for_versions(current_version.as_deref(), avail)
+        }
+        Some(avail) => {
+            let (_, _, reference) = update_compat_for_versions(current_version.as_deref(), avail);
+            (
+                true,
+                true,
+                format!("vendor updater picks the target; registry says {reference}"),
+            )
+        }
+        None if route == UpdateRoute::VendorUpdater => vendor_reference("nothing"),
+        None => (false, false, unknown.to_owned()),
+    };
+    let (cur_compat, new_compat, reason) =
+        compat("available version unknown, cannot assess compat");
     if let Some(reg) = registry {
         for inst in reg.instances() {
             if inst.harness.as_str() != harness.as_str() {
                 continue;
             }
             let inst_name = inst.name.as_str().to_owned();
-            let (_c, n, r) = if let Some(avail) = available_version.as_deref() {
-                update_compat_for_versions(current_version.as_deref(), avail)
-            } else {
-                (false, false, "available version unknown".to_owned())
-            };
+            let (_c, n, r) = compat("available version unknown");
             compat_impacts.push(CompatImpact {
                 instance: inst_name,
                 harness: harness.as_str().to_owned(),
@@ -1047,6 +1244,7 @@ pub fn plan_update(
 
     Ok(UpdatePlan {
         harness: harness.as_str().to_owned(),
+        route,
         method,
         package_name: method_entry.package_name.clone(),
         current_version,
@@ -1059,82 +1257,186 @@ pub fn plan_update(
         blocked,
         blocked_reason,
         docs: entry.docs.clone(),
+        state: PlanState::Preview,
     })
 }
 
+/// How a detection was installed, when its source says. An app bundle on disk
+/// says nothing: it may have been downloaded by hand, so it proves no cask.
 fn detection_source_to_method(source: &DetectionSource) -> Option<InstallMethodKind> {
     match source {
         DetectionSource::MiseShim | DetectionSource::MiseManaged => Some(InstallMethodKind::Mise),
         DetectionSource::Homebrew => Some(InstallMethodKind::Homebrew),
+        DetectionSource::HomebrewCask => Some(InstallMethodKind::HomebrewCask),
         DetectionSource::Npm => Some(InstallMethodKind::Npm),
         DetectionSource::Cargo => Some(InstallMethodKind::Cargo),
-        DetectionSource::AppBundle => Some(InstallMethodKind::HomebrewCask),
-        DetectionSource::Path
+        DetectionSource::Pipx => Some(InstallMethodKind::Pipx),
+        DetectionSource::Uv => Some(InstallMethodKind::Uv),
+        DetectionSource::AppBundle
+        | DetectionSource::Path
         | DetectionSource::ConfiguredBinary
         | DetectionSource::SystemPackage => None,
     }
 }
 
-/// Injection seam for update-plan command execution: production runs the real
-/// package manager; tests inject a fake, never a real `npm`/`brew`/`cargo`.
-pub trait UpdateCommandRunner {
-    /// Run the update command. `executable`/`args` mirror the plan's
-    /// `command_preview`; `redact` selects redacted output handling.
-    fn run(
-        &self,
-        executable: &str,
-        args: &[String],
-        redact: bool,
-    ) -> Result<ProcessOutput, CoreError>;
+/// How a detected binary is proven to have been installed. `Method` carries
+/// the superai receipt for that exact binary when one exists.
+enum Provenance {
+    Method {
+        method: InstallMethodKind,
+        receipt: Option<InstallReceipt>,
+    },
+    /// No manager is proven, but the binary sits where the vendor's own
+    /// installer puts it, so the vendor's updater may run. Never a receipt.
+    VendorUpdater {
+        self_update: crate::install_catalog::SelfUpdate,
+    },
+    /// No manager is proven, so none may touch the binary.
+    None,
 }
 
-#[derive(Default)]
-struct SystemUpdateRunner {
+/// A manager listing outranks the receipt, the receipt outranks the path
+/// shape, and the shape is only a guess: it never overrides either proof.
+fn resolve_provenance(
+    entry: &InstallCatalogEntry,
+    home: &Path,
+    harness: &HarnessId,
+    detection: &Detection,
+) -> Result<Provenance, CoreError> {
+    let receipt = receipt_for_path(home, harness, &detection.path)?;
+    let by_receipt = receipt.as_ref().map(|r| r.method.clone());
+    let by_listing = std::iter::once(&detection.source)
+        .chain(detection.also_found_by.iter())
+        .find_map(detection_source_to_method);
+    Ok(match by_listing.or(by_receipt) {
+        Some(method) => Provenance::Method { method, receipt },
+        None => match crate::install_catalog::self_update_for_path(entry, &detection.path)
+            .filter(|self_update| self_update.executable == detection.executable)
+        {
+            Some(self_update) => Provenance::VendorUpdater {
+                self_update: self_update.clone(),
+            },
+            None => Provenance::None,
+        },
+    })
+}
+
+/// How `detection` was installed, or the typed refusal that says to `verb`
+/// the harness the way it was installed. A vendor updater is no method, so
+/// it never lets a package manager at the binary.
+fn require_provenance(
+    entry: &InstallCatalogEntry,
+    home: &Path,
+    harness: &HarnessId,
+    detection: &Detection,
+    verb: &str,
+) -> Result<(InstallMethodKind, Option<InstallReceipt>), CoreError> {
+    let proven = resolve_provenance(entry, home, harness, detection)?;
+    let Provenance::Method { method, receipt } = proven else {
+        return Err(CoreError::InstallProvenanceUnknown {
+            harness: harness.as_str().to_owned(),
+            path: Some(detection.path.clone()),
+            reason: format!(
+                "found by `{}` and no install receipt names it, so no package manager may \
+                 {verb} it",
+                detection.source
+            ),
+            instructions: format!("{verb} it the way it was installed, see {}", entry.docs),
+        });
+    };
+    Ok((method, receipt))
+}
+
+/// What an executed update did (PKG-07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateOutcome {
+    /// The installed version did not change: a method route ran no update
+    /// command because it satisfies the available one, or the vendor updater ran.
+    AlreadyUpToDate {
+        /// The installed version, unchanged.
+        version: String,
+    },
+    /// The update command ran and the binary now proves a version the
+    /// available one admits, or on the vendor route a higher one than before.
+    Updated {
+        /// Version detected before the command, when a probe reported one.
+        from: Option<String>,
+        /// Version verified after the command.
+        to: String,
+    },
+}
+
+#[derive(Debug, Default)]
+struct BridgeRunner {
     bridge: TorideBridge,
 }
 
-impl UpdateCommandRunner for SystemUpdateRunner {
+impl ProcessRunner for BridgeRunner {
     fn run(
         &self,
         executable: &str,
         args: &[String],
-        redact: bool,
+        opts: &ExecuteOpts,
     ) -> Result<ProcessOutput, CoreError> {
         // The previewed tokens for the six kinds are toride-generated argv;
         // the bridge routes them through backend update under its posture.
-        if let Some(routed) = self.bridge.update_by_argv(executable, args, redact) {
+        if let Some(routed) = self.bridge.update_by_argv(executable, args, opts.redact) {
             return routed;
         }
-        run_command(executable, args, &structured_opts(redact))
+        run_command(executable, args, opts)
     }
 }
 
-/// Execute an update plan (PKG-07): refuse blocked unless accepted, refuse
-/// external/direct typed (PKG-10), run, then strictly validate the new version.
+/// The version of the best-detected binary, cleaned; `None` when nothing is
+/// detected or no probe reported a version.
+fn detected_version(entry: &InstallCatalogEntry, detect_opts: &DetectOptions) -> Option<String> {
+    select_best_detection(&detect_all_for_entry(entry, detect_opts))
+        .and_then(|d| d.version.as_deref())
+        .map(|raw| extract_version(raw).unwrap_or_else(|| raw.to_owned()))
+}
+
+/// Execute an update plan (PKG-07) past the elevation, confirmation, block and
+/// external/direct (PKG-10) guards; a method route runs nothing when already current.
 pub fn execute_update(
     plan: &UpdatePlan,
     detect_opts: &DetectOptions,
     explicit_accept: bool,
     redact: bool,
-) -> Result<ProcessOutput, CoreError> {
+) -> Result<UpdateOutcome, CoreError> {
     execute_update_with_runner(
         plan,
         detect_opts,
         explicit_accept,
         redact,
-        &SystemUpdateRunner::default(),
+        &BridgeRunner::default(),
     )
 }
 
-/// [`execute_update`] with an injected [`UpdateCommandRunner`]: the
+/// [`execute_update`] with an injected [`ProcessRunner`]: the
 /// hermetic entry tests use so no real package manager executes.
 pub fn execute_update_with_runner(
     plan: &UpdatePlan,
     detect_opts: &DetectOptions,
     explicit_accept: bool,
     redact: bool,
-    runner: &dyn UpdateCommandRunner,
-) -> Result<ProcessOutput, CoreError> {
+    runner: &dyn ProcessRunner,
+) -> Result<UpdateOutcome, CoreError> {
+    refuse_elevation(&plan.harness, "update", plan.requires_admin, &plan.docs)?;
+    let entry = catalog_entry(&plan.harness)?;
+    execute_update_for_entry(plan, entry, detect_opts, explicit_accept, redact, runner)
+}
+
+/// [`execute_update_with_runner`] over the catalog entry.
+fn execute_update_for_entry(
+    plan: &UpdatePlan,
+    entry: &InstallCatalogEntry,
+    detect_opts: &DetectOptions,
+    explicit_accept: bool,
+    redact: bool,
+    runner: &dyn ProcessRunner,
+) -> Result<UpdateOutcome, CoreError> {
+    refuse_elevation(&plan.harness, "update", entry.requires_admin, &entry.docs)?;
+    refuse_preview(&plan.harness, "update", plan.state)?;
     if plan.blocked && !explicit_accept {
         return Err(CoreError::Validation {
             field: "update".to_owned(),
@@ -1142,6 +1444,11 @@ pub fn execute_update_with_runner(
                 "update blocked due to adapter incompatibility; explicit accept required".to_owned()
             }),
         });
+    }
+    plan.command_preview.validate()?;
+    let from = detected_version(entry, detect_opts);
+    if plan.route == UpdateRoute::VendorUpdater {
+        return execute_vendor_update(plan, entry, from, detect_opts, redact, runner);
     }
     // PKG-10: external/manual methods are a typed state, not a fake `echo`
     // command the executor could trip over.
@@ -1157,11 +1464,19 @@ pub fn execute_update_with_runner(
             ),
         });
     }
-    plan.command_preview.validate()?;
+    // A bare version is a caret requirement, the same predicate install
+    // uses: an install it admits is already current.
+    if let (Some(available), Some(current)) = (plan.available_version.as_deref(), from.as_deref())
+        && version_satisfies(available, current)
+    {
+        return Ok(UpdateOutcome::AlreadyUpToDate {
+            version: current.to_owned(),
+        });
+    }
     let out = runner.run(
         &plan.command_preview.executable,
         &plan.command_preview.args,
-        redact,
+        &structured_opts(redact),
     )?;
     if !out.success {
         let display = display_command(
@@ -1178,36 +1493,141 @@ pub fn execute_update_with_runner(
             reason: format!(
                 "update command `{display}` failed with {:?}: {}",
                 out.exit_code,
-                if redact {
-                    "[REDACTED]"
-                } else {
-                    out.stderr.trim()
-                }
+                out.stderr.trim()
             ),
         });
     }
-    let harness_id = HarnessId::new(&plan.harness).map_err(|e| CoreError::Validation {
-        field: "harness".to_owned(),
-        reason: format!("invalid harness id: {e}"),
-    })?;
-    let catalog = InstallCatalog::embedded()?;
-    let entry = catalog
-        .get(&harness_id)
-        .ok_or_else(|| CoreError::Validation {
-            field: "harness".to_owned(),
-            reason: format!("harness `{harness_id}` not in install catalog"),
-        })?;
-    verify_post_update(plan, entry, detect_opts)?;
-    Ok(out)
+    let to = verify_post_update(plan, entry, detect_opts)?;
+    Ok(UpdateOutcome::Updated { from, to })
 }
 
-/// The strict post-update check (PKG-07): fails when it cannot verify — no
-/// detection, no detected version, or no expected version are typed failures.
+/// The vendor-updater route: the installed binary, by absolute path, under
+/// the process rules, with no receipt written. The post-check re-reads the
+/// binary: equal is already current, lower is a downgrade, and an unreadable
+/// version is a failure. The registry's answer is not required here.
+fn execute_vendor_update(
+    plan: &UpdatePlan,
+    entry: &InstallCatalogEntry,
+    from: Option<String>,
+    detect_opts: &DetectOptions,
+    redact: bool,
+    runner: &dyn ProcessRunner,
+) -> Result<UpdateOutcome, CoreError> {
+    // Only the detected binary may run: absolute, and the one the catalog
+    // says self-updates. A plan is data, so this is re-proved here.
+    let target = plan.current_path.as_deref().filter(|p| p.is_absolute());
+    let Some(target) = target else {
+        return Err(CoreError::InstallProvenanceUnknown {
+            harness: plan.harness.clone(),
+            path: plan.current_path.clone(),
+            reason: "the vendor updater runs only the detected binary by absolute path".to_owned(),
+            instructions: format!("update it the way it was installed, see {}", plan.docs),
+        });
+    };
+    if plan.command_preview.executable != target.to_string_lossy() {
+        return Err(CoreError::Validation {
+            field: "update".to_owned(),
+            reason: "vendor update must run the detected binary itself".to_owned(),
+        });
+    }
+    let Some(self_update) = crate::install_catalog::self_update_for_path(entry, target) else {
+        return Err(CoreError::InstallProvenanceUnknown {
+            harness: plan.harness.clone(),
+            path: plan.current_path.clone(),
+            reason: format!(
+                "{} does not sit where `{}`'s own installer puts it",
+                target.display(),
+                entry.harness
+            ),
+            instructions: format!("update it the way it was installed, see {}", plan.docs),
+        });
+    };
+    if plan.command_preview.args != self_update.args {
+        return Err(CoreError::Validation {
+            field: "update".to_owned(),
+            reason: "vendor update arguments must be the catalog's".to_owned(),
+        });
+    }
+    let out = runner.run(
+        &plan.command_preview.executable,
+        &plan.command_preview.args,
+        &structured_opts(redact),
+    )?;
+    if !out.success {
+        let display = display_command(
+            &plan.command_preview.executable,
+            &plan.command_preview.args,
+            redact,
+        );
+        return Err(CoreError::Verification {
+            path: target.to_path_buf(),
+            kind: "update_exit".to_owned(),
+            reason: format!(
+                "update command `{display}` failed with {:?}: {}",
+                out.exit_code,
+                out.stderr.trim()
+            ),
+        });
+    }
+    let probed = detected_version(entry, detect_opts).ok_or_else(|| CoreError::Verification {
+        path: target.to_path_buf(),
+        kind: "version".to_owned(),
+        reason: format!(
+            "post-update version probe failed for `{}` at {}",
+            plan.harness,
+            target.display()
+        ),
+    })?;
+    let probed_ver = parse_semver(&probed).ok_or_else(|| CoreError::Verification {
+        path: target.to_path_buf(),
+        kind: "version".to_owned(),
+        reason: format!("post-update version `{probed}` is not a valid semver"),
+    })?;
+    let Some(previous) = from else {
+        return Err(CoreError::Verification {
+            path: target.to_path_buf(),
+            kind: "version".to_owned(),
+            reason: format!(
+                "pre-update version probe failed for `{}` at {}",
+                plan.harness,
+                target.display()
+            ),
+        });
+    };
+    let prev_ver = parse_semver(&previous).ok_or_else(|| CoreError::Verification {
+        path: target.to_path_buf(),
+        kind: "version".to_owned(),
+        reason: format!("pre-update version `{previous}` is not a valid semver"),
+    })?;
+    match probed_ver.cmp(&prev_ver) {
+        std::cmp::Ordering::Greater => Ok(UpdateOutcome::Updated {
+            from: Some(previous),
+            to: probed,
+        }),
+        std::cmp::Ordering::Equal => Ok(UpdateOutcome::AlreadyUpToDate { version: probed }),
+        std::cmp::Ordering::Less => Err(CoreError::Verification {
+            path: target.to_path_buf(),
+            kind: "version".to_owned(),
+            reason: format!("post-update version `{probed}` is a downgrade from `{previous}`"),
+        }),
+    }
+}
+
+/// Parse one detected version strictly so unparsable strings fail closed
+/// instead of being compared as caret ranges.
+fn parse_semver(raw: &str) -> Option<semver::Version> {
+    let trimmed = raw.trim();
+    let clean = trimmed.strip_prefix('v').unwrap_or(trimmed).trim();
+    semver::Version::parse(clean).ok()
+}
+
+/// The strict post-update check (PKG-07): no detection, no detected version
+/// or no expected version is a typed failure. Returns the verified version.
 fn verify_post_update(
     plan: &UpdatePlan,
     entry: &InstallCatalogEntry,
     detect_opts: &DetectOptions,
-) -> Result<(), CoreError> {
+) -> Result<String, CoreError> {
     let post = detect_all_for_entry(entry, detect_opts);
     let best = select_best_detection(&post).ok_or_else(|| CoreError::Verification {
         path: plan
@@ -1250,16 +1670,14 @@ fn verify_post_update(
                     ),
                 });
             }
+            Ok(det_clean)
         }
-        None => {
-            return Err(CoreError::Verification {
-                path: best.path.clone(),
-                kind: "version".to_owned(),
-                reason: format!("post-update version probe failed (expected {expected})"),
-            });
-        }
+        None => Err(CoreError::Verification {
+            path: best.path.clone(),
+            kind: "version".to_owned(),
+            reason: format!("post-update version probe failed (expected {expected})"),
+        }),
     }
-    Ok(())
 }
 
 /// Read-only instance revalidation after a binary update (PKG-07): per
@@ -1304,20 +1722,16 @@ pub fn revalidate_instances_after_update(
 
 /// Preflight for uninstall (PKG-08).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "preflight flags are independent ownership/safety booleans"
-)]
 pub struct UninstallPreflight {
     /// Harness to uninstall.
     pub harness: String,
     /// Exact package identifier.
     pub package_id: String,
-    /// Method that installed the binary.
+    /// Method the binary is proven to have been installed by.
     pub method: InstallMethodKind,
     /// Exact path to the binary (winning detection).
     pub path: PathBuf,
-    /// All detected paths for this harness (for shared/foreign checks).
+    /// All detected paths for this harness (for shared checks).
     pub all_paths: Vec<PathBuf>,
     /// Instance names referencing this binary/harness.
     pub referencing_instances: Vec<String>,
@@ -1325,15 +1739,9 @@ pub struct UninstallPreflight {
     pub referencing_wrappers: Vec<PathBuf>,
     /// Whether the binary is shared (multiple detections or multiple instances).
     pub shared: bool,
-    /// Whether the binary is foreign (not proven superai-owned).
-    pub foreign: bool,
-    /// PKG-08 package receipt ownership: a persisted install receipt proves
-    /// superai performed this install.
-    pub receipt_owned: bool,
-    /// The persisted receipt, when one exists.
+    /// PKG-08: a persisted install receipt for this exact binary proves superai
+    /// performed this install.
     pub receipt: Option<InstallReceipt>,
-    /// Whether auto-delete via native method is allowed.
-    pub can_auto_delete: bool,
     /// Paths that will be preserved (config/instances/wrappers/backups/templates/assets).
     pub preserved: Vec<PathBuf>,
 }
@@ -1349,12 +1757,22 @@ pub struct UninstallPlan {
     pub requires_network: bool,
     /// Whether admin is required.
     pub requires_admin: bool,
-    /// Whether the operation is blocked (shared/foreign without explicit).
-    pub blocked: bool,
-    /// Reason for block, if any.
-    pub blocked_reason: Option<String>,
     /// Documentation link.
     pub docs: String,
+    /// Moved to `Confirmed` by [`confirm`](Self::confirm) alone. It travels
+    /// in no serialized plan, so a plan read back from data must be confirmed
+    /// again before an executor runs it.
+    #[serde(skip)]
+    pub state: PlanState,
+}
+
+impl UninstallPlan {
+    /// Mark the plan as accepted after its preview was shown to the user.
+    #[must_use]
+    pub fn confirm(mut self) -> Self {
+        self.state = PlanState::Confirmed;
+        self
+    }
 }
 
 fn preserved_paths_for(registry: Option<&Registry>, harness: &HarnessId) -> Vec<PathBuf> {
@@ -1393,17 +1811,12 @@ fn preserved_paths_for(registry: Option<&Registry>, harness: &HarnessId) -> Vec<
     out
 }
 
-/// Plan an uninstall with preflight (PKG-08): detection, referencing
-/// instances, shared/foreign checks, receipt ownership; config always preserved.
-#[expect(
-    clippy::too_many_lines,
-    reason = "each PKG step runs as one verify/probe/plan flow; splitting scatters the transaction state"
-)]
+/// Plan an uninstall with preflight (PKG-08): detection, the proven method,
+/// referencing instances, shared check, receipt ownership; config is preserved.
 pub fn plan_uninstall(
     harness: &HarnessId,
     detect_opts: &DetectOptions,
     registry: Option<&Registry>,
-    explicit_allow_foreign: bool,
     home: &Path,
 ) -> Result<UninstallPlan, CoreError> {
     let catalog = InstallCatalog::embedded()?;
@@ -1419,12 +1832,7 @@ pub fn plan_uninstall(
     })?;
     let all_paths: Vec<PathBuf> = detections.iter().map(|d| d.path.clone()).collect();
 
-    let method = detection_source_to_method(&best.source).unwrap_or_else(|| {
-        entry
-            .methods
-            .first()
-            .map_or(InstallMethodKind::Direct, |m| m.kind.clone())
-    });
+    let (method, receipt) = require_provenance(entry, home, harness, best, "uninstall")?;
     let package_id = entry
         .methods
         .iter()
@@ -1445,29 +1853,6 @@ pub fn plan_uninstall(
     }
 
     let shared = detections.len() > 1 || referencing_instances.len() > 1;
-
-    let receipt = find_receipt(home, harness, Some(&method))?;
-    let receipt_owned = receipt.is_some();
-
-    // Foreign: detection is not package-managed (Path outside mise/cargo/
-    // local-bin shapes) and no receipt proves ownership.
-    let managed_sources = [
-        DetectionSource::MiseShim,
-        DetectionSource::MiseManaged,
-        DetectionSource::Homebrew,
-        DetectionSource::Npm,
-        DetectionSource::Cargo,
-        DetectionSource::AppBundle,
-    ];
-    let is_managed_source = managed_sources.contains(&best.source);
-    let foreign = (!is_managed_source
-        || (best.source == DetectionSource::Path
-            && !best.path.to_string_lossy().contains(".local/share/mise")
-            && !best.path.to_string_lossy().contains(".cargo/bin")
-            && !best.path.to_string_lossy().contains("/.local/bin")))
-        && !receipt_owned;
-
-    let can_auto_delete = (is_managed_source || receipt_owned) && !foreign;
 
     let preserved = preserved_paths_for(registry, harness);
 
@@ -1491,21 +1876,6 @@ pub fn plan_uninstall(
     };
     command_preview.validate()?;
 
-    let blocked = (foreign || !can_auto_delete) && !explicit_allow_foreign;
-    let blocked_reason = if blocked && foreign {
-        Some(format!(
-            "binary at {} is foreign/manual and not proven superai-owned; refusing to auto-delete (use explicit allow)",
-            best.path.display()
-        ))
-    } else if blocked {
-        Some(format!(
-            "binary at {} is not auto-deletable via native method; refusing to delete",
-            best.path.display()
-        ))
-    } else {
-        None
-    };
-
     let preflight = UninstallPreflight {
         harness: harness.as_str().to_owned(),
         package_id,
@@ -1515,10 +1885,7 @@ pub fn plan_uninstall(
         referencing_instances,
         referencing_wrappers,
         shared,
-        foreign,
-        receipt_owned,
         receipt,
-        can_auto_delete,
         preserved,
     };
 
@@ -1527,31 +1894,49 @@ pub fn plan_uninstall(
         command_preview,
         requires_network: false,
         requires_admin: entry.requires_admin,
-        blocked: blocked && !explicit_allow_foreign,
-        blocked_reason,
         docs: entry.docs.clone(),
+        state: PlanState::Preview,
     })
 }
 
-/// Execute an uninstall plan (PKG-08): binary-only via the native method;
-/// config/instances/wrappers/backups/templates/assets are never deleted.
+/// Execute an uninstall plan (PKG-08): binary-only via the proven method; an
+/// unconfirmed plan and an entry needing admin refuse; config, instances,
+/// wrappers, backups, templates and assets are never deleted.
 pub fn execute_uninstall(
     plan: &UninstallPlan,
-    explicit_allow_foreign: bool,
+    detect_opts: &DetectOptions,
     redact: bool,
 ) -> Result<ProcessOutput, CoreError> {
-    execute_uninstall_with_bridge(plan, explicit_allow_foreign, redact, &TorideBridge::new())
+    execute_uninstall_with_bridge(plan, detect_opts, redact, &TorideBridge::new())
 }
 
 /// [`execute_uninstall`] over an injected bridge; tests route the six
 /// package-manager kinds through a recording runner, never a real child.
 fn execute_uninstall_with_bridge(
     plan: &UninstallPlan,
-    explicit_allow_foreign: bool,
+    detect_opts: &DetectOptions,
     redact: bool,
     bridge: &TorideBridge,
 ) -> Result<ProcessOutput, CoreError> {
-    uninstall_preflight_guards(plan, explicit_allow_foreign)?;
+    let harness = plan.preflight.harness.as_str();
+    refuse_elevation(harness, "uninstall", plan.requires_admin, &plan.docs)?;
+    let entry = catalog_entry(harness)?;
+    execute_uninstall_for_entry(plan, entry, detect_opts, redact, bridge)
+}
+
+/// [`execute_uninstall_with_bridge`] over the catalog entry. The entry's own
+/// claim to elevation is read here, since a plan is data.
+fn execute_uninstall_for_entry(
+    plan: &UninstallPlan,
+    entry: &InstallCatalogEntry,
+    detect_opts: &DetectOptions,
+    redact: bool,
+    bridge: &TorideBridge,
+) -> Result<ProcessOutput, CoreError> {
+    let harness = plan.preflight.harness.as_str();
+    refuse_elevation(harness, "uninstall", entry.requires_admin, &entry.docs)?;
+    refuse_preview(harness, "uninstall", plan.state)?;
+    uninstall_preflight_guards(plan)?;
     plan.command_preview.validate()?;
     match plan.preflight.method {
         InstallMethodKind::Npm
@@ -1559,26 +1944,14 @@ fn execute_uninstall_with_bridge(
         | InstallMethodKind::HomebrewCask
         | InstallMethodKind::Cargo
         | InstallMethodKind::Pipx
-        | InstallMethodKind::Uv => {
-            let harness =
-                HarnessId::new(&plan.preflight.harness).map_err(|e| CoreError::Validation {
-                    field: "harness".to_owned(),
-                    reason: format!("invalid harness in preflight: {e}"),
-                })?;
-            let catalog = InstallCatalog::embedded()?;
-            let entry = catalog.get(&harness).ok_or_else(|| CoreError::Validation {
-                field: "harness".to_owned(),
-                reason: format!("harness `{harness}` not in install catalog"),
-            })?;
-            bridge.uninstall(
-                entry,
-                &plan.preflight.method,
-                redact,
-                HostPlatform::current(),
-            )
-        }
+        | InstallMethodKind::Uv => bridge.uninstall(
+            entry,
+            &plan.preflight.method,
+            redact,
+            HostPlatform::current(),
+        ),
         InstallMethodKind::Mise => {
-            let out = run_command(
+            let out = detect_opts.runner().run(
                 &plan.command_preview.executable,
                 &plan.command_preview.args,
                 &structured_opts(redact),
@@ -1595,11 +1968,7 @@ fn execute_uninstall_with_bridge(
                     reason: format!(
                         "uninstall command `{display}` failed with {:?}: {}",
                         out.exit_code,
-                        if redact {
-                            "[REDACTED]"
-                        } else {
-                            out.stderr.trim()
-                        }
+                        out.stderr.trim()
                     ),
                 });
             }
@@ -1617,27 +1986,9 @@ fn execute_uninstall_with_bridge(
     }
 }
 
-/// Ownership and safety guards (PKG-08) policing the mapped argv before any
-/// dispatch: foreign without consent, non-deletable, `rm`, preserved paths.
-fn uninstall_preflight_guards(
-    plan: &UninstallPlan,
-    explicit_allow_foreign: bool,
-) -> Result<(), CoreError> {
-    if plan.blocked && !explicit_allow_foreign {
-        return Err(CoreError::ForeignOwnership {
-            path: plan.preflight.path.clone(),
-            owner: plan
-                .blocked_reason
-                .clone()
-                .unwrap_or_else(|| "foreign or shared binary".to_owned()),
-        });
-    }
-    if !plan.preflight.can_auto_delete && !explicit_allow_foreign {
-        return Err(CoreError::ForeignOwnership {
-            path: plan.preflight.path.clone(),
-            owner: "manual file not proven superai-owned; refusing to auto-delete".to_owned(),
-        });
-    }
+/// Safety guards (PKG-08) policing the mapped argv before any dispatch:
+/// `rm`, and any argument naming a preserved path.
+fn uninstall_preflight_guards(plan: &UninstallPlan) -> Result<(), CoreError> {
     if plan.command_preview.executable == "rm" {
         return Err(CoreError::Validation {
             field: "uninstall".to_owned(),
@@ -1700,11 +2051,11 @@ pub fn mark_instances_binary_missing(
 /// (PKG-08 combined flow); returns output plus the marked instance names.
 pub fn execute_uninstall_and_mark(
     plan: &UninstallPlan,
-    explicit_allow_foreign: bool,
+    detect_opts: &DetectOptions,
     redact: bool,
     registry: Option<(&mut Registry, &Path)>,
 ) -> Result<(ProcessOutput, Vec<String>), CoreError> {
-    let out = execute_uninstall(plan, explicit_allow_foreign, redact)?;
+    let out = execute_uninstall(plan, detect_opts, redact)?;
     let harness = HarnessId::new(&plan.preflight.harness).map_err(|e| CoreError::Validation {
         field: "harness".to_owned(),
         reason: format!("invalid harness in preflight: {e}"),
@@ -1798,6 +2149,57 @@ mod tests {
         fs::set_permissions(&path, perms).unwrap();
     }
 
+    /// Detection over one fake PATH dir and a fake HOME, with every manager
+    /// probe off. The budget is wide: the full suite loads the machine.
+    #[cfg(unix)]
+    fn path_only_opts(path_dir: &Path, home: &Path) -> DetectOptions {
+        DetectOptions {
+            path_dirs: Some(vec![path_dir.to_path_buf()]),
+            home_dir: Some(home.to_path_buf()),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            probe_timeout: Duration::from_secs(30),
+            ..Default::default()
+        }
+    }
+
+    /// Fake harness executable that answers `--version` with `version`;
+    /// returns its path.
+    #[cfg(unix)]
+    fn write_version_exe(dir: &Path, name: &str, version: &str) -> PathBuf {
+        let path = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo \"Usage: {name} --help\"; exit 0; fi\necho \"{version}\"\n"
+        );
+        fs::write(&path, script).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    /// A superai receipt for an install of `package` through `method` that
+    /// landed at `binary`.
+    #[cfg(unix)]
+    fn receipt_of(method: InstallMethodKind, package: &str, binary: &Path) -> InstallReceipt {
+        InstallReceipt {
+            method,
+            package_id: package.to_owned(),
+            executable: binary
+                .file_name()
+                .map_or_else(|| "codex".to_owned(), |n| n.to_string_lossy().into_owned()),
+            version: "1.2.3".to_owned(),
+            timestamp: "2026-08-26T00:00:00Z".to_owned(),
+            path: binary.to_path_buf(),
+        }
+    }
+
     /// (`echo`-equivalent program, prefix args): unix ships a real `echo`
     /// binary; windows has none in PATH, so route through `cmd /C echo`.
     fn echo_program() -> (&'static str, Vec<String>) {
@@ -1851,13 +2253,15 @@ mod tests {
         let (prog, prefix) = echo_program();
         let mut full_args = prefix;
         full_args.extend(args.iter().cloned());
-        // run with redact=true, verify output still succeeds but display would redact
+        // run with redact=true: the display masks the value, and so does the
+        // captured output.
         let out = run_command(prog, &full_args, &structured_opts(true))
             .expect("structured echo must succeed");
         assert!(out.success);
         let display = display_command(prog, &full_args, true);
         assert!(display.contains("***"));
         assert!(!display.contains("mysecret123"));
+        assert_eq!(out.stdout.trim(), "--token [REDACTED] other");
     }
 
     #[test]
@@ -1907,8 +2311,8 @@ mod tests {
         );
     }
 
-    // The receipt/update/uninstall tests below execute `#!/bin/sh` fake
-    // harness binaries, so they run on unix only.
+    // Most of the receipt/update/uninstall tests below execute `#!/bin/sh`
+    // fake harness binaries and are gated to unix; the rest run everywhere.
 
     #[cfg(unix)]
     #[test]
@@ -2142,30 +2546,19 @@ mod tests {
     fn update_plan_detects_current_and_shows_compat_and_blocks() {
         let tmp = make_temp_dir("update-cur");
         let home = make_temp_dir("home-update");
-        fs::write(
-            tmp.join("codex"),
-            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo \"Usage: codex --help\"; exit 0; fi\necho \"1.2.3\"\n",
+        let codex = write_version_exe(&tmp, "codex", "1.2.3");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        // superai installed this binary through npm: the receipt is its provenance.
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &codex),
         )
         .unwrap();
-        let mut perms = fs::metadata(tmp.join("codex")).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(tmp.join("codex"), perms).unwrap();
-
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            probe_timeout: Duration::from_secs(30),
-            ..Default::default()
-        };
-        let harness = HarnessId::new("codex-cli").unwrap();
+        let opts = path_only_opts(&tmp, &home);
 
         // Inject available version as 2.0.0 (major bump -> incompatible)
-        let plan = plan_update(&harness, &opts, None, false, Some("2.0.0")).unwrap();
+        let plan = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
         assert_eq!(plan.current_version.as_deref(), Some("1.2.3"));
         assert_eq!(plan.available_version.as_deref(), Some("2.0.0"));
         assert!(
@@ -2174,10 +2567,10 @@ mod tests {
         );
         assert!(plan.blocked_reason.is_some());
         assert!(!plan.compat_impacts.is_empty());
-        let plan2 = plan_update(&harness, &opts, None, true, Some("2.0.0")).unwrap();
+        let plan2 = plan_update(&harness, &opts, None, true, Some("2.0.0"), &home).unwrap();
         assert!(!plan2.blocked);
 
-        let plan3 = plan_update(&harness, &opts, None, false, Some("1.3.0")).unwrap();
+        let plan3 = plan_update(&harness, &opts, None, false, Some("1.3.0"), &home).unwrap();
         assert!(!plan3.blocked);
 
         drop(fs::remove_dir_all(tmp));
@@ -2189,27 +2582,19 @@ mod tests {
     fn update_execute_respects_block() {
         let tmp = make_temp_dir("update-exec");
         let home = make_temp_dir("home-update-exec");
-        let codex_path = tmp.join("codex");
-        fs::write(&codex_path, "#!/bin/sh\necho \"1.2.3\"\n").unwrap();
-        let mut perms = fs::metadata(&codex_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&codex_path, perms).unwrap();
-
-        // Version probes spawn real subprocesses; the budget stays wide so
-        // probes pass even on a machine loaded by the full test suite.
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            probe_timeout: Duration::from_secs(30),
-            ..Default::default()
-        };
+        let codex_path = write_version_exe(&tmp, "codex", "1.2.3");
         let harness = HarnessId::new("codex-cli").unwrap();
-        let plan = plan_update(&harness, &opts, None, false, Some("2.0.0")).unwrap();
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &codex_path),
+        )
+        .unwrap();
+        let opts = path_only_opts(&tmp, &home);
+
+        let plan = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home)
+            .unwrap()
+            .confirm();
         assert!(plan.blocked);
         let err =
             execute_update_with_runner(&plan, &opts, false, false, &PanickingRunner).unwrap_err();
@@ -2225,14 +2610,21 @@ mod tests {
             "refused update must surface the plan's own blocked_reason as Validation{{field: \"update\"}}, got: {err}"
         );
 
-        // Explicit accept proceeds to the update command via the injected
-        // runner, which rewrites the fake binary to 2.0.0; hermetic.
+        // Explicit accept runs the injected runner, which rewrites the fake
+        // binary to 2.0.0; the outcome reports the versions around the run.
         let runner = SimulatedNpmUpdate {
             binary: codex_path.clone(),
+            version: "2.0.0",
         };
-        let result = execute_update_with_runner(&plan, &opts, true, false, &runner);
-        let out = result.expect("simulated update with matching post-version must succeed");
-        assert!(out.success);
+        let outcome = execute_update_with_runner(&plan, &opts, true, false, &runner)
+            .expect("simulated update with matching post-version must succeed");
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Updated {
+                from: Some("1.2.3".to_owned()),
+                to: "2.0.0".to_owned()
+            }
+        );
         let after = fs::read_to_string(&codex_path).unwrap();
         assert!(after.contains("2.0.0"), "runner must land the new version");
         drop(fs::remove_dir_all(tmp));
@@ -2242,10 +2634,11 @@ mod tests {
     /// Runner that must never be reached: the blocked-plan guard refuses
     /// before any command runs; panics on invocation.
     #[cfg(unix)]
+    #[derive(Debug)]
     struct PanickingRunner;
 
     #[cfg(unix)]
-    impl UpdateCommandRunner for PanickingRunner {
+    impl ProcessRunner for PanickingRunner {
         // Reaching the runner on a refused plan IS the failure; panicking is
         // the only response that no assertion can accidentally satisfy.
         #[expect(
@@ -2256,26 +2649,28 @@ mod tests {
             &self,
             _executable: &str,
             _args: &[String],
-            _redact: bool,
+            _opts: &ExecuteOpts,
         ) -> Result<ProcessOutput, CoreError> {
             panic!("update command runner invoked on a refused plan (guard deleted?)");
         }
     }
 
     /// Hermetic stand-in for `npm update -g @openai/codex`: rewrites the
-    /// fake binary so it reports the new version.
+    /// fake binary so it reports `version`.
     #[cfg(unix)]
+    #[derive(Debug)]
     struct SimulatedNpmUpdate {
         binary: PathBuf,
+        version: &'static str,
     }
 
     #[cfg(unix)]
-    impl UpdateCommandRunner for SimulatedNpmUpdate {
+    impl ProcessRunner for SimulatedNpmUpdate {
         fn run(
             &self,
             executable: &str,
             args: &[String],
-            _redact: bool,
+            _opts: &ExecuteOpts,
         ) -> Result<ProcessOutput, CoreError> {
             if executable != "npm" {
                 return Err(CoreError::Verification {
@@ -2291,12 +2686,14 @@ mod tests {
                     reason: format!("update must target the package, got {args:?}"),
                 });
             }
-            fs::write(&self.binary, "#!/bin/sh\necho \"2.0.0\"\n").map_err(|e| {
-                CoreError::Verification {
-                    path: self.binary.clone(),
-                    kind: "simulated_update".to_owned(),
-                    reason: format!("fake runner could not land new version: {e}"),
-                }
+            fs::write(
+                &self.binary,
+                format!("#!/bin/sh\necho \"{}\"\n", self.version),
+            )
+            .map_err(|e| CoreError::Verification {
+                path: self.binary.clone(),
+                kind: "simulated_update".to_owned(),
+                reason: format!("fake runner could not land new version: {e}"),
             })?;
             Ok(ProcessOutput {
                 stdout: String::new(),
@@ -2314,10 +2711,7 @@ mod tests {
         let home = make_temp_dir("home-uninstall");
         let harness = HarnessId::new("codex-cli").unwrap();
 
-        fs::write(tmp.join("codex"), "#!/bin/sh\necho \"1.0.0\"\n").unwrap();
-        let mut perms = fs::metadata(tmp.join("codex")).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(tmp.join("codex"), perms).unwrap();
+        let codex = write_version_exe(&tmp, "codex", "1.0.0");
 
         // Create fake config root that must be preserved
         let config_root = tmp.join("config-root-codex-work");
@@ -2340,23 +2734,25 @@ mod tests {
         fs::write(&reg_path, serde_json::to_string(&instance_json).unwrap()).unwrap();
         let registry = Registry::load(&reg_path).unwrap();
         let receipts_home = make_temp_dir("home-uninstall-receipts");
+        // superai installed this binary through npm: the receipt is what
+        // lets a package manager touch it.
+        persist_receipt(
+            &receipts_home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &codex),
+        )
+        .unwrap();
 
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
-        let plan = plan_uninstall(&harness, &opts, Some(&registry), true, &receipts_home).unwrap();
+        let opts = path_only_opts(&tmp, &home);
+        let plan = plan_uninstall(&harness, &opts, Some(&registry), &receipts_home)
+            .unwrap()
+            .confirm();
         assert!(
             plan.preflight
                 .referencing_instances
                 .contains(&"work".to_owned())
         );
+        assert!(plan.preflight.receipt.is_some());
         // macOS temp dirs live under /var, a symlink to /private/var: compare
         // canonicalized forms so the preserve-list match is filesystem-truth.
         let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -2388,12 +2784,9 @@ mod tests {
         // Execute through the spy-routed bridge: no real npm ever runs.
         let spy = crate::toride_bridge::test_support::SpyRunner::default();
         let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
-        let mut exec_plan = plan;
-        exec_plan.preflight.can_auto_delete = true;
-        exec_plan.blocked = false;
-        exec_plan.blocked_reason = None;
-        let out = execute_uninstall_with_bridge(&exec_plan, true, false, &bridge).unwrap();
+        let out = execute_uninstall_with_bridge(&plan, &opts, false, &bridge).unwrap();
         assert!(out.success);
+        assert_eq!(spy.recorded().len(), 1, "npm uninstall is one command");
         assert_eq!(spy.recorded()[0].program, "npm");
         assert_eq!(spy.recorded()[0].args, ["uninstall", "-g", "@openai/codex"]);
         assert!(
@@ -2407,8 +2800,11 @@ mod tests {
 
         drop(fs::remove_dir_all(tmp));
         drop(fs::remove_dir_all(home));
+        drop(fs::remove_dir_all(receipts_home));
     }
 
+    /// A binary found only through PATH, with no receipt naming it, is refused
+    /// before any plan exists and stays on disk untouched.
     #[cfg(unix)]
     #[test]
     fn uninstall_blocks_foreign_manual_file_without_explicit() {
@@ -2418,47 +2814,42 @@ mod tests {
         // Place binary in a path that looks like manual (not mise/cargo/homebrew)
         let manual_dir = tmp.join("manual_bin");
         fs::create_dir_all(&manual_dir).unwrap();
-        fs::write(manual_dir.join("codex"), "#!/bin/sh\necho \"1.0.0\"\n").unwrap();
-        let mut perms = fs::metadata(manual_dir.join("codex"))
-            .unwrap()
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(manual_dir.join("codex"), perms).unwrap();
+        let manual = write_version_exe(&manual_dir, "codex", "1.0.0");
 
-        let opts = DetectOptions {
-            path_dirs: Some(vec![manual_dir]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
-        let plan = plan_uninstall(&harness, &opts, None, false, &home).unwrap();
+        let opts = path_only_opts(&manual_dir, &home);
+        let err = plan_uninstall(&harness, &opts, None, &home).unwrap_err();
+        match &err {
+            CoreError::InstallProvenanceUnknown {
+                harness: refused_harness,
+                path,
+                reason,
+                instructions,
+            } => {
+                assert_eq!(refused_harness, "codex-cli");
+                assert_eq!(path.as_deref(), Some(manual.as_path()));
+                assert!(
+                    reason.contains("`path`") && reason.contains("no install receipt"),
+                    "{reason}"
+                );
+                assert!(
+                    instructions.contains("uninstall it the way it was installed")
+                        && instructions.contains("https://github.com/openai/codex"),
+                    "{instructions}"
+                );
+            }
+            other => panic!("expected InstallProvenanceUnknown, got {other:?}"),
+        }
+        let display = format!("{err}");
         assert!(
-            plan.preflight.foreign,
-            "manual Path detection should be considered foreign"
+            display.contains(&manual.display().to_string()),
+            "the refusal must name the binary: {display}"
         );
-        assert!(!plan.preflight.can_auto_delete);
-        assert!(plan.blocked);
-        let err = execute_uninstall(&plan, false, false).unwrap_err();
-        assert!(
-            format!("{err}").contains("foreign")
-                || format!("{err}").contains("Foreign")
-                || format!("{err}").contains("not proven")
+        // Nothing ran: the binary is as it was, and no receipt was invented.
+        assert_eq!(
+            fs::read_to_string(&manual).unwrap(),
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo \"Usage: codex --help\"; exit 0; fi\necho \"1.0.0\"\n"
         );
-
-        // With explicit allow, it proceeds through the spy-routed bridge.
-        let spy = crate::toride_bridge::test_support::SpyRunner::default();
-        let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
-        let mut allowed = plan;
-        allowed.preflight.can_auto_delete = true;
-        allowed.blocked = false;
-        allowed.blocked_reason = None;
-        let out = execute_uninstall_with_bridge(&allowed, true, false, &bridge).unwrap();
-        assert!(out.success);
-        assert!(!spy.recorded().is_empty());
+        assert!(!receipts_root(&home).exists());
 
         drop(fs::remove_dir_all(tmp));
         drop(fs::remove_dir_all(home));
@@ -2493,10 +2884,7 @@ mod tests {
                 referencing_instances: Vec::new(),
                 referencing_wrappers: Vec::new(),
                 shared: false,
-                foreign: false,
-                receipt_owned: true,
                 receipt: None,
-                can_auto_delete: true,
                 preserved: Vec::new(),
             },
             command_preview: CommandTokens {
@@ -2505,11 +2893,10 @@ mod tests {
             },
             requires_network: false,
             requires_admin: false,
-            blocked: false,
-            blocked_reason: None,
             docs: "https://example.com".to_owned(),
+            state: PlanState::Confirmed,
         };
-        let err = execute_uninstall(&plan, true, false).unwrap_err();
+        let err = execute_uninstall(&plan, &DetectOptions::default(), false).unwrap_err();
         assert!(
             format!("{err}").contains("not `rm`"),
             "rm preview must be refused: {err}"
@@ -2540,6 +2927,7 @@ mod tests {
             },
             external_install: None,
             destination_writable: true,
+            state: PlanState::Confirmed,
         };
         assert!(plan.command_preview.validate().is_err());
     }
@@ -2574,6 +2962,7 @@ mod tests {
             },
             external_install: None,
             destination_writable: true,
+            state: PlanState::Confirmed,
         }
     }
 
@@ -2601,6 +2990,47 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&path, perms).unwrap();
         path
+    }
+
+    /// `#!/bin/sh` fake harness binary answering `version`; every run
+    /// appends a line to `probes.log` beside it, detection's probes included.
+    #[cfg(unix)]
+    fn write_probed_exe(dir: &Path, name: &str, version: &str) -> PathBuf {
+        let path = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\necho run >> \"{}/probes.log\"\n\
+             if [ \"$1\" = \"--help\" ]; then echo \"Usage: {name} --help\"; exit 0; fi\n\
+             echo \"{version}\"\n",
+            dir.display()
+        );
+        fs::write(&path, script).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    /// The typed elevation refusal out of `result`, checked against the
+    /// harness, the operation and the docs it must point the user at.
+    fn elevation_refusal<T: std::fmt::Debug>(
+        result: Result<T, CoreError>,
+        harness: &str,
+        operation: &'static str,
+        docs: &str,
+    ) -> CoreError {
+        let err = result.expect_err("an entry that needs elevation must be refused");
+        let CoreError::ElevationRequired {
+            harness: got_harness,
+            operation: got_operation,
+            instructions,
+        } = &err
+        else {
+            panic!("expected ElevationRequired for `{harness}` {operation}, got {err:?}");
+        };
+        assert_eq!(got_harness.as_str(), harness);
+        assert_eq!(*got_operation, operation);
+        assert_eq!(instructions.as_str(), docs);
+        err
     }
 
     #[cfg(unix)]
@@ -2634,11 +3064,10 @@ mod tests {
         let loaded = load_receipts(&home).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].version, "1.2.3");
-        let found = find_receipt(&home, &harness, Some(&InstallMethodKind::Mise)).unwrap();
-        assert!(found.is_some());
+        let verified = receipt.expect("fresh install must be claimed");
         assert_eq!(
-            found.unwrap().path,
-            receipt.unwrap().path,
+            receipt_for_path(&home, &harness, &verified.path).unwrap(),
+            Some(verified),
             "persisted receipt must match the verified one"
         );
 
@@ -2690,6 +3119,303 @@ mod tests {
         drop(fs::remove_dir_all(&home));
     }
 
+    /// A native command that fails, echoing its second argument on stderr:
+    /// what a package manager looks like when it repeats a token back.
+    #[cfg(unix)]
+    fn failing_token_command(dir: &Path) -> CommandTokens {
+        let path = dir.join("failing-cmd");
+        fs::write(
+            &path,
+            "#!/bin/sh\necho \"registry unreachable for $2\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        CommandTokens {
+            executable: path.display().to_string(),
+            args: vec!["--token".to_owned(), "hunter2-secret".to_owned()],
+        }
+    }
+
+    /// The reason of a `CoreError::Verification` of `kind`.
+    #[cfg(unix)]
+    fn exit_reason(err: CoreError, kind: &str) -> String {
+        match err {
+            CoreError::Verification {
+                kind: got, reason, ..
+            } => {
+                assert_eq!(got, kind, "reason: {reason}");
+                reason
+            }
+            other => panic!("expected a {kind} verification failure, got {other}"),
+        }
+    }
+
+    /// Each native failure message carries the command's stderr with the
+    /// token gone from the whole reason and the rest of the line standing.
+    #[cfg(unix)]
+    #[test]
+    fn failed_native_command_reasons_keep_stderr_and_lose_the_token() {
+        let tmp = make_temp_dir("exit-redact");
+        let home = make_temp_dir("home-exit-redact");
+        let command = failing_token_command(&tmp);
+        let opts = DetectOptions {
+            path_dirs: Some(vec![tmp.clone()]),
+            home_dir: Some(home.clone()),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+        let scrubbed = "registry unreachable for [REDACTED]";
+        let keeps_text_and_loses_token = |err: CoreError, kind: &str| {
+            let reason = exit_reason(err, kind);
+            assert!(reason.ends_with(scrubbed), "{reason}");
+            assert!(!reason.contains("hunter2-secret"), "{reason}");
+        };
+
+        let mut install = marker_plan(&tmp, &tmp.join("unused"));
+        install.command_preview = command.clone();
+        keeps_text_and_loses_token(
+            execute_and_verify(&install, &opts, true, &home).unwrap_err(),
+            "install_exit",
+        );
+
+        let update = UpdatePlan {
+            harness: "claude-code".to_owned(),
+            route: UpdateRoute::Method,
+            method: InstallMethodKind::Mise,
+            package_name: "claude-code".to_owned(),
+            current_version: Some("1.2.3".to_owned()),
+            current_path: None,
+            available_version: Some("2.0.0".to_owned()),
+            command_preview: command.clone(),
+            requires_network: true,
+            requires_admin: false,
+            compat_impacts: Vec::new(),
+            blocked: false,
+            blocked_reason: None,
+            docs: "https://example.com".to_owned(),
+            state: PlanState::Confirmed,
+        };
+        keeps_text_and_loses_token(
+            execute_update(&update, &opts, false, true).unwrap_err(),
+            "update_exit",
+        );
+        // The same command without redaction: display and stderr carry the token.
+        let err = execute_update(&update, &opts, false, false).unwrap_err();
+        let reason = exit_reason(err, "update_exit");
+        assert!(reason.contains("--token hunter2-secret"), "{reason}");
+        assert!(
+            reason.ends_with("registry unreachable for hunter2-secret"),
+            "{reason}"
+        );
+
+        let uninstall = UninstallPlan {
+            preflight: UninstallPreflight {
+                harness: "claude-code".to_owned(),
+                package_id: "claude-code".to_owned(),
+                method: InstallMethodKind::Mise,
+                path: tmp.join("claude"),
+                all_paths: Vec::new(),
+                referencing_instances: Vec::new(),
+                referencing_wrappers: Vec::new(),
+                shared: false,
+                receipt: None,
+                preserved: Vec::new(),
+            },
+            command_preview: command,
+            requires_network: false,
+            requires_admin: false,
+            docs: "https://example.com".to_owned(),
+            state: PlanState::Confirmed,
+        };
+        keeps_text_and_loses_token(
+            execute_uninstall(&uninstall, &opts, true).unwrap_err(),
+            "uninstall_exit",
+        );
+    }
+
+    /// A receipts directory other users can write to is refused on the write
+    /// side and the read side; at 0755 it behaves as before.
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_receipts_dir_is_refused_on_write_and_read() {
+        fn refused<T>(result: &Result<T, CoreError>) -> bool {
+            matches!(
+                result,
+                Err(CoreError::Config(
+                    superai_config::ConfigError::WorldWritableDir { .. }
+                ))
+            )
+        }
+        let home = make_temp_dir("home-receipt-world-writable");
+        let receipts = receipts_root(&home);
+        fs::create_dir_all(&receipts).unwrap();
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let receipt = InstallReceipt {
+            method: InstallMethodKind::Npm,
+            package_id: "@openai/codex".to_owned(),
+            executable: "codex".to_owned(),
+            version: "1.0.0".to_owned(),
+            timestamp: "2026-08-26T00:00:00Z".to_owned(),
+            path: home.join("bin/codex"),
+        };
+        let file = receipt_path(&home, "codex-cli", &InstallMethodKind::Npm);
+
+        fs::set_permissions(&receipts, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = persist_receipt(&home, &harness, &receipt).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir {
+                    path,
+                    mode: 0o777
+                }) if *path == receipts
+            ),
+            "{err:?}"
+        );
+        assert!(
+            fs::read_dir(&receipts).unwrap().next().is_none(),
+            "nothing may land in a world-writable receipts dir"
+        );
+
+        // A receipt someone planted there is no proof of ownership.
+        fs::write(&file, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        let for_path = receipt_for_path(&home, &harness, &receipt.path);
+        assert!(refused(&for_path), "{for_path:?}");
+        let loaded = load_receipts(&home);
+        assert!(refused(&loaded), "{loaded:?}");
+
+        fs::set_permissions(&receipts, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            receipt_for_path(&home, &harness, &receipt.path).unwrap(),
+            Some(receipt.clone())
+        );
+        assert_eq!(load_receipts(&home).unwrap(), vec![receipt.clone()]);
+        assert_eq!(persist_receipt(&home, &harness, &receipt).unwrap(), file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_receipts_dir_under_world_writable_home_creates_nothing() {
+        let home = make_temp_dir("home-receipt-open-parent");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let err = ensure_receipts_dir(&home).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir {
+                    path,
+                    mode: 0o777,
+                }) if *path == home
+            ),
+            "{err:?}"
+        );
+        assert!(
+            !home.join(".superai").exists(),
+            "ensure_receipts_dir must not create directories under a world-writable parent"
+        );
+    }
+
+    /// A world-writable receipts directory is refused before the install
+    /// command runs, so no binary is left installed without a receipt.
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_receipts_dir_refuses_before_the_install_runs() {
+        crate::test_util::also_under_loose_umask(
+            "install_execute::tests::world_writable_receipts_dir_refuses_before_the_install_runs",
+        );
+        let opts_for = |tmp: &Path, home: &Path| DetectOptions {
+            path_dirs: Some(vec![tmp.to_path_buf()]),
+            home_dir: Some(home.to_path_buf()),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+        let tmp = make_temp_dir("receipt-refuse-early");
+        let home = make_temp_dir("home-receipt-refuse-early");
+        let receipts = receipts_root(&home);
+        fs::create_dir_all(&receipts).unwrap();
+        fs::set_permissions(&receipts, fs::Permissions::from_mode(0o777)).unwrap();
+        let marker = tmp.join("ran-marker");
+        let plan = marker_plan(&tmp, &write_marker_prog(&tmp));
+
+        let err = execute_and_verify(&plan, &opts_for(&tmp, &home), false, &home).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir { path, .. })
+                    if *path == receipts
+            ),
+            "{err:?}"
+        );
+        assert!(!marker.exists(), "the install command must not run");
+        assert!(!tmp.join("claude").exists(), "no binary may be installed");
+
+        // A fresh home gets a receipts directory that no umask opens up, and
+        // the install is recorded in it.
+        let tmp = make_temp_dir("receipt-fresh");
+        let home = make_temp_dir("home-receipt-fresh");
+        let plan = marker_plan(&tmp, &write_marker_prog(&tmp));
+
+        let receipt = execute_and_verify(&plan, &opts_for(&tmp, &home), false, &home).unwrap();
+        assert!(receipt.is_some(), "the install must be recorded");
+        assert_eq!(load_receipts(&home).unwrap().len(), 1);
+        let mode = fs::metadata(receipts_root(&home))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o022, 0, "receipts dir mode {mode:o}");
+    }
+
+    /// An entry that needs admin refuses the install before anything runs: no probe, no command,
+    /// no receipts directory. With the flag off and nothing installed, the plan installs.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_needing_elevation_runs_nothing() {
+        let tmp = make_temp_dir("install-elevation");
+        let home = make_temp_dir("home-install-elevation");
+        let marker = tmp.join("ran-marker");
+        let claude = write_probed_exe(&tmp, "claude", "0.1.0");
+        let probes = tmp.join("probes.log");
+        let opts = path_only_opts(&tmp, &home);
+        let mut plan = marker_plan(&tmp, &write_marker_prog(&tmp));
+        plan.requires_admin = true;
+        plan.docs = "https://example.com/admin".to_owned();
+
+        let err = elevation_refusal(
+            execute_and_verify(&plan, &opts, false, &home),
+            "claude-code",
+            "install",
+            &plan.docs,
+        );
+        assert!(
+            format!("{err}").contains("never elevates or prompts"),
+            "the refusal must say that superai will not elevate: {err}"
+        );
+        assert!(!probes.exists(), "no detection probe may run");
+        assert!(!marker.exists(), "no install command may run");
+        assert!(
+            !receipts_root(&home).exists(),
+            "nothing may be prepared for a receipt"
+        );
+
+        fs::remove_file(&claude).unwrap();
+        plan.requires_admin = false;
+        let receipt = execute_and_verify(&plan, &opts, false, &home).unwrap();
+        assert!(marker.exists(), "the install command must run");
+        assert_eq!(receipt.map(|r| r.version), Some("1.2.3".to_owned()));
+        assert_eq!(load_receipts(&home).unwrap().len(), 1);
+    }
+
     #[test]
     #[cfg(unix)]
     fn external_plan_refuses_execution_typed() {
@@ -2727,6 +3453,7 @@ mod tests {
     fn update_execute_refuses_external_methods_typed() {
         let plan = UpdatePlan {
             harness: "claude-code".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Direct,
             package_name: "claude".to_owned(),
             current_version: None,
@@ -2742,6 +3469,7 @@ mod tests {
             blocked: false,
             blocked_reason: None,
             docs: "https://example.com".to_owned(),
+            state: PlanState::Confirmed,
         };
         let opts = DetectOptions {
             probe_mise: false,
@@ -2760,54 +3488,189 @@ mod tests {
         }
     }
 
+    /// A receipt proves superai installed one exact binary. For another copy
+    /// of the harness it is no provenance: nothing may be uninstalled.
     #[cfg(unix)]
     #[test]
-    fn receipt_ownership_clears_foreign_in_uninstall_preflight() {
-        let tmp = make_temp_dir("receipt-owned");
-        let home = make_temp_dir("home-receipt-owned");
+    fn a_receipt_for_another_copy_is_no_provenance() {
+        let tmp = make_temp_dir("receipt-other-copy");
+        let home = make_temp_dir("home-receipt-other-copy");
+        let harness = HarnessId::new("codex-cli").unwrap();
         let manual_dir = tmp.join("manual_bin");
         fs::create_dir_all(&manual_dir).unwrap();
-        fs::write(manual_dir.join("codex"), "#!/bin/sh\necho \"1.0.0\"\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(manual_dir.join("codex"))
-                .unwrap()
-                .permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(manual_dir.join("codex"), perms).unwrap();
+        let manual = write_version_exe(&manual_dir, "codex", "1.0.0");
+        // The receipt names a second copy of the same harness, elsewhere.
+        let other_dir = tmp.join("other_bin");
+        fs::create_dir_all(&other_dir).unwrap();
+        let other = write_version_exe(&other_dir, "codex", "9.9.9");
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &other),
+        )
+        .unwrap();
+        let opts = path_only_opts(&manual_dir, &home);
+
+        let err = plan_uninstall(&harness, &opts, None, &home).unwrap_err();
+        match &err {
+            CoreError::InstallProvenanceUnknown { path, .. } => {
+                assert_eq!(path.as_deref(), Some(manual.as_path()));
+            }
+            other => panic!("expected InstallProvenanceUnknown, got {other:?}"),
         }
-        let opts = DetectOptions {
-            path_dirs: Some(vec![manual_dir.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
-        let harness = HarnessId::new("codex-cli").unwrap();
-        // Without a receipt: manual Path detection is foreign.
-        let plan = plan_uninstall(&harness, &opts, None, false, &home).unwrap();
-        assert!(plan.preflight.foreign);
-        assert!(!plan.preflight.receipt_owned);
-        // Persist a receipt proving superai installed it: foreign clears.
-        let receipt = InstallReceipt {
-            method: InstallMethodKind::Npm,
-            package_id: "@openai/codex".to_owned(),
-            executable: "codex".to_owned(),
-            version: "1.0.0".to_owned(),
-            timestamp: "2026-08-26T00:00:00Z".to_owned(),
-            path: manual_dir.join("codex"),
-        };
-        persist_receipt(&home, &harness, &receipt).unwrap();
-        let plan2 = plan_uninstall(&harness, &opts, None, false, &home).unwrap();
-        assert!(plan2.preflight.receipt_owned, "{:?}", plan2.preflight);
-        assert!(!plan2.preflight.foreign);
-        assert!(plan2.preflight.can_auto_delete);
+        assert!(matches!(
+            plan_update(&harness, &opts, None, false, Some("2.0.0"), &home),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
+        // The copy the receipt does name is uninstallable, the manual one
+        // is still on disk afterwards.
+        let spy = crate::toride_bridge::test_support::SpyRunner::default();
+        let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
+        let plan = plan_uninstall(&harness, &path_only_opts(&other_dir, &home), None, &home)
+            .unwrap()
+            .confirm();
+        execute_uninstall_with_bridge(&plan, &opts, false, &bridge).unwrap();
+        assert_eq!(spy.recorded().len(), 1);
+        assert_eq!(spy.recorded()[0].args, ["uninstall", "-g", "@openai/codex"]);
+        assert!(manual.exists());
 
         drop(fs::remove_dir_all(&tmp));
         drop(fs::remove_dir_all(&home));
+    }
+
+    /// A receipt naming the detected binary is its provenance, through a
+    /// symlink too: the uninstall goes through the manager the receipt records.
+    #[cfg(unix)]
+    #[test]
+    fn a_receipt_naming_the_binary_supplies_its_method() {
+        let tmp = make_temp_dir("receipt-owned");
+        let home = make_temp_dir("home-receipt-owned");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let manual_dir = tmp.join("manual_bin");
+        fs::create_dir_all(&manual_dir).unwrap();
+        let manual = write_version_exe(&manual_dir, "codex", "1.0.0");
+        let opts = path_only_opts(&manual_dir, &home);
+        let receipt = receipt_of(InstallMethodKind::Npm, "@openai/codex", &manual);
+
+        // Without the receipt the method is unknown, whichever method the
+        // catalog lists first.
+        assert!(matches!(
+            plan_uninstall(&harness, &opts, None, &home),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
+        assert!(matches!(
+            plan_update(&harness, &opts, None, false, Some("2.0.0"), &home),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
+
+        persist_receipt(&home, &harness, &receipt).unwrap();
+        let plan = plan_uninstall(&harness, &opts, None, &home).unwrap();
+        assert_eq!(plan.preflight.method, InstallMethodKind::Npm);
+        assert!(plan.preflight.receipt.is_some(), "{:?}", plan.preflight);
+        assert_eq!(plan.preflight.receipt, Some(receipt));
+        assert_eq!(plan.command_preview.executable, "npm");
+        assert_eq!(
+            plan.command_preview.args,
+            ["uninstall", "-g", "@openai/codex"]
+        );
+        // And the same receipt lets an update plan through npm.
+        let update = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
+        assert_eq!(update.method, InstallMethodKind::Npm);
+        assert_eq!(
+            update.command_preview.args,
+            ["update", "-g", "@openai/codex"]
+        );
+
+        let link_dir = tmp.join("linked_bin");
+        fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(&manual, link_dir.join("codex")).unwrap();
+        let linked = plan_uninstall(&harness, &path_only_opts(&link_dir, &home), None, &home)
+            .expect("a symlink to the receipt's binary is that binary");
+        assert_eq!(linked.preflight.method, InstallMethodKind::Npm);
+        assert_eq!(linked.preflight.path, link_dir.join("codex"));
+
+        drop(fs::remove_dir_all(&tmp));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    /// One binary, two receipts through different managers: which manager
+    /// owns it is ambiguous, and ambiguity refuses both verbs.
+    #[cfg(unix)]
+    #[test]
+    fn two_receipts_through_different_managers_for_one_binary_are_ambiguous() {
+        let tmp = make_temp_dir("receipt-ambiguous");
+        let home = make_temp_dir("home-receipt-ambiguous");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let codex = write_version_exe(&tmp, "codex", "1.2.3");
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &codex),
+        )
+        .unwrap();
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Cargo, "codex-cli", &codex),
+        )
+        .unwrap();
+        let opts = path_only_opts(&tmp, &home);
+
+        match plan_uninstall(&harness, &opts, None, &home) {
+            Err(CoreError::AmbiguousOwnership { path, evidence }) => {
+                assert_eq!(path, codex);
+                assert!(
+                    evidence.iter().any(|e| e.contains("`npm`"))
+                        && evidence.iter().any(|e| e.contains("`cargo`")),
+                    "{evidence:?}"
+                );
+            }
+            other => panic!("expected AmbiguousOwnership, got {other:?}"),
+        }
+        assert!(matches!(
+            plan_update(&harness, &opts, None, false, Some("2.0.0"), &home),
+            Err(CoreError::AmbiguousOwnership { .. })
+        ));
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// A receipt that does not parse refuses both verbs outright. It never
+    /// reads as no receipt, whichever copy of the harness it would name.
+    #[cfg(unix)]
+    #[test]
+    fn an_unparseable_receipt_is_an_error_not_an_absent_one() {
+        fn unparseable<T>(result: &Result<T, CoreError>) -> bool {
+            matches!(
+                result,
+                Err(CoreError::Validation { field, .. }) if field == "install_receipt"
+            )
+        }
+        let tmp = make_temp_dir("receipt-unparseable");
+        let home = make_temp_dir("home-receipt-unparseable");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        write_version_exe(&tmp, "codex", "1.2.3");
+        fs::create_dir_all(receipts_root(&home)).unwrap();
+        fs::write(
+            receipt_path(&home, "codex-cli", &InstallMethodKind::Npm),
+            b"{",
+        )
+        .unwrap();
+        let opts = path_only_opts(&tmp, &home);
+
+        assert!(unparseable(&plan_update(
+            &harness,
+            &opts,
+            None,
+            false,
+            Some("2.0.0"),
+            &home
+        )));
+        assert!(unparseable(&plan_uninstall(&harness, &opts, None, &home)));
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
     }
 
     #[cfg(unix)]
@@ -2991,6 +3854,7 @@ mod tests {
         };
         let plan = UpdatePlan {
             harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Npm,
             package_name: "@openai/codex".to_owned(),
             current_version: Some("1.2.3".to_owned()),
@@ -3006,6 +3870,7 @@ mod tests {
             blocked: false,
             blocked_reason: None,
             docs: "https://example.com".to_owned(),
+            state: PlanState::Confirmed,
         };
         let err = execute_update(&plan, &opts, true, false).unwrap_err();
         assert!(
@@ -3021,31 +3886,17 @@ mod tests {
     fn update_blocks_when_availability_is_unknown() {
         let tmp = make_temp_dir("update-unknown");
         let home = make_temp_dir("home-update-unknown");
-        fs::write(
-            tmp.join("codex"),
-            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo \"Usage: codex --help\"; exit 0; fi\necho \"1.2.3\"\n",
+        let codex = write_version_exe(&tmp, "codex", "1.2.3");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &codex),
         )
         .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(tmp.join("codex")).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(tmp.join("codex"), perms).unwrap();
-        }
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            probe_timeout: Duration::from_secs(30),
-            ..Default::default()
-        };
-        let harness = HarnessId::new("codex-cli").unwrap();
+        let opts = path_only_opts(&tmp, &home);
         // An empty injected availability is an unknown: the probe never ran.
-        let plan = plan_update(&harness, &opts, None, false, Some("")).unwrap();
+        let plan = plan_update(&harness, &opts, None, false, Some(""), &home).unwrap();
         assert!(
             plan.blocked,
             "unknown availability must block without explicit accept"
@@ -3059,24 +3910,25 @@ mod tests {
             !plan.compat_impacts.is_empty(),
             "the harness-level impact must carry the blocking signal"
         );
-        let accepted = plan_update(&harness, &opts, None, true, Some("")).unwrap();
+        let accepted = plan_update(&harness, &opts, None, true, Some(""), &home).unwrap();
         assert!(!accepted.blocked, "explicit accept overrides the block");
-        drop(fs::remove_dir_all(&tmp));
-        drop(fs::remove_dir_all(&home));
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
     }
 
     /// Runner that always succeeds without spawning: proves the post-update
     /// check fails on its own, not because the command failed.
     #[cfg(unix)]
+    #[derive(Debug)]
     struct NoopSuccessRunner;
 
     #[cfg(unix)]
-    impl UpdateCommandRunner for NoopSuccessRunner {
+    impl ProcessRunner for NoopSuccessRunner {
         fn run(
             &self,
             _executable: &str,
             _args: &[String],
-            _redact: bool,
+            _opts: &ExecuteOpts,
         ) -> Result<ProcessOutput, CoreError> {
             Ok(ProcessOutput {
                 stdout: String::new(),
@@ -3116,6 +3968,7 @@ mod tests {
         // The update command "succeeded", but nothing can prove the outcome.
         let plan = UpdatePlan {
             harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Npm,
             package_name: "@openai/codex".to_owned(),
             current_version: Some("1.2.3".to_owned()),
@@ -3135,6 +3988,7 @@ mod tests {
             blocked: false,
             blocked_reason: None,
             docs: "https://github.com/openai/codex".to_owned(),
+            state: PlanState::Confirmed,
         };
         let err =
             execute_update_with_runner(&plan, &opts, true, false, &NoopSuccessRunner).unwrap_err();
@@ -3169,6 +4023,7 @@ mod tests {
         };
         let plan = UpdatePlan {
             harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
             method: InstallMethodKind::Npm,
             package_name: "@openai/codex".to_owned(),
             current_version: None,
@@ -3188,6 +4043,7 @@ mod tests {
             blocked: false,
             blocked_reason: None,
             docs: "https://github.com/openai/codex".to_owned(),
+            state: PlanState::Confirmed,
         };
         let err =
             execute_update_with_runner(&plan, &opts, true, false, &NoopSuccessRunner).unwrap_err();
@@ -3204,37 +4060,573 @@ mod tests {
         drop(fs::remove_dir_all(&empty));
     }
 
+    /// Runner that records every call and answers success.
+    #[cfg(unix)]
+    #[derive(Debug, Default)]
+    struct RecordingRunner {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[cfg(unix)]
+    impl ProcessRunner for RecordingRunner {
+        fn run(
+            &self,
+            executable: &str,
+            args: &[String],
+            _opts: &ExecuteOpts,
+        ) -> Result<ProcessOutput, CoreError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(display_command(executable, args, false));
+            Ok(ProcessOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: Some(0),
+                success: true,
+            })
+        }
+    }
+
+    /// An install the caret requirement of the available version admits is
+    /// current and runs nothing: 2.0.0 and 2.1.0 with 2.0.0 available.
+    #[cfg(unix)]
+    #[test]
+    fn update_runs_nothing_when_the_install_is_already_current() {
+        let tmp = make_temp_dir("update-current");
+        let home = make_temp_dir("home-update-current");
+        let codex = write_version_exe(&tmp, "codex", "2.0.0");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &codex),
+        )
+        .unwrap();
+        let opts = path_only_opts(&tmp, &home);
+        let runner = RecordingRunner::default();
+
+        for installed in ["2.0.0", "2.1.0"] {
+            write_version_exe(&tmp, "codex", installed);
+            let plan = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home)
+                .unwrap()
+                .confirm();
+            assert_eq!(
+                execute_update_with_runner(&plan, &opts, false, false, &runner).unwrap(),
+                UpdateOutcome::AlreadyUpToDate {
+                    version: installed.to_owned()
+                },
+                "an install at {installed} with 2.0.0 available"
+            );
+        }
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "an install that already satisfies the request must run nothing: {:?}",
+            runner.calls
+        );
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// The up-to-date decision and both reported versions read the binary as
+    /// it is now, not the plan: a plan goes stale between preview and run.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_reads_the_binary_not_the_plan() {
+        let tmp = make_temp_dir("update-stale-plan");
+        let home = make_temp_dir("home-update-stale-plan");
+        let codex = write_version_exe(&tmp, "codex", "2.0.0");
+        let opts = path_only_opts(&tmp, &home);
+        let stale = |current_version: &str| UpdatePlan {
+            harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
+            method: InstallMethodKind::Npm,
+            package_name: "@openai/codex".to_owned(),
+            current_version: Some(current_version.to_owned()),
+            current_path: Some(codex.clone()),
+            available_version: Some("2.0.0".to_owned()),
+            command_preview: CommandTokens {
+                executable: "npm".to_owned(),
+                args: vec![
+                    "update".to_owned(),
+                    "-g".to_owned(),
+                    "@openai/codex".to_owned(),
+                ],
+            },
+            requires_network: true,
+            requires_admin: false,
+            compat_impacts: Vec::new(),
+            blocked: false,
+            blocked_reason: None,
+            docs: "https://github.com/openai/codex".to_owned(),
+            state: PlanState::Confirmed,
+        };
+
+        // Planned against 1.2.3; something else brought the binary to 2.0.0
+        // since. Nothing runs.
+        let runner = RecordingRunner::default();
+        assert_eq!(
+            execute_update_with_runner(&stale("1.2.3"), &opts, false, false, &runner).unwrap(),
+            UpdateOutcome::AlreadyUpToDate {
+                version: "2.0.0".to_owned()
+            }
+        );
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "a binary that caught up by itself runs no command: {:?}",
+            runner.calls
+        );
+
+        // The other way: the plan saw 2.0.0, the binary is back at 1.2.3. The
+        // command runs; `to` is what landed, newer than the 2.0.0 on offer.
+        write_version_exe(&tmp, "codex", "1.2.3");
+        let runner = SimulatedNpmUpdate {
+            binary: codex.clone(),
+            version: "2.1.0",
+        };
+        assert_eq!(
+            execute_update_with_runner(&stale("2.0.0"), &opts, false, false, &runner).unwrap(),
+            UpdateOutcome::Updated {
+                from: Some("1.2.3".to_owned()),
+                to: "2.1.0".to_owned()
+            }
+        );
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// An update needs something to update: with no detection at all the
+    /// plan refuses rather than pick a method for a harness that is not there.
+    #[cfg(unix)]
+    #[test]
+    fn update_refuses_a_harness_that_is_not_installed() {
+        let tmp = make_temp_dir("update-absent");
+        let home = make_temp_dir("home-update-absent");
+        let harness = HarnessId::new("codex-cli").unwrap();
+
+        let err = plan_update(
+            &harness,
+            &path_only_opts(&tmp, &home),
+            None,
+            false,
+            Some("2.0.0"),
+            &home,
+        )
+        .unwrap_err();
+        match &err {
+            CoreError::Verification { kind, reason, .. } => {
+                assert_eq!(kind, "detect");
+                assert!(reason.contains("not installed"), "{reason}");
+            }
+            other => panic!("expected a detect verification failure, got {other:?}"),
+        }
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// A binary found only through PATH, with no receipt naming it: no manager
+    /// may update it. The first catalog method is not a fallback.
+    #[cfg(unix)]
+    #[test]
+    fn update_refuses_a_path_only_detection_with_no_receipt() {
+        let tmp = make_temp_dir("update-unproven");
+        let home = make_temp_dir("home-update-unproven");
+        let codex = write_version_exe(&tmp, "codex", "1.2.3");
+        let harness = HarnessId::new("codex-cli").unwrap();
+
+        let err = plan_update(
+            &harness,
+            &path_only_opts(&tmp, &home),
+            None,
+            false,
+            Some("2.0.0"),
+            &home,
+        )
+        .unwrap_err();
+        match &err {
+            CoreError::InstallProvenanceUnknown {
+                path,
+                reason,
+                instructions,
+                ..
+            } => {
+                assert_eq!(path.as_deref(), Some(codex.as_path()));
+                assert!(
+                    reason.contains("may update it") && reason.contains("no install receipt"),
+                    "{reason}"
+                );
+                assert!(
+                    instructions.contains("update it the way it was installed")
+                        && instructions.contains("https://github.com/openai/codex"),
+                    "{instructions}"
+                );
+            }
+            other => panic!("expected InstallProvenanceUnknown, got {other:?}"),
+        }
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// A manager's own listing outranks the receipt, a receipt for the exact
+    /// binary outranks guessing, and the reported receipt names that binary.
+    #[cfg(unix)]
+    #[test]
+    fn a_manager_listing_outranks_the_receipt_and_a_receipt_outranks_guessing() {
+        let home = make_temp_dir("home-provenance-order");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let entry = InstallCatalog::embedded()
+            .unwrap()
+            .get(&harness)
+            .expect("codex-cli is in the catalog");
+        let seen_by = |path: &str, source| {
+            Detection::new(
+                "codex-cli",
+                "codex",
+                PathBuf::from(path),
+                source,
+                crate::detect::DetectionConfidence::Medium,
+            )
+        };
+        let proven = |detection: &Detection, verb: &str| {
+            require_provenance(entry, &home, &harness, detection, verb)
+        };
+        let listed = seen_by("/opt/nowhere/codex", DetectionSource::Npm);
+
+        // Listed by npm with no receipt anywhere: npm, and no receipt of it.
+        assert_eq!(
+            proven(&listed, "update").unwrap(),
+            (InstallMethodKind::Npm, None)
+        );
+        // A receipt through the same manager for another copy of the harness
+        // is no receipt of this binary.
+        let npm_elsewhere = receipt_of(
+            InstallMethodKind::Npm,
+            "@openai/codex",
+            Path::new("/opt/elsewhere/codex"),
+        );
+        persist_receipt(&home, &harness, &npm_elsewhere).unwrap();
+        assert_eq!(
+            proven(&listed, "update").unwrap(),
+            (InstallMethodKind::Npm, None)
+        );
+        assert_eq!(
+            proven(
+                &seen_by("/opt/elsewhere/codex", DetectionSource::Path),
+                "uninstall"
+            )
+            .unwrap(),
+            (InstallMethodKind::Npm, Some(npm_elsewhere))
+        );
+        // Found by PATH only, the receipt for another binary: unknown.
+        assert!(matches!(
+            proven(
+                &seen_by("/opt/nowhere/codex", DetectionSource::Path),
+                "uninstall"
+            ),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
+        // A PATH hit the npm listing was folded into is npm's; a folded
+        // listing that names no method decides nothing.
+        let mut folded = seen_by("/opt/nowhere/codex", DetectionSource::Path);
+        folded.also_found_by.push(DetectionSource::Npm);
+        assert_eq!(
+            proven(&folded, "uninstall").unwrap(),
+            (InstallMethodKind::Npm, None)
+        );
+        folded.also_found_by = vec![DetectionSource::SystemPackage];
+        assert!(matches!(
+            proven(&folded, "uninstall"),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
+
+        // A receipt through another manager for this binary does not outrank
+        // the listing; found by PATH only, that receipt decides.
+        let cargo = receipt_of(
+            InstallMethodKind::Cargo,
+            "codex-cli",
+            Path::new("/opt/nowhere/codex"),
+        );
+        persist_receipt(&home, &harness, &cargo).unwrap();
+        assert_eq!(
+            proven(&listed, "update").unwrap(),
+            (InstallMethodKind::Npm, Some(cargo.clone()))
+        );
+        assert_eq!(
+            proven(
+                &seen_by("/opt/nowhere/codex", DetectionSource::Path),
+                "uninstall"
+            )
+            .unwrap(),
+            (InstallMethodKind::Cargo, Some(cargo))
+        );
+
+        drop(fs::remove_dir_all(home));
+    }
+
+    #[test]
+    fn pipx_and_uv_detections_prove_their_methods() {
+        let home = crate::test_util::temp_dir_unique("home-pipx-uv-prov");
+        let harness = HarnessId::new("aider").unwrap();
+        let entry = InstallCatalog::embedded()
+            .unwrap()
+            .get(&harness)
+            .expect("aider is in the catalog");
+        let pipx_hit = Detection::new(
+            "aider",
+            "aider",
+            PathBuf::from("/opt/nowhere/aider"),
+            DetectionSource::Pipx,
+            crate::detect::DetectionConfidence::Medium,
+        );
+        assert_eq!(
+            require_provenance(entry, &home, &harness, &pipx_hit, "update").unwrap(),
+            (InstallMethodKind::Pipx, None)
+        );
+        let uv_hit = Detection::new(
+            "aider",
+            "aider",
+            PathBuf::from("/opt/nowhere/aider"),
+            DetectionSource::Uv,
+            crate::detect::DetectionConfidence::Medium,
+        );
+        assert_eq!(
+            require_provenance(entry, &home, &harness, &uv_hit, "uninstall").unwrap(),
+            (InstallMethodKind::Uv, None)
+        );
+    }
+
+    /// Fake package manager: a `#!/bin/sh` script with the given body.
+    #[cfg(unix)]
+    fn write_manager(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+
+    /// A binary on PATH that npm's own listing names too is npm's, with no
+    /// receipt anywhere or with one through another manager.
+    #[cfg(unix)]
+    #[test]
+    fn a_binary_on_path_that_npm_lists_plans_through_npm() {
+        let tmp = make_temp_dir("npm-listed");
+        let home = make_temp_dir("home-npm-listed");
+        let bin_dir = tmp.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let codex = write_version_exe(&bin_dir, "codex", "1.2.3");
+        // The listing names the package and `tmp` as the global prefix, so
+        // detection derives `tmp/bin/codex`, which is the PATH hit.
+        write_manager(
+            &tmp,
+            "npm",
+            &format!(
+                "if [ \"$1\" = \"prefix\" ]; then echo \"{}\"; else echo '{{\"dependencies\":{{\"@openai/codex\":{{\"version\":\"1.2.3\"}}}}}}'; fi",
+                tmp.display()
+            ),
+        );
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![bin_dir.clone(), tmp.clone()]),
+            probe_npm: true,
+            ..path_only_opts(&bin_dir, &home)
+        };
+
+        let update = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
+        assert_eq!(update.method, InstallMethodKind::Npm);
+        assert_eq!(update.current_path.as_deref(), Some(codex.as_path()));
+        assert_eq!(
+            update.command_preview.args,
+            ["update", "-g", "@openai/codex"]
+        );
+        let uninstall = plan_uninstall(&harness, &opts, None, &home).unwrap();
+        assert_eq!(uninstall.preflight.method, InstallMethodKind::Npm);
+        assert!(uninstall.preflight.receipt.is_none());
+
+        // Pinned as the configured binary too, it is hit twice; the PATH hit
+        // that wins still carries the listing.
+        let opts = DetectOptions {
+            configured_binary: Some(codex.clone()),
+            ..opts
+        };
+        let update = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
+        assert_eq!(update.method, InstallMethodKind::Npm);
+        assert_eq!(update.current_path.as_deref(), Some(codex.as_path()));
+
+        let cargo = receipt_of(InstallMethodKind::Cargo, "codex-cli", &codex);
+        persist_receipt(&home, &harness, &cargo).unwrap();
+        let update = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
+        assert_eq!(update.method, InstallMethodKind::Npm);
+        let uninstall = plan_uninstall(&harness, &opts, None, &home).unwrap();
+        assert_eq!(uninstall.preflight.method, InstallMethodKind::Npm);
+        assert_eq!(uninstall.preflight.receipt, Some(cargo));
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// A mise shim on PATH is mise's install: both verbs plan through mise
+    /// with no receipt anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_mise_shim_on_path_plans_through_mise() {
+        let home = make_temp_dir("home-mise-shim");
+        let shim_dir = home.join(".local/share/mise/shims");
+        fs::create_dir_all(&shim_dir).unwrap();
+        write_version_exe(&shim_dir, "codex", "1.2.3");
+        // A mise that is present but manages nothing, so the shim is all it
+        // reports; a fake, so no real one is asked.
+        write_manager(
+            &home,
+            "mise",
+            "if [ \"$1\" = \"--version\" ]; then echo \"2024.1.0\"; else exit 1; fi",
+        );
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![shim_dir.clone(), home.clone()]),
+            probe_mise: true,
+            ..path_only_opts(&shim_dir, &home)
+        };
+
+        let update = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home).unwrap();
+        assert_eq!(update.method, InstallMethodKind::Mise);
+        assert_eq!(update.command_preview.executable, "mise");
+        assert_eq!(update.command_preview.args, ["upgrade", "codex"]);
+        let uninstall = plan_uninstall(&harness, &opts, None, &home).unwrap();
+        assert_eq!(uninstall.preflight.method, InstallMethodKind::Mise);
+        assert!(uninstall.preflight.receipt.is_none());
+
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// A cask answers `brew list --versions` like a formula; both verbs then
+    /// plan through the cask method, with or without a receipt naming it.
+    #[cfg(unix)]
+    #[test]
+    fn a_cask_installed_binary_plans_through_the_cask() {
+        let tmp = make_temp_dir("cask-listed");
+        let home = make_temp_dir("home-cask-listed");
+        let bin_dir = tmp.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let copilot = write_version_exe(&bin_dir, "copilot", "1.2.3");
+        // The listing names the cask token and `tmp` as brew's global prefix,
+        // so detection derives `tmp/bin/copilot`, which is the PATH hit.
+        write_manager(
+            &tmp,
+            "brew",
+            &format!(
+                "if [ \"$1\" = \"list\" ] && [ \"$2\" = \"--versions\" ] && [ \"$3\" = \"copilot-cli\" ]; then echo 'copilot-cli 1.2.3'; elif [ \"$1\" = \"--prefix\" ] && [ \"$#\" -eq 1 ]; then echo '{}'; else exit 1; fi",
+                tmp.display()
+            ),
+        );
+        let harness = HarnessId::new("copilot-cli").unwrap();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![bin_dir.clone(), tmp.clone()]),
+            probe_brew: true,
+            ..path_only_opts(&bin_dir, &home)
+        };
+        let plans_through_the_cask = |receipt: Option<&InstallReceipt>| {
+            let update = plan_update(&harness, &opts, None, false, Some("1.3.0"), &home).unwrap();
+            assert_eq!(update.method, InstallMethodKind::HomebrewCask);
+            assert_eq!(update.package_name, "copilot-cli");
+            assert_eq!(
+                update.command_preview.args,
+                ["upgrade", "--cask", "copilot-cli"]
+            );
+            match plan_uninstall(&harness, &opts, None, &home) {
+                Ok(uninstall) => {
+                    assert_eq!(uninstall.preflight.method, InstallMethodKind::HomebrewCask);
+                    assert_eq!(uninstall.preflight.package_id, "copilot-cli");
+                    assert_eq!(uninstall.preflight.receipt.as_ref(), receipt);
+                    assert_eq!(
+                        uninstall.command_preview.args,
+                        ["uninstall", "--cask", "copilot-cli"]
+                    );
+                }
+                // Casks exist on macOS alone; elsewhere the planner refuses the
+                // cask itself once provenance names it.
+                Err(CoreError::Validation { field, reason }) => {
+                    assert_eq!(field, "method");
+                    assert!(reason.contains("cask requires macOS"), "{reason}");
+                }
+                other => panic!(
+                    "expected the cask's uninstall or the planner's refusal of it, got {other:?}"
+                ),
+            }
+        };
+
+        plans_through_the_cask(None);
+
+        let cask = receipt_of(InstallMethodKind::HomebrewCask, "copilot-cli", &copilot);
+        persist_receipt(&home, &harness, &cask).unwrap();
+        plans_through_the_cask(Some(&cask));
+
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// Toride runner standing in for `npm update -g`: records every spec and
+    /// raises the fake `codex` binary to 2.0.0, as a real update would.
+    #[cfg(unix)]
+    struct UpgradingSpyRunner {
+        specs: std::sync::Arc<std::sync::Mutex<Vec<toride_runner::CommandSpec>>>,
+        binary: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl toride_runner::Runner for UpgradingSpyRunner {
+        fn run(
+            &self,
+            spec: &toride_runner::CommandSpec,
+        ) -> toride_runner::Result<toride_runner::CommandOutput> {
+            self.specs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(spec.clone());
+            let script = "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo \"Usage: codex --help\"; exit 0; fi\necho \"2.1.0\"\n";
+            fs::write(&self.binary, script).map_err(|e| toride_runner::Error::Io(e.to_string()))?;
+            Ok(toride_runner::CommandOutput::from_stdout("updated"))
+        }
+    }
+
+    /// The runner seam routes toride's own update argv through the bridge
+    /// under its forced posture, and only when the binary is behind.
     #[cfg(unix)]
     #[test]
     fn update_routes_through_the_toride_backend_under_the_runner_seam() {
         let tmp = make_temp_dir("update-routed");
         let home = make_temp_dir("home-update-routed");
-        // Current and available agree on 2.0.0: no compat block, the routed
-        // update runs, and the strict post-check sees the same version.
-        fs::write(
-            tmp.join("codex"),
-            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo \"Usage: codex --help\"; exit 0; fi\necho \"2.0.0\"\n",
+        let codex = write_version_exe(&tmp, "codex", "2.0.0");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &codex),
         )
         .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(tmp.join("codex")).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(tmp.join("codex"), perms).unwrap();
-        }
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            probe_timeout: Duration::from_secs(30),
-            ..Default::default()
+        let opts = path_only_opts(&tmp, &home);
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let specs = || {
+            recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         };
-        let harness = HarnessId::new("codex-cli").unwrap();
-        let plan = plan_update(&harness, &opts, None, false, Some("2.0.0")).unwrap();
+        let runner = BridgeRunner {
+            bridge: TorideBridge::with_runner(std::sync::Arc::new(UpgradingSpyRunner {
+                specs: std::sync::Arc::clone(&recorded),
+                binary: codex,
+            })),
+        };
+
+        // Current and available agree on 2.0.0: nothing to run.
+        let plan = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home)
+            .unwrap()
+            .confirm();
         assert!(!plan.blocked);
         assert_eq!(plan.command_preview.executable, "npm");
         assert_eq!(
@@ -3245,18 +4637,117 @@ mod tests {
                 "@openai/codex".to_owned()
             ]
         );
-        let spy = crate::toride_bridge::test_support::SpyRunner::default();
-        let runner = SystemUpdateRunner {
-            bridge: TorideBridge::with_runner(std::sync::Arc::new(spy.clone())),
+        assert_eq!(
+            execute_update_with_runner(&plan, &opts, false, false, &runner).unwrap(),
+            UpdateOutcome::AlreadyUpToDate {
+                version: "2.0.0".to_owned()
+            }
+        );
+        assert!(
+            specs().is_empty(),
+            "an install at the available version runs no command: {:?}",
+            specs()
+        );
+
+        // One minor behind, same major: the routed update runs exactly once
+        // and the strict post-check sees the version it landed.
+        let plan = plan_update(&harness, &opts, None, false, Some("2.1.0"), &home)
+            .unwrap()
+            .confirm();
+        assert!(!plan.blocked);
+        assert_eq!(
+            execute_update_with_runner(&plan, &opts, false, false, &runner).unwrap(),
+            UpdateOutcome::Updated {
+                from: Some("2.0.0".to_owned()),
+                to: "2.1.0".to_owned()
+            }
+        );
+        let specs = specs();
+        assert_eq!(specs.len(), 1, "npm update is one command");
+        assert_eq!(specs[0].program, "npm");
+        assert_eq!(specs[0].args, ["update", "-g", "@openai/codex"]);
+        assert!(specs[0].clear_env, "the bridge posture is forced");
+        drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// An npm update plan for `codex-cli`, from `binary` at 2.0.0 to 2.1.0,
+    /// needing elevation or not.
+    #[cfg(unix)]
+    fn npm_update_plan(binary: PathBuf, requires_admin: bool) -> UpdatePlan {
+        UpdatePlan {
+            harness: "codex-cli".to_owned(),
+            route: UpdateRoute::Method,
+            method: InstallMethodKind::Npm,
+            package_name: "@openai/codex".to_owned(),
+            current_version: Some("2.0.0".to_owned()),
+            current_path: Some(binary),
+            available_version: Some("2.1.0".to_owned()),
+            command_preview: CommandTokens {
+                executable: "npm".to_owned(),
+                args: vec![
+                    "update".to_owned(),
+                    "-g".to_owned(),
+                    "@openai/codex".to_owned(),
+                ],
+            },
+            requires_network: true,
+            requires_admin,
+            compat_impacts: Vec::new(),
+            blocked: false,
+            blocked_reason: None,
+            docs: "https://example.com/admin".to_owned(),
+            state: PlanState::Confirmed,
+        }
+    }
+
+    /// An entry that needs admin refuses the update before anything runs: no probe, no package
+    /// manager. With the flag off the same plan updates through the backend once.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_needing_elevation_runs_nothing() {
+        let tmp = make_temp_dir("update-elevation");
+        let home = make_temp_dir("home-update-elevation");
+        let codex = write_probed_exe(&tmp, "codex", "2.0.0");
+        let probes = tmp.join("probes.log");
+        let opts = path_only_opts(&tmp, &home);
+        let mut plan = npm_update_plan(codex.clone(), true);
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let specs = || {
+            recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         };
-        let out = execute_update_with_runner(&plan, &opts, false, false, &runner).unwrap();
-        assert!(out.success);
-        assert_eq!(spy.recorded().len(), 1, "npm update is one command");
-        assert_eq!(spy.recorded()[0].program, "npm");
-        assert_eq!(spy.recorded()[0].args, ["update", "-g", "@openai/codex"]);
-        assert!(spy.recorded()[0].clear_env, "the bridge posture is forced");
-        drop(fs::remove_dir_all(&tmp));
-        drop(fs::remove_dir_all(&home));
+        let runner = BridgeRunner {
+            bridge: TorideBridge::with_runner(std::sync::Arc::new(UpgradingSpyRunner {
+                specs: std::sync::Arc::clone(&recorded),
+                binary: codex,
+            })),
+        };
+
+        elevation_refusal(
+            execute_update_with_runner(&plan, &opts, false, false, &runner),
+            "codex-cli",
+            "update",
+            &plan.docs,
+        );
+        assert!(specs().is_empty(), "no update command may run");
+        assert!(!probes.exists(), "no detection probe may run");
+
+        plan.requires_admin = false;
+        assert_eq!(
+            execute_update_with_runner(&plan, &opts, false, false, &runner).unwrap(),
+            UpdateOutcome::Updated {
+                from: Some("2.0.0".to_owned()),
+                to: "2.1.0".to_owned()
+            }
+        );
+        assert!(probes.exists(), "detection probes as usual");
+        let specs = specs();
+        assert_eq!(specs.len(), 1, "npm update is one command");
+        assert_eq!(specs[0].program, "npm");
+        assert_eq!(specs[0].args, ["update", "-g", "@openai/codex"]);
     }
 
     /// Toride runner standing in for `npm install`: records every spec and
@@ -3331,6 +4822,7 @@ mod tests {
             },
             external_install: None,
             destination_writable: true,
+            state: PlanState::Confirmed,
         };
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let spy = InstallingSpyRunner {
@@ -3354,15 +4846,15 @@ mod tests {
             ["install", "-g", "@anthropic-ai/claude-code@1.2.3"]
         );
         assert!(specs[0].clear_env, "the bridge posture is forced");
-        assert!(
-            find_receipt(
+        assert_eq!(
+            receipt_for_path(
                 &home,
                 &HarnessId::new("claude-code").unwrap(),
-                Some(&InstallMethodKind::Npm)
+                &tmp.join("claude")
             )
-            .unwrap()
-            .is_some(),
-            "the receipt must persist after verification"
+            .unwrap(),
+            Some(receipt),
+            "the receipt must persist after verification and name the installed binary"
         );
         drop(fs::remove_dir_all(&tmp));
         drop(fs::remove_dir_all(&home));
@@ -3380,10 +4872,7 @@ mod tests {
                 referencing_instances: Vec::new(),
                 referencing_wrappers: Vec::new(),
                 shared: false,
-                foreign: false,
-                receipt_owned: false,
                 receipt: None,
-                can_auto_delete: true,
                 preserved: Vec::new(),
             },
             command_preview: CommandTokens {
@@ -3392,11 +4881,10 @@ mod tests {
             },
             requires_network: false,
             requires_admin: false,
-            blocked: false,
-            blocked_reason: None,
             docs: "https://docs.cline.bot".to_owned(),
+            state: PlanState::Confirmed,
         };
-        let err = execute_uninstall(&plan, true, false).unwrap_err();
+        let err = execute_uninstall(&plan, &DetectOptions::default(), false).unwrap_err();
         match err {
             CoreError::ExternalInstallRequired {
                 harness,
@@ -3405,7 +4893,771 @@ mod tests {
                 assert_eq!(harness, "cline");
                 assert!(instructions.contains("manual uninstall"), "{instructions}");
             }
-            other => panic!("expected ExternalInstallRequired, got {other}"),
+            other => panic!("expected ExternalInstallRequired, got {other:?}"),
         }
+    }
+
+    /// An uninstall plan for `codex-cli` through `method` that runs exactly
+    /// `command`, needing elevation or not.
+    fn uninstall_plan(
+        method: InstallMethodKind,
+        package_id: &str,
+        command: CommandTokens,
+        requires_admin: bool,
+    ) -> UninstallPlan {
+        UninstallPlan {
+            preflight: UninstallPreflight {
+                harness: "codex-cli".to_owned(),
+                package_id: package_id.to_owned(),
+                method,
+                path: PathBuf::from("/usr/local/bin/codex"),
+                all_paths: vec![PathBuf::from("/usr/local/bin/codex")],
+                referencing_instances: Vec::new(),
+                referencing_wrappers: Vec::new(),
+                shared: false,
+                receipt: None,
+                preserved: Vec::new(),
+            },
+            command_preview: command,
+            requires_network: false,
+            requires_admin,
+            docs: "https://example.com/admin".to_owned(),
+            state: PlanState::Confirmed,
+        }
+    }
+
+    /// An entry that needs admin refuses the uninstall before the package manager is asked.
+    /// With the flag off the same plan uninstalls through the backend.
+    #[test]
+    fn an_uninstall_needing_elevation_runs_nothing() {
+        let plan = |requires_admin| {
+            uninstall_plan(
+                InstallMethodKind::Npm,
+                "@openai/codex",
+                CommandTokens {
+                    executable: "npm".to_owned(),
+                    args: vec![
+                        "uninstall".to_owned(),
+                        "-g".to_owned(),
+                        "@openai/codex".to_owned(),
+                    ],
+                },
+                requires_admin,
+            )
+        };
+        let spy = crate::toride_bridge::test_support::SpyRunner::default();
+        let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
+        let opts = DetectOptions::default();
+
+        elevation_refusal(
+            execute_uninstall_with_bridge(&plan(true), &opts, false, &bridge),
+            "codex-cli",
+            "uninstall",
+            "https://example.com/admin",
+        );
+        assert!(spy.recorded().is_empty(), "no uninstall command may run");
+
+        let out = execute_uninstall_with_bridge(&plan(false), &opts, false, &bridge).unwrap();
+        assert!(out.success);
+        let recorded = spy.recorded();
+        assert_eq!(recorded.len(), 1, "npm uninstall is one command");
+        assert_eq!(recorded[0].program, "npm");
+        assert_eq!(recorded[0].args, ["uninstall", "-g", "@openai/codex"]);
+    }
+
+    /// The combined flow refuses an entry needing admin before the command runs, so no
+    /// instance is marked and the registry stays as written. With the flag off the pin clears.
+    #[cfg(unix)]
+    #[test]
+    fn an_uninstall_needing_elevation_leaves_the_registry_alone() {
+        let tmp = make_temp_dir("uninstall-elevation-mark");
+        // A mise plan runs its own tokens, here a script that leaves a marker
+        // instead of `mise uninstall codex`.
+        let marker = tmp.join("ran-marker");
+        write_manager(
+            &tmp,
+            "uninstall-cmd",
+            &format!("printf x >> \"{}\"", marker.display()),
+        );
+        let plan = |requires_admin| {
+            uninstall_plan(
+                InstallMethodKind::Mise,
+                "codex",
+                CommandTokens {
+                    executable: tmp.join("uninstall-cmd").display().to_string(),
+                    args: Vec::new(),
+                },
+                requires_admin,
+            )
+        };
+        let reg_path = tmp.join("registry.json");
+        // The pinned binary is absent, so a marking step would clear the pin.
+        let instance_json = serde_json::json!({
+            "schema_version": 1,
+            "instances": [{
+                "id": "elevation-id-1",
+                "name": "work",
+                "harness": "codex-cli",
+                "config_root": tmp.join("config-root").to_string_lossy(),
+                "isolation": "relocated_root",
+                "origin": "created",
+                "ownership": "superai_created",
+                "created_at": "2026-08-26T00:00:00Z",
+                "adapter_revision": "0.1.0",
+                "binary": tmp.join("codex").to_string_lossy(),
+            }]
+        });
+        let before = serde_json::to_string(&instance_json).unwrap();
+        fs::write(&reg_path, &before).unwrap();
+        let mut registry = Registry::load(&reg_path).unwrap();
+        let pin_of = |name: &str| {
+            Registry::load(&reg_path)
+                .unwrap()
+                .get(name)
+                .unwrap()
+                .binary
+                .clone()
+        };
+
+        let opts = DetectOptions::default();
+        elevation_refusal(
+            execute_uninstall_and_mark(&plan(true), &opts, false, Some((&mut registry, &reg_path))),
+            "codex-cli",
+            "uninstall",
+            "https://example.com/admin",
+        );
+        assert!(!marker.exists(), "no uninstall command may run");
+        assert_eq!(
+            fs::read_to_string(&reg_path).unwrap(),
+            before,
+            "the registry must not be rewritten"
+        );
+        assert!(
+            pin_of("work").is_some(),
+            "no instance may be marked binary-missing"
+        );
+
+        let (out, binary_missing) = execute_uninstall_and_mark(
+            &plan(false),
+            &opts,
+            false,
+            Some((&mut registry, &reg_path)),
+        )
+        .unwrap();
+        assert!(out.success);
+        assert!(marker.exists(), "the uninstall command must run");
+        assert_eq!(binary_missing, vec!["work".to_owned()]);
+        assert!(
+            pin_of("work").is_none(),
+            "the stale pin is cleared once the uninstall ran"
+        );
+    }
+
+    /// A plan that needs elevation is refused as such even where another
+    /// guard would refuse it too: that order is part of what the executor promises.
+    #[cfg(unix)]
+    #[test]
+    fn elevation_is_refused_before_every_other_guard() {
+        let nowhere = Path::new("/opt/nowhere");
+        let opts = DetectOptions::default();
+
+        // Install: also an external plan, which refuses typed on its own.
+        let mut install = marker_plan(nowhere, nowhere);
+        install.requires_admin = true;
+        install.external_install = Some(crate::install_plan::ExternalInstall {
+            docs: "https://example.com/install".to_owned(),
+            reason: "external install".to_owned(),
+        });
+        elevation_refusal(
+            execute_and_verify(&install, &opts, false, nowhere),
+            "claude-code",
+            "install",
+            &install.docs,
+        );
+
+        // Update: also blocked, which refuses without an explicit accept.
+        let mut update = npm_update_plan(nowhere.join("codex"), true);
+        update.blocked = true;
+        update.blocked_reason = Some("major bump".to_owned());
+        elevation_refusal(
+            execute_update_with_runner(&update, &opts, false, false, &PanickingRunner),
+            "codex-cli",
+            "update",
+            &update.docs,
+        );
+
+        // Uninstall: also an `rm` preview, which the preflight guards refuse.
+        let uninstall = uninstall_plan(
+            InstallMethodKind::Npm,
+            "@openai/codex",
+            CommandTokens {
+                executable: "rm".to_owned(),
+                args: vec!["-rf".to_owned()],
+            },
+            true,
+        );
+        let spy = crate::toride_bridge::test_support::SpyRunner::default();
+        let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
+        elevation_refusal(
+            execute_uninstall_with_bridge(&uninstall, &opts, false, &bridge),
+            "codex-cli",
+            "uninstall",
+            &uninstall.docs,
+        );
+        assert!(spy.recorded().is_empty(), "no uninstall command may run");
+    }
+
+    /// A plan is data: one that says its entry needs no administrator is held
+    /// against the catalog, and the entry's own claim refuses it before anything runs.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_needing_elevation_refuses_a_plan_that_says_otherwise() {
+        let nowhere = Path::new("/opt/nowhere");
+        let opts = DetectOptions::default();
+        let mut entry = entry_for("codex-cli").clone();
+        entry.requires_admin = true;
+        let request = crate::install_plan::InstallRequest::new(
+            HarnessId::new("codex-cli").unwrap(),
+            InstallMethodKind::Npm,
+        );
+        let install = crate::install_plan::plan_install_for_entry_with_probe(
+            &request,
+            entry_for("codex-cli"),
+            "linux",
+            "x86_64",
+            &LatestProbe,
+        )
+        .unwrap();
+        assert!(!install.requires_admin && install.state == PlanState::Preview);
+        elevation_refusal(
+            execute_and_verify_for_entry(
+                &install,
+                &entry,
+                &opts,
+                false,
+                nowhere,
+                &TorideBridge::new(),
+            ),
+            "codex-cli",
+            "install",
+            &entry.docs,
+        );
+
+        let update = npm_update_plan(nowhere.join("codex"), false);
+        elevation_refusal(
+            execute_update_for_entry(&update, &entry, &opts, false, false, &PanickingRunner),
+            "codex-cli",
+            "update",
+            &entry.docs,
+        );
+
+        let uninstall = uninstall_plan(
+            InstallMethodKind::Npm,
+            "@openai/codex",
+            CommandTokens {
+                executable: "npm".to_owned(),
+                args: vec![
+                    "uninstall".to_owned(),
+                    "-g".to_owned(),
+                    "@openai/codex".to_owned(),
+                ],
+            },
+            false,
+        );
+        let spy = crate::toride_bridge::test_support::SpyRunner::default();
+        let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
+        elevation_refusal(
+            execute_uninstall_for_entry(&uninstall, &entry, &opts, false, &bridge),
+            "codex-cli",
+            "uninstall",
+            &entry.docs,
+        );
+        assert!(spy.recorded().is_empty(), "no uninstall command may run");
+    }
+
+    /// `codex-cli` at 2.0.0 with a superai receipt, one plan of each kind as
+    /// its planner builds it, and a spy standing in for every package manager.
+    #[cfg(unix)]
+    struct Planned {
+        opts: DetectOptions,
+        install: InstallPlan,
+        update: UpdatePlan,
+        uninstall: UninstallPlan,
+        spy: crate::toride_bridge::test_support::SpyRunner,
+        bridge: TorideBridge,
+        /// What the fake binary logged while it was planned and installed for.
+        probes_log: String,
+    }
+
+    #[cfg(unix)]
+    fn planned(tmp: &Path, home: &Path) -> Planned {
+        let codex = write_probed_exe(tmp, "codex", "2.0.0");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        persist_receipt(
+            home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &codex),
+        )
+        .unwrap();
+        let opts = path_only_opts(tmp, home);
+        let spy = crate::toride_bridge::test_support::SpyRunner::default();
+        let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
+        let request =
+            crate::install_plan::InstallRequest::new(harness.clone(), InstallMethodKind::Npm)
+                .with_version("2.1.0");
+        let install = crate::install_plan::plan_install_for_entry_with_probe(
+            &request,
+            entry_for("codex-cli"),
+            "linux",
+            "x86_64",
+            &LatestProbe,
+        )
+        .unwrap();
+        let update = plan_update(&harness, &opts, None, false, Some("2.1.0"), home).unwrap();
+        let uninstall = plan_uninstall(&harness, &opts, None, home).unwrap();
+        Planned {
+            opts,
+            install,
+            update,
+            uninstall,
+            spy,
+            bridge,
+            probes_log: fs::read_to_string(tmp.join("probes.log")).unwrap_or_default(),
+        }
+    }
+
+    /// The typed refusal for an operation on `codex-cli`.
+    #[cfg(unix)]
+    fn preview_refusal<T: std::fmt::Debug>(result: Result<T, CoreError>, operation: &'static str) {
+        let err = result.expect_err("a preview must be refused");
+        assert!(
+            matches!(
+                &err,
+                CoreError::PlanNotConfirmed { harness, operation: got }
+                    if harness == "codex-cli" && *got == operation
+            ),
+            "{operation}: expected PlanNotConfirmed, got {err:?}"
+        );
+    }
+
+    /// A plan straight from a planner is the preview it was built as: every
+    /// executor refuses it typed, and nothing is probed, launched or written.
+    #[cfg(unix)]
+    #[test]
+    fn a_preview_plan_is_refused_before_any_child_runs() {
+        let tmp = make_temp_dir("preview-refused");
+        let home = make_temp_dir("home-preview-refused");
+        let Planned {
+            opts,
+            install,
+            update,
+            uninstall,
+            spy,
+            bridge,
+            probes_log,
+        } = planned(&tmp, &home);
+        let receipts = load_receipts(&home).unwrap().len();
+        let nothing_ran = || {
+            assert_eq!(
+                fs::read_to_string(tmp.join("probes.log")).unwrap_or_default(),
+                probes_log,
+                "no detection probe may run"
+            );
+            assert!(spy.recorded().is_empty(), "no command may run");
+            assert_eq!(load_receipts(&home).unwrap().len(), receipts);
+            assert!(tmp.join("codex").exists(), "an uninstall runs nothing");
+        };
+
+        preview_refusal(
+            execute_and_verify_for_entry(
+                &install,
+                entry_for("codex-cli"),
+                &opts,
+                false,
+                &home,
+                &bridge,
+            ),
+            "install",
+        );
+        preview_refusal(
+            execute_update_with_runner(&update, &opts, false, false, &PanickingRunner),
+            "update",
+        );
+        preview_refusal(
+            execute_uninstall_with_bridge(&uninstall, &opts, false, &bridge),
+            "uninstall",
+        );
+        nothing_ran();
+
+        // Confirmation is no part of a serialized plan: every kind read back
+        // from data is a preview again, to be confirmed again.
+        let rt_install: InstallPlan =
+            serde_json::from_str(&serde_json::to_string(&install.confirm()).unwrap()).unwrap();
+        let rt_update: UpdatePlan =
+            serde_json::from_str(&serde_json::to_string(&update.confirm()).unwrap()).unwrap();
+        let rt_uninstall: UninstallPlan =
+            serde_json::from_str(&serde_json::to_string(&uninstall.confirm()).unwrap()).unwrap();
+        assert_eq!(rt_install.state, PlanState::Preview);
+        assert_eq!(rt_update.state, PlanState::Preview);
+        assert_eq!(rt_uninstall.state, PlanState::Preview);
+        preview_refusal(
+            execute_and_verify_for_entry(
+                &rt_install,
+                entry_for("codex-cli"),
+                &opts,
+                false,
+                &home,
+                &bridge,
+            ),
+            "install",
+        );
+        preview_refusal(
+            execute_update_with_runner(&rt_update, &opts, false, false, &PanickingRunner),
+            "update",
+        );
+        preview_refusal(
+            execute_uninstall_with_bridge(&rt_uninstall, &opts, false, &bridge),
+            "uninstall",
+        );
+        nothing_ran();
+    }
+
+    /// Confirmed, each plan reaches its package manager exactly once: the
+    /// install and the uninstall through the spy, the update landing 2.1.0.
+    #[cfg(unix)]
+    #[test]
+    fn a_confirmed_plan_runs() {
+        let tmp = make_temp_dir("preview-confirmed");
+        let home = make_temp_dir("home-preview-confirmed");
+        let Planned {
+            opts,
+            install,
+            update,
+            uninstall,
+            spy,
+            bridge,
+            ..
+        } = planned(&tmp, &home);
+
+        let installed = execute_and_verify_for_entry(
+            &install.confirm(),
+            entry_for("codex-cli"),
+            &opts,
+            false,
+            &home,
+            &bridge,
+        );
+        // The spy changes no binary, so the unchanged install is not claimed.
+        assert_eq!(installed.unwrap(), None);
+        assert_eq!(spy.recorded().len(), 1, "a confirmed install runs once");
+        assert!(
+            execute_uninstall_with_bridge(&uninstall.confirm(), &opts, false, &bridge)
+                .unwrap()
+                .success
+        );
+        let recorded = spy.recorded();
+        assert_eq!(recorded.len(), 2, "a confirmed uninstall runs once");
+        assert_eq!(recorded[1].args, ["uninstall", "-g", "@openai/codex"]);
+
+        let runner = SimulatedNpmUpdate {
+            binary: tmp.join("codex"),
+            version: "2.1.0",
+        };
+        assert_eq!(
+            execute_update_with_runner(&update.confirm(), &opts, false, false, &runner).unwrap(),
+            UpdateOutcome::Updated {
+                from: Some("2.0.0".to_owned()),
+                to: "2.1.0".to_owned()
+            }
+        );
+    }
+
+    /// An app bundle on disk proves no cask. With no receipt naming it the
+    /// refusal is the typed one that says how to proceed; a receipt still
+    /// proves the method.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_bundle_alone_proves_no_install_method() {
+        let home = make_temp_dir("home-app-bundle");
+        let harness = HarnessId::new("cline").unwrap();
+        let bundle = PathBuf::from("/Applications/Visual Studio Code.app");
+        let found = Detection::new(
+            "cline",
+            "cline",
+            bundle.clone(),
+            DetectionSource::AppBundle,
+            crate::detect::DetectionConfidence::High,
+        );
+
+        assert!(matches!(
+            resolve_provenance(entry_for("cline"), &home, &harness, &found),
+            Ok(Provenance::None)
+        ));
+        let err =
+            require_provenance(entry_for("cline"), &home, &harness, &found, "update").unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::InstallProvenanceUnknown { path, instructions, .. }
+                    if path.as_deref() == Some(bundle.as_path())
+                        && instructions.contains("update it the way it was installed")
+            ),
+            "{err:?}"
+        );
+
+        let receipt = receipt_of(InstallMethodKind::Npm, "cline", &bundle);
+        persist_receipt(&home, &harness, &receipt).unwrap();
+        assert!(matches!(
+            resolve_provenance(entry_for("cline"), &home, &harness, &found),
+            Ok(Provenance::Method {
+                method: InstallMethodKind::Npm,
+                receipt: Some(_),
+            })
+        ));
+    }
+
+    /// A probe that answers every package with the same version, so a plan
+    /// can be built without a registry.
+    #[cfg(unix)]
+    struct LatestProbe;
+
+    #[cfg(unix)]
+    impl crate::install_plan::VersionProbe for LatestProbe {
+        fn check_availability(
+            &self,
+            _method: &InstallMethodKind,
+            _package: &str,
+            _requested: Option<&str>,
+        ) -> crate::install_plan::VersionAvailability {
+            crate::install_plan::VersionAvailability::Available {
+                resolved: Some("2.1.0".to_owned()),
+            }
+        }
+    }
+
+    /// The embedded catalog's entry for `harness`.
+    #[cfg(unix)]
+    fn entry_for(harness: &str) -> &'static InstallCatalogEntry {
+        InstallCatalog::embedded()
+            .unwrap()
+            .get(&HarnessId::new(harness).unwrap())
+            .unwrap()
+    }
+
+    /// Fixture for a vendor-installed `claude` symlink into
+    /// `.local/share/claude/versions/1.2.3/claude`.
+    #[cfg(unix)]
+    fn write_vendor_claude_fixture(tmp: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::symlink;
+
+        let version_dir = tmp.join(".local/share/claude/versions/1.2.3");
+        let bin_dir = tmp.join(".local/bin");
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target = write_version_exe(&version_dir, "claude", "1.2.3");
+        let launcher = bin_dir.join("claude");
+        symlink(&target, &launcher).unwrap();
+        (bin_dir, launcher)
+    }
+
+    #[cfg(unix)]
+    fn version_probe_output(ver: &str) -> ProcessOutput {
+        ProcessOutput::new(format!("claude {ver}\n"), String::new(), Some(0))
+    }
+
+    /// Vendor self-updater flow with `FakeRunner`: launcher symlink matches the
+    /// canonical vendor path, runs `<absolute path> update` with `clear_env`,
+    /// verifies higher / equal / lower / unparsable / missing post-update
+    /// versions, and writes no receipt.
+    #[cfg(unix)]
+    #[test]
+    fn vendor_self_updater_flow_verifies_versions_and_writes_no_receipt() {
+        use std::sync::Arc;
+
+        use crate::process::fake_runner::FakeRunner;
+
+        let tmp = make_temp_dir("vendor-self-update");
+        let home = make_temp_dir("home-vendor-self-update");
+        let (bin_dir, launcher) = write_vendor_claude_fixture(&tmp);
+        let launcher_str = launcher.to_string_lossy().into_owned();
+        let harness = HarnessId::new("claude-code").unwrap();
+
+        let detect_fake = FakeRunner::new();
+        detect_fake.expect(
+            &launcher_str,
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(version_probe_output("1.2.3")),
+        );
+        let mut opts = path_only_opts(&bin_dir, &home);
+        opts.runner = Some(Arc::new(detect_fake.clone()));
+
+        let plan = plan_update(&harness, &opts, None, false, None, &home)
+            .unwrap()
+            .confirm();
+        assert_eq!(plan.route, UpdateRoute::VendorUpdater);
+        assert_eq!(plan.command_preview.executable, launcher_str);
+        assert!(Path::new(&plan.command_preview.executable).is_absolute());
+        assert_eq!(plan.command_preview.args, vec!["update".to_owned()]);
+        assert!(!plan.blocked);
+
+        let run_case = |before: &str, after: Option<&str>| {
+            detect_fake.expect(
+                &launcher_str,
+                ["--version"],
+                ExecuteOpts::default(),
+                Ok(version_probe_output(before)),
+            );
+            if let Some(after_ver) = after {
+                detect_fake.expect(
+                    &launcher_str,
+                    ["--version"],
+                    ExecuteOpts::default(),
+                    Ok(ProcessOutput::new(
+                        format!("{after_ver}\n"),
+                        String::new(),
+                        Some(0),
+                    )),
+                );
+            }
+            let runner = FakeRunner::new();
+            runner.expect(
+                &launcher_str,
+                ["update"],
+                structured_opts(false),
+                Ok(ProcessOutput::new(String::new(), String::new(), Some(0))),
+            );
+            let res = execute_update_with_runner(&plan, &opts, false, false, &runner);
+            (res, runner.calls())
+        };
+
+        // Higher version -> Updated { from, to }; records absolute path + clear_env.
+        let (higher, calls) = run_case("1.2.3", Some("claude 1.3.0"));
+        assert_eq!(
+            higher.unwrap(),
+            UpdateOutcome::Updated {
+                from: Some("1.2.3".to_owned()),
+                to: "1.3.0".to_owned(),
+            }
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].executable, launcher_str);
+        assert!(Path::new(&calls[0].executable).is_absolute());
+        assert_eq!(calls[0].args, vec!["update".to_owned()]);
+        assert!(calls[0].opts.clear_env);
+
+        // Same version -> AlreadyUpToDate.
+        let (same, _) = run_case("1.3.0", Some("claude 1.3.0"));
+        assert_eq!(
+            same.unwrap(),
+            UpdateOutcome::AlreadyUpToDate {
+                version: "1.3.0".to_owned(),
+            }
+        );
+
+        // Lower version, unparsable version, and failed probe -> Verification.
+        for bad_after in [Some("claude 1.2.0"), Some("not-a-version"), None] {
+            let (res, _) = run_case("1.3.0", bad_after);
+            let err = res.unwrap_err();
+            assert!(
+                matches!(err, CoreError::Verification { ref kind, .. } if kind == "version"),
+                "post-update `{bad_after:?}` must be Verification: {err}"
+            );
+        }
+
+        assert!(
+            !receipts_root(&home).exists(),
+            "vendor self-updater must never write a receipt under {}",
+            receipts_root(&home).display()
+        );
+    }
+
+    /// Precedence and S17 guarantees: a vendor-installed copy stays refused for
+    /// uninstall, a PATH-only binary with no matching shape stays refused, and
+    /// both a manager listing and a path-matched receipt outrank the shape.
+    #[cfg(unix)]
+    #[test]
+    fn vendor_self_updater_yields_to_proven_methods_and_keeps_s17_refusals() {
+        use std::sync::Arc;
+
+        use crate::process::fake_runner::FakeRunner;
+
+        let tmp = make_temp_dir("vendor-precedence");
+        let home = make_temp_dir("home-vendor-precedence");
+        let (bin_dir, launcher) = write_vendor_claude_fixture(&tmp);
+        let launcher_str = launcher.to_string_lossy().into_owned();
+        let harness = HarnessId::new("claude-code").unwrap();
+        let entry = InstallCatalog::embedded().unwrap().get(&harness).unwrap();
+
+        let detect_fake = FakeRunner::new();
+        detect_fake.expect(
+            &launcher_str,
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(version_probe_output("1.2.3")),
+        );
+        let mut opts = path_only_opts(&bin_dir, &home);
+        opts.runner = Some(Arc::new(detect_fake.clone()));
+
+        // Uninstall stays InstallProvenanceUnknown on a vendor-installed copy.
+        assert!(matches!(
+            plan_uninstall(&harness, &opts, None, &home),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
+
+        // A PATH-only detection with no matching shape is still refused by S17.
+        let plain_dir = tmp.join("plain-bin");
+        fs::create_dir_all(&plain_dir).unwrap();
+        let plain_bin = write_version_exe(&plain_dir, "claude", "1.2.3");
+        let plain_fake = FakeRunner::new();
+        plain_fake.expect(
+            plain_bin.to_string_lossy().as_ref(),
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(version_probe_output("1.2.3")),
+        );
+        let mut plain_opts = path_only_opts(&plain_dir, &home);
+        plain_opts.runner = Some(Arc::new(plain_fake));
+        assert!(matches!(
+            plan_update(&harness, &plain_opts, None, false, None, &home),
+            Err(CoreError::InstallProvenanceUnknown { .. })
+        ));
+
+        // A manager listing outranks the vendor path shape.
+        let listed = Detection::new(
+            "claude-code",
+            "claude",
+            launcher.clone(),
+            DetectionSource::Npm,
+            crate::detect::DetectionConfidence::High,
+        );
+        assert!(matches!(
+            resolve_provenance(entry, &home, &harness, &listed).unwrap(),
+            Provenance::Method {
+                method: InstallMethodKind::Npm,
+                ..
+            }
+        ));
+
+        // A path-matched receipt outranks the vendor path shape.
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(
+                InstallMethodKind::Npm,
+                "@anthropic-ai/claude-code",
+                &launcher,
+            ),
+        )
+        .unwrap();
+        detect_fake.expect(
+            &launcher_str,
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(version_probe_output("1.2.3")),
+        );
+        let receipt_plan = plan_update(&harness, &opts, None, false, Some("1.4.0"), &home).unwrap();
+        assert_eq!(receipt_plan.route, UpdateRoute::Method);
+        assert_eq!(receipt_plan.method, InstallMethodKind::Npm);
     }
 }

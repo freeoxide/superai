@@ -159,17 +159,43 @@ impl TempDir {
         }
         #[cfg(windows)]
         clear_readonly_recursive(path);
-        drop(std::fs::remove_dir_all(path));
+        #[cfg(unix)]
+        restore_owner_bits(path);
+        if let Err(e) = std::fs::remove_dir_all(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            announce(&format!(
+                "superai-config: cleanup failed for {}: {e}\n",
+                path.display()
+            ));
+        }
     }
 }
 
-/// libtest captures `eprintln!` for passing tests, so route the notice to
-/// the real stderr: `SUPERAI_TEST_KEEP` output must stay visible unflagged.
-fn announce_keep(path: &Path) {
-    let message = format!(
-        "superai test util: keeping temp dir {} (SUPERAI_TEST_KEEP)\n",
-        path.display()
-    );
+/// Put the owner's bits back on a fixture a test left unreadable, as the
+/// checks of private files do: `remove_dir_all` cannot empty one it cannot read.
+#[cfg(unix)]
+fn restore_owner_bits(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mut permissions = meta.permissions();
+    permissions.set_mode(permissions.mode() | 0o700);
+    if let Err(e) = std::fs::set_permissions(path, permissions) {
+        eprintln!(
+            "superai-config: chmod back failed for {}: {e}",
+            path.display()
+        );
+    }
+}
+
+/// Put a notice on the real stderr: libtest captures what a passing test
+/// prints, and a fixture that stayed behind is not a failed test.
+fn announce(message: &str) {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -180,6 +206,14 @@ fn announce_keep(path: &Path) {
         }
     }
     eprint!("{message}");
+}
+
+/// `SUPERAI_TEST_KEEP` output must stay visible unflagged.
+fn announce_keep(path: &Path) {
+    announce(&format!(
+        "superai test util: keeping temp dir {} (SUPERAI_TEST_KEEP)\n",
+        path.display()
+    ));
 }
 
 impl Drop for TempDir {
@@ -288,6 +322,19 @@ mod tests {
             !path.exists(),
             "the default policy deletes even after a panic"
         );
+    }
+
+    /// A fixture a test made unreadable goes the way of any other.
+    #[cfg(unix)]
+    #[test]
+    fn teardown_removes_a_fixture_left_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable = temp_dir_unique("config-unreadable");
+        let path = unreadable.path().to_path_buf();
+        std::fs::write(path.join("left.txt"), b"left").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o333)).unwrap();
+        TempDir::teardown(&path, KeepMode::No, false);
+        assert!(!path.exists(), "an unreadable fixture stayed behind");
     }
 
     #[test]
