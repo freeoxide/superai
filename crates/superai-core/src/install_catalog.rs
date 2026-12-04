@@ -995,7 +995,6 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = crate::test_util::temp_dir_unique("self-update-match");
-        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
         let catalog = InstallCatalog::embedded().unwrap();
         let claude = catalog
             .get(&HarnessId::new("claude-code").unwrap())

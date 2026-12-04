@@ -1590,7 +1590,6 @@ mod tests {
             "template_update::tests::apply_refuses_an_open_launcher_directory_and_recreates_a_closed_one",
         );
         let tmp = crate::test_util::temp_dir_unique("tpl-update-open-bin");
-        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
         let registry_path = tmp.join("instances.json");
         let config_root = tmp.join(".claude-work");
         std::fs::create_dir_all(&config_root).unwrap();

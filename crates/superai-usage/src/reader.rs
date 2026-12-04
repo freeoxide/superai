@@ -259,10 +259,7 @@ mod tests {
     use super::*;
 
     fn write_temp(tag: &str, lines: &[String]) -> PathBuf {
-        static DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("superai-reader-unit-{tag}-{n}"));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir: {e}"));
+        let dir = crate::test_util::temp_dir("reader-unit", tag);
         let path = dir.join("lines.jsonl");
         std::fs::write(&path, lines.join("\n")).unwrap_or_else(|e| panic!("write: {e}"));
         path

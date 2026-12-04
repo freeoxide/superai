@@ -3,10 +3,11 @@
 //! wrapped token, client state, error text, or parsed rows. No live
 //! network: responses are fixtures and requests hit a closed loopback port.
 
+mod common;
+
 use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jiff as _;
@@ -30,17 +31,8 @@ use ureq as _;
 mod tests {
     use super::*;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "superai-abuse-llmproxy-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        common::temp_dir("abuse-llmproxy", tag)
     }
 
     fn limits() -> PollLimits {

@@ -4,11 +4,12 @@
 //! no-background-polling rule. Zero live upstream calls: every HTTP exchange
 //! goes to a loopback listener serving canned bytes.
 
+mod common;
+
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -863,15 +864,8 @@ mod tests {
         assert!(validate_minimax_endpoint_override("my-proxy.example.com", false).is_ok());
     }
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("superai-poller-{tag}-{}-{n}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        common::temp_dir("poller", tag)
     }
 
     #[test]

@@ -18,5 +18,7 @@ pub mod registry;
 pub mod window;
 
 mod error;
+#[cfg(test)]
+mod test_util;
 
 pub use error::{Result, UsageError};

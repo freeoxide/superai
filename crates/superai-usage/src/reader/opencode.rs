@@ -332,12 +332,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlinked_database_is_refused_before_open() {
-        let dir = std::env::temp_dir().join(format!(
-            "superai-opencode-symlink-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_util::temp_dir("opencode", "symlink");
         let real = dir.join("real.db");
         std::fs::write(&real, b"sqlite bytes").unwrap();
         let linked = dir.join("opencode.db");

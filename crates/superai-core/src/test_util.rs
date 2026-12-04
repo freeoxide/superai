@@ -1,5 +1,6 @@
 //! Per-test isolated filesystem helper.
 
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,81 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The fixtures a thread created through [`temp_dir_unique`]; it removes
+/// them when it ends, after a panic too.
+struct Fixtures(Vec<PathBuf>);
+
+impl Drop for Fixtures {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            remove_fixture(dir);
+        }
+    }
+}
+
+thread_local! {
+    #[expect(
+        clippy::missing_const_for_thread_local,
+        reason = "a const initializer never runs the destructor that removes the fixtures"
+    )]
+    static FIXTURES: RefCell<Fixtures> = RefCell::new(Fixtures(Vec::new()));
+}
+
+/// Remove one fixture. A test may have left it without the owner's bits, as
+/// the checks of world-writable directories do, so those go back on first.
+fn remove_fixture(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && meta.is_dir()
+        {
+            let mut permissions = meta.permissions();
+            permissions.set_mode(permissions.mode() | 0o700);
+            if let Err(e) = std::fs::set_permissions(dir, permissions) {
+                eprintln!("superai-core: chmod back failed for {}: {e}", dir.display());
+            }
+        }
+    }
+    #[cfg(windows)]
+    clear_readonly_recursive(dir);
+    if let Err(e) = std::fs::remove_dir_all(dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("superai-core: cleanup failed for {}: {e}", dir.display());
+    }
+}
+
+/// Clear the Windows readonly attribute under `root`: `remove_dir_all`
+/// cannot delete readonly files.
+#[cfg(windows)]
+fn clear_readonly_recursive(root: &Path) {
+    fn visit(path: &Path) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                visit(&entry.path());
+            }
+        } else if meta.is_file() {
+            let mut permissions = meta.permissions();
+            if permissions.readonly() {
+                #[expect(
+                    clippy::permissions_set_readonly_false,
+                    reason = "windows-only path; the readonly attribute is the only permission bit"
+                )]
+                permissions.set_readonly(false);
+                drop(std::fs::set_permissions(path, permissions));
+            }
+        }
+    }
+    visit(root);
+}
 
 /// Create a fixture directory, parents included, at most 0755 whatever the
 /// umask: a wider one is refused by the launcher and receipt checks on purpose.
@@ -23,6 +99,7 @@ pub(crate) fn create_fixture_dir(path: &Path) -> std::io::Result<()> {
 
 /// Create a unique temporary directory for a per-test isolated filesystem
 /// (millis + atomic counter + pid + hash). No `HOME` or cwd mutation.
+/// The thread that asks for it removes it when it ends, after a panic too.
 pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -43,6 +120,7 @@ pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
     if let Err(e) = create_fixture_dir(&dir) {
         panic!("temp dir creation failed for {}: {e}", dir.display());
     }
+    FIXTURES.with_borrow_mut(|fixtures| fixtures.0.push(dir.clone()));
     dir
 }
 
@@ -96,31 +174,6 @@ pub(crate) fn tmp_abs_str(prefix: &str) -> String {
     native.to_string_lossy().into_owned()
 }
 
-/// A fixture directory deleted when dropped, even after a panicked test. Its
-/// own mode goes back to 0755 first, so a failed cleanup leaves no
-/// world-writable directory behind under the temp dir.
-pub(crate) struct RemovedOnDrop(pub(crate) PathBuf);
-
-impl Drop for RemovedOnDrop {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) =
-                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755))
-            {
-                eprintln!(
-                    "superai-core: chmod back failed for {}: {e}",
-                    self.0.display()
-                );
-            }
-        }
-        if let Err(e) = std::fs::remove_dir_all(&self.0) {
-            eprintln!("superai-core: cleanup failed for {}: {e}", self.0.display());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +189,43 @@ mod tests {
         assert!(file.exists());
         drop(std::fs::remove_dir_all(&dir));
         assert!(!dir.exists());
+    }
+
+    /// A fixture goes with the thread that asked for it, whether that thread
+    /// ended or panicked.
+    #[test]
+    fn fixture_goes_when_its_thread_ends() {
+        let ended = std::thread::spawn(|| temp_dir_unique("core-thread-end"))
+            .join()
+            .expect("the thread ended");
+        let panicked = std::thread::spawn(|| {
+            let dir = temp_dir_unique("core-thread-panic");
+            std::fs::write(dir.join("left.txt"), b"left").unwrap();
+            assert!(
+                std::panic::catch_unwind(|| panic!("the test failed")).is_err(),
+                "the panic was caught inside the thread"
+            );
+            dir
+        })
+        .join()
+        .expect("a caught panic does not escape the thread");
+        for dir in [ended, panicked] {
+            assert!(!dir.exists(), "{} outlived its thread", dir.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixture_goes_after_the_test_made_it_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::thread::spawn(|| {
+            let dir = temp_dir_unique("core-unreadable");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o333)).unwrap();
+            dir
+        })
+        .join()
+        .expect("the thread ended");
+        assert!(!dir.exists(), "{} outlived its thread", dir.display());
     }
 
     #[test]

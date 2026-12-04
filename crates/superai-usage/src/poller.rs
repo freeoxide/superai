@@ -1843,12 +1843,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn same_regular_file_rejects_swapped_inodes_and_directories() {
-        let dir = std::env::temp_dir().join(format!(
-            "superai-poller-inode-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_util::temp_dir("poller", "inode");
         let first = dir.join("first.json");
         let second = dir.join("second.json");
         std::fs::write(&first, b"{}").unwrap();
@@ -1871,12 +1866,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn read_session_file_refuses_a_symlink_swapped_between_stat_and_open() {
-        let dir = std::env::temp_dir().join(format!(
-            "superai-poller-toctou-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_util::temp_dir("poller", "toctou");
         let target = dir.join("auth.json");
         let decoy = dir.join("secret.json");
         std::fs::write(&target, b"{\"ok\":true}").unwrap();

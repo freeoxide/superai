@@ -1295,6 +1295,7 @@ pub(crate) fn line_diff(old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::temp_dir_unique;
     use crate::vps::remote::{FixtureHost, FixtureRemote, TorideRemote};
 
     fn tls_request(dir: &Path) -> DeployRequest {
@@ -1319,14 +1320,6 @@ mod tests {
             env_file: Some(env_file),
             policy: HostKeyPolicy::Strict,
         }
-    }
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("superai-vps-plan-{tag}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn kind_of(step: &PlannedStep) -> &'static str {
@@ -1419,7 +1412,7 @@ mod tests {
 
     #[test]
     fn plan_previews_a_full_tls_deploy_against_a_fresh_fixture() {
-        let dir = temp_dir("tls-fresh");
+        let dir = temp_dir_unique("vps-plan-tls-fresh");
         let remote = FixtureRemote::new("root@203.0.113.10");
         let plan = plan_deploy(&tls_request(&dir), &remote).unwrap();
         assert!(!plan.blocked());
@@ -1456,7 +1449,7 @@ mod tests {
 
     #[test]
     fn tls_ingress_serves_http_before_certbot_and_never_binds_80_itself() {
-        let dir = temp_dir("tls-order");
+        let dir = temp_dir_unique("vps-plan-tls-order");
         let remote = FixtureRemote::new("root@203.0.113.10");
         let plan = plan_deploy(&tls_request(&dir), &remote).unwrap();
         assert!(!plan.blocked());
@@ -1534,7 +1527,7 @@ mod tests {
 
     #[test]
     fn plan_marks_foreign_files_and_diffs_against_them() {
-        let dir = temp_dir("foreign");
+        let dir = temp_dir_unique("vps-plan-foreign");
         let remote = FixtureRemote::new("root@host");
         remote.insert_file(REMOTE_UNIT_PATH, b"[Unit]\nDescription=foreign\n", 0o644);
         let plan = plan_deploy(&tls_request(&dir), &remote).unwrap();
@@ -1559,7 +1552,7 @@ mod tests {
 
     #[test]
     fn plan_after_a_deploy_marks_our_files_as_ours() {
-        let dir = temp_dir("ours");
+        let dir = temp_dir_unique("vps-plan-ours");
         let remote = FixtureRemote::new("root@host");
         let first = plan_deploy(&tls_request(&dir), &remote).unwrap();
         let manifest = first
@@ -1595,7 +1588,7 @@ mod tests {
 
     #[test]
     fn geo_exit_appends_an_egress_table_and_refuses_a_duplicate() {
-        let dir = temp_dir("geo");
+        let dir = temp_dir_unique("vps-plan-geo");
         let mut request = tls_request(&dir);
         request.geo_exit = Some("10.7.0.1:3128".to_owned());
         request.ack_geo_exit_proxy = true;
@@ -1640,7 +1633,7 @@ mod tests {
 
     #[test]
     fn tunnel_modes_need_their_inputs() {
-        let dir = temp_dir("tunnel");
+        let dir = temp_dir_unique("vps-plan-tunnel");
         let mut request = tls_request(&dir);
         request.ingress = IngressMode::Tunnel(TunnelKind::Wireguard {
             client_public_key: "clientpubkey=".to_owned(),
@@ -1721,7 +1714,7 @@ LLMPROXY_BIND=100.64.0.2:8080
 
     #[test]
     fn invalid_requests_fail_before_any_remote_contact() {
-        let dir = temp_dir("invalid");
+        let dir = temp_dir_unique("vps-plan-invalid");
         let remote = FixtureRemote::new("root@host");
         let mut bad_host = tls_request(&dir);
         bad_host.host = "no-at-sign".to_owned();
@@ -1753,7 +1746,7 @@ LLMPROXY_BIND=100.64.0.2:8080
 
     #[test]
     fn geo_exit_blocks_until_the_operator_confirms_the_proxy() {
-        let dir = temp_dir("geo-gate");
+        let dir = temp_dir_unique("vps-plan-geo-gate");
         let mut request = tls_request(&dir);
         request.geo_exit = Some("10.7.0.1:3128".to_owned());
         let remote = FixtureRemote::new("root@host");
@@ -1775,7 +1768,7 @@ LLMPROXY_BIND=100.64.0.2:8080
 
     #[test]
     fn symlink_previews_read_the_remote_link_tree() {
-        let dir = temp_dir("symlink-preview");
+        let dir = temp_dir_unique("vps-plan-symlink-preview");
         let remote = FixtureRemote::new("root@host");
         let plan = plan_deploy(&tls_request(&dir), &remote).unwrap();
         let step = plan

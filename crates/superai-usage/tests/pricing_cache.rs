@@ -1,11 +1,12 @@
 //! Pricing-cache tests (USG-05): TTL, atomic writes, unknown-model
 //! cooldown, plausibility gate, bounded fetch, cache-root isolation.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     // Lib deps that ride along as externs of this target without being
     // referenced directly.
@@ -17,20 +18,8 @@ mod tests {
     use thiserror as _;
     use ureq as _;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-usage-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("usage", tag)
     }
 
     fn ts_utc(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> Timestamp {

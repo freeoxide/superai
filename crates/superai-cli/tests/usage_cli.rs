@@ -2,6 +2,8 @@
 //! binary against fixture HOMEs, one store per reader family, and checks
 //! tokens, exact costs, truth markers, --json, and typed errors.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -11,7 +13,6 @@ mod tests {
     #[cfg(unix)]
     use std::process::Stdio;
     use std::process::{Command, Output};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use rusqlite::{Connection, params};
     use superai_usage::abuse::SENTINELS;
@@ -64,19 +65,8 @@ mod tests {
 
     const OPENCODE_MS: i64 = 1_768_467_600_000;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_home(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-cli-usage-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp home {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("cli-usage", tag)
     }
 
     fn write_lines(path: &Path, lines: &[&str]) {

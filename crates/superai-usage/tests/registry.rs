@@ -2,6 +2,8 @@
 //! documentation links that resolve, and the data-only onboarding proof
 //! mirroring subplan 07's `data_only_adding_provider_requires_no_code_change`.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -80,16 +82,7 @@ mod tests {
     ];
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-usage-registry-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("usage-registry", tag)
     }
 
     fn copy_fixture_into(fixture: &str, dir: &Path) {

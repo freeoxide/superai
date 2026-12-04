@@ -1241,9 +1241,7 @@ mod tests {
 
     #[test]
     fn provider_files_are_read_fresh_with_their_stem_as_name() {
-        let dir = std::env::temp_dir().join(format!("superai-cli-vps-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_util::temp_dir("cli-vps", "provider-files");
         let file = dir.join("anthropic.toml");
         std::fs::write(&file, "api_key = \"PLACEHOLDER\"\n").unwrap();
         let provider = read_provider(&file).unwrap_or_else(|e| panic!("read: {e}"));
@@ -1310,10 +1308,7 @@ mod tests {
 
     #[test]
     fn ledger_probe_states_map_env_token_and_reachability() {
-        let home =
-            std::env::temp_dir().join(format!("superai-cli-vps-probe-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&home));
-        std::fs::create_dir_all(&home).unwrap();
+        let home = crate::test_util::temp_dir("cli-vps", "probe");
         write_token_file(&home, "file-admin-token");
 
         let (base, seen) = summary_mock(2);
@@ -1360,10 +1355,7 @@ mod tests {
             "{view:?}"
         );
 
-        let tokenless_home =
-            std::env::temp_dir().join(format!("superai-cli-vps-bare-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&tokenless_home));
-        std::fs::create_dir_all(&tokenless_home).unwrap();
+        let tokenless_home = crate::test_util::temp_dir("cli-vps", "bare");
         let view = LedgerView::from_env(&tokenless_home, Some(&base), None);
         assert_eq!(view.state, "unavailable", "{view:?}");
         assert!(
@@ -1456,14 +1448,7 @@ mod tests {
 
     #[test]
     fn a_rolled_back_deploy_never_points_harness_configs() {
-        let dir = std::env::temp_dir().join(format!(
-            "superai-cli-vps-rollback-{}-{:x}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp: {e}"));
+        let dir = crate::test_util::temp_dir("cli-vps", "rollback");
         let registry_path = dir.join("instances.json");
         let sentinel = b"{\"instances\":\"frozen sentinel bytes\"}";
         std::fs::write(&registry_path, sentinel).unwrap_or_else(|e| panic!("write: {e}"));
@@ -1500,14 +1485,7 @@ mod tests {
 
     #[test]
     fn a_pointing_failure_after_a_committed_deploy_surfaces_as_an_error() {
-        let dir = std::env::temp_dir().join(format!(
-            "superai-cli-vps-pointing-{}-{:x}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp: {e}"));
+        let dir = crate::test_util::temp_dir("cli-vps", "pointing");
         let registry_path = dir.join("instances.json");
         let garbage = b"{ not a registry";
         std::fs::write(&registry_path, garbage).unwrap_or_else(|e| panic!("write: {e}"));

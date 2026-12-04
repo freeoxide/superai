@@ -2,11 +2,12 @@
 //! secret-bearing JSON siblings, and malformed rows planted next to real
 //! usage never reach parsed output, error text, or cost rows.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use jiff::Timestamp;
     use rusqlite::{Connection, params};
@@ -24,22 +25,10 @@ mod tests {
     use thiserror as _;
     use ureq as _;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     const BASE_MS: i64 = 1_769_989_200_000;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-abuse-opencode-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("abuse-opencode", tag)
     }
 
     fn assistant_data(model: &str, input: i64, output: i64) -> String {

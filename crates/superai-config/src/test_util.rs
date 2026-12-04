@@ -159,7 +159,31 @@ impl TempDir {
         }
         #[cfg(windows)]
         clear_readonly_recursive(path);
+        #[cfg(unix)]
+        restore_owner_bits(path);
         drop(std::fs::remove_dir_all(path));
+    }
+}
+
+/// Put the owner's bits back on a fixture a test left without them, as the
+/// checks of world-writable directories do: `remove_dir_all` cannot empty a
+/// directory it cannot read.
+#[cfg(unix)]
+fn restore_owner_bits(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mut permissions = meta.permissions();
+    permissions.set_mode(permissions.mode() | 0o700);
+    if let Err(e) = std::fs::set_permissions(path, permissions) {
+        eprintln!(
+            "superai-config: chmod back failed for {}: {e}",
+            path.display()
+        );
     }
 }
 

@@ -9615,7 +9615,6 @@ mod tests {
             "lifecycle::tests::create_mirrored_refuses_a_wrapper_directory_others_can_write_to",
         );
         let tmp = unique_temp("mirror_open_bin");
-        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
         let registry_path = tmp.join("registry.json");
         let adapter = make_adapter("claude-code");
         let source_root = tmp.join("source_claude");
@@ -9681,7 +9680,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = unique_temp("mirror_open_parent_missing_bin");
-        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
         let registry_path = tmp.join("registry.json");
         let adapter = make_adapter("claude-code");
         let source_root = tmp.join("source_claude");
@@ -9732,7 +9730,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = unique_temp("reconfigure_exposed_warnings");
-        let _remove = crate::test_util::RemovedOnDrop(tmp.clone());
         let registry_path = tmp.join("registry.json");
         let root = tmp.join(".claude-work");
         std::fs::create_dir_all(&root).unwrap();

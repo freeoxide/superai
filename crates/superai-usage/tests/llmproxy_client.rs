@@ -4,6 +4,9 @@
 //! engine, and degradation when the proxy is unreachable. The mock is a
 //! `std::net::TcpListener` on 127.0.0.1; no network beyond loopback.
 
+#[cfg(unix)]
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -738,15 +741,7 @@ mod tests {
 
     #[cfg(unix)]
     fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-usage-llmproxy-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir: {e}"));
-        dir
+        crate::common::temp_dir("usage-llmproxy", tag)
     }
 
     #[test]

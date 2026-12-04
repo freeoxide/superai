@@ -3,12 +3,13 @@
 //! planted secrets that never reach snapshot output or poll errors. No live
 //! network: requests hit loopback ports only.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::net::TcpListener;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use jiff as _;
@@ -31,19 +32,10 @@ mod tests {
     use thiserror as _;
     use ureq as _;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     const SESSION_CAP: usize = 64 * 1024;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "superai-abuse-pollers-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("abuse-pollers", tag)
     }
 
     fn limits() -> PollLimits {

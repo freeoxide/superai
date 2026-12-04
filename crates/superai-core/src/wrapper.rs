@@ -1751,7 +1751,6 @@ mod tests {
             "wrapper::tests::write_wrapper_refuses_a_directory_others_can_write_to",
         );
         let dir = crate::test_util::temp_dir_unique("wrapper-world-writable");
-        let _remove = crate::test_util::RemovedOnDrop(dir.clone());
         let target = dir.join("work");
         let wrapper_path = WrapperPath::new(&target.to_string_lossy()).unwrap();
         let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-open"));

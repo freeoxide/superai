@@ -1191,9 +1191,7 @@ fn note_lines(notes: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::hash_map::DefaultHasher;
     use std::fs;
-    use std::hash::{Hash, Hasher};
 
     use superai_usage::cost::ModelRates;
 
@@ -1214,16 +1212,7 @@ mod tests {
     }
 
     fn temp_home(tag: &str) -> PathBuf {
-        let mut hasher = DefaultHasher::new();
-        std::process::id().hash(&mut hasher);
-        tag.hash(&mut hasher);
-        let dir = std::env::temp_dir().join(format!(
-            "superai-cli-unit-{}-{:08x}",
-            std::process::id(),
-            hasher.finish() & 0xffff_ffff
-        ));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp home {}: {e}", dir.display()));
-        dir
+        crate::test_util::temp_dir("cli-unit", tag)
     }
 
     fn ts(text: &str) -> Timestamp {

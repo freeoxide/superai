@@ -1,11 +1,12 @@
 //! opencode v2 history reader tests (USG-03): event mapping, malformed-row
 //! counts, credential isolation, fork dedup, read-only open.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use jiff::Timestamp;
     use rusqlite::{Connection, params};
@@ -20,8 +21,6 @@ mod tests {
     use superai_usage::cost::UsageEvent;
     use superai_usage::reader::opencode::{OpenCodeError, scan_history};
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     const CANARY: &str = "CANARY-sk-oc-leak-0001";
     const BASE_MS: i64 = 1_769_989_200_000;
     const FULL_USAGE: &str = r#"{"model":{"providerID":"anthropic","id":"claude-sonnet-4-5"},"tokens":{"input":120,"output":80,"reasoning":40,"cache":{"read":500,"write":10}}}"#;
@@ -31,17 +30,7 @@ mod tests {
     const ZERO_USAGE: &str = r#"{"model":{"providerID":"custom-gw","id":"some-internal-model"},"tokens":{"input":0,"output":0,"reasoning":0}}"#;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-usage-opencode-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("usage-opencode", tag)
     }
 
     fn ms(epoch_ms: i64) -> Timestamp {

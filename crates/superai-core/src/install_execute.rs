@@ -3158,8 +3158,6 @@ mod tests {
     fn failed_native_command_reasons_keep_stderr_and_lose_the_token() {
         let tmp = make_temp_dir("exit-redact");
         let home = make_temp_dir("home-exit-redact");
-        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
-        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let command = failing_token_command(&tmp);
         let opts = DetectOptions {
             path_dirs: Some(vec![tmp.clone()]),
@@ -3254,7 +3252,6 @@ mod tests {
             )
         }
         let home = make_temp_dir("home-receipt-world-writable");
-        let _remove = crate::test_util::RemovedOnDrop(home.clone());
         let receipts = receipts_root(&home);
         fs::create_dir_all(&receipts).unwrap();
         let harness = HarnessId::new("codex-cli").unwrap();
@@ -3305,7 +3302,6 @@ mod tests {
     #[test]
     fn missing_receipts_dir_under_world_writable_home_creates_nothing() {
         let home = make_temp_dir("home-receipt-open-parent");
-        let _remove = crate::test_util::RemovedOnDrop(home.clone());
         fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
 
         let err = ensure_receipts_dir(&home).unwrap_err();
@@ -3344,9 +3340,7 @@ mod tests {
             ..Default::default()
         };
         let tmp = make_temp_dir("receipt-refuse-early");
-        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
         let home = make_temp_dir("home-receipt-refuse-early");
-        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let receipts = receipts_root(&home);
         fs::create_dir_all(&receipts).unwrap();
         fs::set_permissions(&receipts, fs::Permissions::from_mode(0o777)).unwrap();
@@ -3368,9 +3362,7 @@ mod tests {
         // A fresh home gets a receipts directory that no umask opens up, and
         // the install is recorded in it.
         let tmp = make_temp_dir("receipt-fresh");
-        let _remove_fresh_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
         let home = make_temp_dir("home-receipt-fresh");
-        let _remove_fresh_home = crate::test_util::RemovedOnDrop(home.clone());
         let plan = marker_plan(&tmp, &write_marker_prog(&tmp));
 
         let receipt = execute_and_verify(&plan, &opts_for(&tmp, &home), false, &home).unwrap();
@@ -3390,8 +3382,6 @@ mod tests {
     fn an_install_needing_elevation_runs_nothing() {
         let tmp = make_temp_dir("install-elevation");
         let home = make_temp_dir("home-install-elevation");
-        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
-        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let marker = tmp.join("ran-marker");
         let claude = write_probed_exe(&tmp, "claude", "0.1.0");
         let probes = tmp.join("probes.log");
@@ -4379,7 +4369,6 @@ mod tests {
     #[test]
     fn pipx_and_uv_detections_prove_their_methods() {
         let home = crate::test_util::temp_dir_unique("home-pipx-uv-prov");
-        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let harness = HarnessId::new("aider").unwrap();
         let entry = InstallCatalog::embedded()
             .unwrap()
@@ -4652,8 +4641,6 @@ mod tests {
     fn an_update_needing_elevation_runs_nothing() {
         let tmp = make_temp_dir("update-elevation");
         let home = make_temp_dir("home-update-elevation");
-        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
-        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let codex = write_probed_exe(&tmp, "codex", "2.0.0");
         let probes = tmp.join("probes.log");
         let opts = path_only_opts(&tmp, &home);
@@ -4917,7 +4904,6 @@ mod tests {
     #[test]
     fn an_uninstall_needing_elevation_leaves_the_registry_alone() {
         let tmp = make_temp_dir("uninstall-elevation-mark");
-        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
         // A mise plan runs its own tokens, here a script that leaves a marker
         // instead of `mise uninstall codex`.
         let marker = tmp.join("ran-marker");
@@ -5194,8 +5180,6 @@ mod tests {
     fn a_preview_plan_is_refused_before_any_child_runs() {
         let tmp = make_temp_dir("preview-refused");
         let home = make_temp_dir("home-preview-refused");
-        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
-        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let Planned {
             opts,
             install,
@@ -5278,8 +5262,6 @@ mod tests {
     fn a_confirmed_plan_runs() {
         let tmp = make_temp_dir("preview-confirmed");
         let home = make_temp_dir("home-preview-confirmed");
-        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
-        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let Planned {
             opts,
             install,
@@ -5330,7 +5312,6 @@ mod tests {
     #[test]
     fn an_app_bundle_alone_proves_no_install_method() {
         let home = make_temp_dir("home-app-bundle");
-        let _remove = crate::test_util::RemovedOnDrop(home.clone());
         let harness = HarnessId::new("cline").unwrap();
         let bundle = PathBuf::from("/Applications/Visual Studio Code.app");
         let found = Detection::new(
@@ -5430,8 +5411,6 @@ mod tests {
 
         let tmp = make_temp_dir("vendor-self-update");
         let home = make_temp_dir("home-vendor-self-update");
-        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
-        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let (bin_dir, launcher) = write_vendor_claude_fixture(&tmp);
         let launcher_str = launcher.to_string_lossy().into_owned();
         let harness = HarnessId::new("claude-code").unwrap();
@@ -5538,8 +5517,6 @@ mod tests {
 
         let tmp = make_temp_dir("vendor-precedence");
         let home = make_temp_dir("home-vendor-precedence");
-        let _remove_tmp = crate::test_util::RemovedOnDrop(tmp.clone());
-        let _remove_home = crate::test_util::RemovedOnDrop(home.clone());
         let (bin_dir, launcher) = write_vendor_claude_fixture(&tmp);
         let launcher_str = launcher.to_string_lossy().into_owned();
         let harness = HarnessId::new("claude-code").unwrap();
