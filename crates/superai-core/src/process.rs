@@ -1792,8 +1792,8 @@ mod tests {
         use std::process::{Command, Stdio};
         while !stop.load(Ordering::Relaxed) {
             let mut child =
-                spawn_under_pipe_lock(|| Command::new("/bin/true").stdin(Stdio::null()).spawn())
-                    .unwrap_or_else(|e| panic!("spawn of /bin/true: {e}"));
+                spawn_under_pipe_lock(|| Command::new("/bin/sh").stdin(Stdio::null()).spawn())
+                    .unwrap_or_else(|e| panic!("spawn of /bin/sh: {e}"));
             child.wait().unwrap();
         }
     }
