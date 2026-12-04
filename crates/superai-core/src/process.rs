@@ -149,9 +149,8 @@ pub struct ExecuteOpts {
     /// Combined byte cap on captured stdout+stderr; a child that crosses it
     /// is killed.
     pub output_limit: Option<usize>,
-    /// Redact sensitive flag values, secret-named `env` entries and the
-    /// credentials a child echoes from its own files from error messages and
-    /// captured output; inherited variables add no values.
+    /// Redact sensitive flag values, secret-named `env` entries and echoed
+    /// credentials in error messages and output; inherited variables add none.
     pub redact: bool,
 }
 
@@ -267,17 +266,40 @@ pub(crate) fn scrub(mut text: String, values: &[String]) -> String {
 }
 
 /// Key fragments whose `=` or `:` value in child output is masked under
-/// `redact`: what a package manager echoes from its own configuration.
+/// `redact`, `-` and `_` skipped: what a manager echoes from its config.
 const ECHOED_KEY_FRAGMENTS: &[&str] = &[
     "PASSWORD",
     "PASSWD",
     "TOKEN",
     "SECRET",
     "API_KEY",
-    "APIKEY",
     "AUTH",
     "PASSPHRASE",
     "PRIVATE_KEY",
+    "ACCESS_KEY",
+    "CREDENTIAL",
+    "OTP",
+];
+
+/// `Authorization` and secrets that can hold spaces: their unquoted value
+/// runs to the end of the line after `=`, as after `:` for secret-named keys.
+const LINE_VALUE_KEYS: &[&str] = &[
+    "AUTHORIZATION",
+    "PASSWD",
+    "PASSWORD",
+    "PASSPHRASE",
+    "SECRET",
+];
+
+/// Scheme words kept in front of the credential in an echoed value.
+const ECHOED_SCHEMES: &[&str] = &[
+    "apikey",
+    "basic",
+    "bearer",
+    "dpop",
+    "negotiate",
+    "oauth",
+    "token",
 ];
 
 /// Bound the key back-scan so a long line full of `:` or `=` stays linear.
@@ -296,23 +318,31 @@ fn is_space_or_quote(byte: u8) -> bool {
     byte.is_ascii_whitespace() || byte == b'"' || byte == b'\''
 }
 
-/// Skip horizontal whitespace and at most one opening quote, so `""` stops
-/// empty instead of running on into the next word.
-fn value_start(bytes: &[u8], mut at: usize) -> usize {
+/// The value from `at`, past whitespace and at most one opening quote: to
+/// the closing quote when quoted, else to a delimiter or the line end.
+fn value_span(bytes: &[u8], mut at: usize, to_line_end: bool) -> Option<(usize, usize)> {
+    let line_end = bytes.trim_ascii_end().len();
     while matches!(bytes.get(at), Some(b' ' | b'\t')) {
         at += 1;
     }
-    if matches!(bytes.get(at), Some(b'"' | b'\'')) {
-        at += 1;
+    let quote = match bytes.get(at) {
+        Some(&quote @ (b'"' | b'\'')) => {
+            at += 1;
+            Some(quote)
+        }
+        _ => None,
+    };
+    if at >= line_end && quote.is_none() {
+        return None;
     }
-    at
-}
-
-fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle))
+    let end = match quote {
+        Some(quote) => (at..line_end)
+            .find(|&i| bytes.get(i) == Some(&quote) && bytes.get(i.wrapping_sub(1)) != Some(&b'\\'))
+            .unwrap_or(line_end),
+        None if to_line_end => line_end,
+        None => token_end(bytes, at),
+    };
+    Some((at, end))
 }
 
 fn position_from(bytes: &[u8], from: usize, wanted: impl Fn(u8) -> bool) -> Option<usize> {
@@ -375,51 +405,80 @@ fn scheme_token(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
         if !standalone || !matches!(bytes.get(after), Some(b' ' | b'\t')) {
             return None;
         }
-        let start = value_start(bytes, after);
-        Some((start, token_end(bytes, start)))
+        value_span(bytes, after, false)
     })
 }
 
+/// `fragment` occurs in `key`, ASCII-case-insensitively, `-` and `_`
+/// skipped on both sides.
+fn key_holds(key: &[u8], fragment: &[u8]) -> bool {
+    fn bare(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
+        bytes.iter().copied().filter(|&b| !matches!(b, b'-' | b'_'))
+    }
+    key.iter().enumerate().any(|(at, _)| {
+        let mut rest = bare(key.get(at..).unwrap_or_default());
+        bare(fragment).all(|f| rest.next().is_some_and(|k| k.eq_ignore_ascii_case(&f)))
+    })
+}
+
+/// The key before the `=` or `:` at `sep`, past a closing quote and
+/// horizontal whitespace; `None` when no key precedes.
+fn key_before(bytes: &[u8], sep: usize) -> Option<&[u8]> {
+    let mut end = sep;
+    let mut closed = false;
+    while let Some(&b) = bytes.get(end.wrapping_sub(1)) {
+        let is_quote = matches!(b, b'"' | b'\'');
+        if !(matches!(b, b' ' | b'\t') || (is_quote && !closed)) {
+            break;
+        }
+        closed |= is_quote;
+        end -= 1;
+    }
+    let floor = end.saturating_sub(MAX_ECHOED_KEY_LEN);
+    let start = (floor..end)
+        .rev()
+        .take_while(|&i| {
+            bytes
+                .get(i)
+                .is_some_and(|b| !is_space_or_quote(*b) && !b",{([:=;})]&?".contains(b))
+        })
+        .last()?;
+    bytes.get(start..end)
+}
+
 /// The value after the next secret-named `key=value` or `key: value` from
-/// `from`; a value that is only `Bearer` or `Basic` hands over to the next.
+/// `from`, past a scheme word in front, which stays.
 fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
     (from..bytes.len()).find_map(|sep| {
-        if !matches!(bytes.get(sep), Some(b'=' | b':')) {
+        let Some(&separator @ (b'=' | b':')) = bytes.get(sep) else {
             return None;
-        }
-        let key_end = if matches!(bytes.get(sep.wrapping_sub(1)), Some(b'"' | b'\'')) {
-            sep - 1
-        } else {
-            sep
         };
-        let floor = key_end.saturating_sub(MAX_ECHOED_KEY_LEN);
-        let key_start = (floor..key_end)
-            .rev()
-            .take_while(|&i| {
-                bytes
-                    .get(i)
-                    .is_some_and(|b| !is_space_or_quote(*b) && !b",{([:=;})]&?".contains(b))
-            })
-            .last()?;
-        let key = bytes.get(key_start..key_end)?;
-        let named = ECHOED_KEY_FRAGMENTS
+        let key = key_before(bytes, sep)?;
+        if !ECHOED_KEY_FRAGMENTS
             .iter()
-            .any(|fragment| contains_ignore_ascii_case(key, fragment.as_bytes()));
-        if !named {
+            .any(|fragment| key_holds(key, fragment.as_bytes()))
+        {
             return None;
         }
-        let mut start = value_start(bytes, sep + 1);
-        let end = token_end(bytes, start);
-        let is_scheme = |word: &[u8]| {
-            bytes
-                .get(start..end)
-                .is_some_and(|value| value.eq_ignore_ascii_case(word))
-        };
-        if is_scheme(b"bearer") || is_scheme(b"basic") {
-            start = value_start(bytes, end);
-            return Some((start, token_end(bytes, start)));
+        let to_line_end = separator == b':'
+            || LINE_VALUE_KEYS
+                .iter()
+                .any(|fragment| key_holds(key, fragment.as_bytes()));
+        let (start, end) = value_span(bytes, sep + 1, to_line_end)?;
+        let quoted = bytes
+            .get(sep + 1..start)
+            .is_some_and(|skipped| skipped.iter().any(|&b| matches!(b, b'"' | b'\'')));
+        let word_end = token_end(bytes, start);
+        let is_scheme = !quoted
+            && ECHOED_SCHEMES.iter().any(|scheme| {
+                bytes
+                    .get(start..word_end)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(scheme.as_bytes()))
+            });
+        if !is_scheme {
+            return Some((start, end));
         }
-        Some((start, end))
+        value_span(bytes, word_end, to_line_end)
     })
 }
 
@@ -461,9 +520,8 @@ pub(crate) fn scrub_stream(text: String, values: &[String], redact: bool) -> Str
     scrub_echoed(&scrub(text, values))
 }
 
-/// Both captured streams with the sensitive values of `args` and `env`
-/// replaced and echoed credentials masked; with `redact` off they are
-/// returned as captured.
+/// Both captured streams, sensitive values of `args` and `env` replaced and
+/// echoed credentials masked; with `redact` off they come back as captured.
 fn scrub_output(
     stdout: String,
     stderr: String,
@@ -1831,6 +1889,9 @@ mod tests {
             "{\"token\": \"ghp_zzz999yyy\"}\n",
             "missing key in keyring\n",
             "author: Jo\n",
+            "Authorization: token ghp_zzz999yyy\n",
+            "password = hunter2-secret\n",
+            "password: \"correct horse battery staple\"\n",
         );
         let masked = concat!(
             "npm error //registry.npmjs.org/:_authToken=[REDACTED] is invalid\n",
@@ -1839,6 +1900,9 @@ mod tests {
             "{\"token\": \"[REDACTED]\"}\n",
             "missing key in keyring\n",
             "author: Jo\n",
+            "Authorization: token [REDACTED]\n",
+            "password = [REDACTED]\n",
+            "password: \"[REDACTED]\"\n",
         );
         std::fs::write(&file, raw).unwrap();
         let run = |redact: bool| {
@@ -1883,20 +1947,191 @@ mod tests {
         assert_eq!(scrub_echoed(raw), expected);
     }
 
-    /// A 510 KiB line dense with separators or plain URLs stays linear in
-    /// `scrub_echoed` instead of stalling the parent for minutes.
+    /// Spaces, a tab or a closing quote between a secret-named key and its
+    /// `=` or `:` do not keep the value in clear.
+    #[test]
+    fn scrub_echoed_masks_a_value_spaced_from_its_key() {
+        let cases = [
+            ("password = hunter2-secret\n", "password = [REDACTED]\n"),
+            ("API_KEY\t=\tabc123xyz\n", "API_KEY\t=\t[REDACTED]\n"),
+            ("password : hunter2-secret\n", "password : [REDACTED]\n"),
+            (
+                "\"token\" = \"ghp_ABC123xyz\"\n",
+                "\"token\" = \"[REDACTED]\"\n",
+            ),
+            (
+                concat!(
+                    "[pypi]\n",
+                    "index-url = https://user:hunter2-secret@pypi.example.com/simple\n",
+                    "password = hunter2-secret\n",
+                ),
+                concat!(
+                    "[pypi]\n",
+                    "index-url = https://user:[REDACTED]@pypi.example.com/simple\n",
+                    "password = [REDACTED]\n",
+                ),
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// A scheme word in front stays and hands over to the credential; after
+    /// `key:` a word that is no scheme is masked with the rest of the line.
+    #[test]
+    fn scrub_echoed_masks_the_credential_of_every_scheme() {
+        let cases = [
+            (
+                "Authorization: token ghp_ABC123xyz\n",
+                "Authorization: token [REDACTED]\n",
+            ),
+            (
+                "authorization: OAuth npx_1234567890abcdef\n",
+                "authorization: OAuth [REDACTED]\n",
+            ),
+            (
+                "Authorization: ApiKey abc123xyz\n",
+                "Authorization: ApiKey [REDACTED]\n",
+            ),
+            (
+                "Authorization: Negotiate a87421000492aa874209af8bc028\n",
+                "Authorization: Negotiate [REDACTED]\n",
+            ),
+            (
+                "Authorization: DPoP eyJhbGciOiJFUzI1NiJ9.c2lnbmF0dXJl\n",
+                "Authorization: DPoP [REDACTED]\n",
+            ),
+            (
+                concat!(
+                    "Authorization: Hawk id=\"dh37fgj492je\", ",
+                    "mac=\"6R4rV5iE+NPoym+WwvHzbkBYrzCp8aKAPoR5sE=\"\n",
+                ),
+                "Authorization: [REDACTED]\n",
+            ),
+            (
+                "Authorization = Zzz cred-123\n",
+                "Authorization = [REDACTED]\n",
+            ),
+            (
+                "{\"Authorization\": \"token ghp_ABC123xyz\"}\n",
+                "{\"Authorization\": \"[REDACTED]\"}\n",
+            ),
+            ("X-Auth: Zzz cred-123\n", "X-Auth: [REDACTED]\n"),
+            ("X-Auth: Bearer abc123xyz\n", "X-Auth: Bearer [REDACTED]\n"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// A quoted value is masked whole, whatever it holds, and so is the rest
+    /// of the line after `key:`; a `token=` line keeps its tail.
+    #[test]
+    fn scrub_echoed_masks_a_quoted_value_whole_and_a_colon_line_to_its_end() {
+        let cases = [
+            (
+                "password: \"correct horse battery staple\"\n",
+                "password: \"[REDACTED]\"\n",
+            ),
+            (
+                "password: 'correct horse battery staple' rejected\n",
+                "password: '[REDACTED]' rejected\n",
+            ),
+            (
+                "password = \"correct horse battery staple\"\n",
+                "password = \"[REDACTED]\"\n",
+            ),
+            (
+                "password: correct horse battery staple\r\n",
+                "password: [REDACTED]\r\n",
+            ),
+            (
+                "{\"password\": \"pa\\\"ss word\", \"n\": 1}\n",
+                "{\"password\": \"[REDACTED]\", \"n\": 1}\n",
+            ),
+            (
+                "password: \"unterminated hunter2\n",
+                "password: \"[REDACTED]\n",
+            ),
+            (
+                "Authorization: Bearer \"abc def.ghi\"\n",
+                "Authorization: Bearer \"[REDACTED]\"\n",
+            ),
+            ("token: ghp_ABC123xyz is invalid\n", "token: [REDACTED]\n"),
+            (
+                "token=ghp_ABC123xyz is invalid\n",
+                "token=[REDACTED] is invalid\n",
+            ),
+            ("secret: ok\n", "secret: ok\n"),
+            (
+                "{\"token\": \"Bearer ghp_ABC123xyz\"}\n",
+                "{\"token\": \"[REDACTED]\"}\n",
+            ),
+            (
+                "password: \"basic instinct\"\n",
+                "password: \"[REDACTED]\"\n",
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// A key reads the same with `-` where it has `_`, or with neither.
+    #[test]
+    fn scrub_echoed_reads_hyphens_and_underscores_in_a_key_alike() {
+        let cases = [
+            ("X-Api-Key: abc123xyz\n", "X-Api-Key: [REDACTED]\n"),
+            (
+                "private-key = hunter2-secret\n",
+                "private-key = [REDACTED]\n",
+            ),
+            ("apikey: abc123xyz\n", "apikey: [REDACTED]\n"),
+            (
+                "index-url = https://pypi.org/simple\n",
+                "index-url = https://pypi.org/simple\n",
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// An AWS access key ID, a credential and a one-time password are masked
+    /// by their key alone.
+    #[test]
+    fn scrub_echoed_masks_access_keys_credentials_and_one_time_passwords() {
+        let cases = [
+            (
+                "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n",
+                "AWS_ACCESS_KEY_ID=[REDACTED]\n",
+            ),
+            ("credential = abc123xyz\n", "credential = [REDACTED]\n"),
+            ("otp = 123456\n", "otp = [REDACTED]\n"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// A 510 KiB line of separators, spaced keys or plain URLs stays linear
+    /// in `scrub_echoed` instead of stalling the parent for minutes.
     #[test]
     fn scrub_echoed_stays_linear_on_separator_and_url_floods() {
         let mut sep_flood = "ab:".repeat(170_000);
         sep_flood.push_str("token=hunter2-tail\n");
         let mut url_flood = "http://a ".repeat(56_000);
         url_flood.push_str("https://u:hunter2-url@ex.com/p\n");
+        let space_flood = "ab :".repeat(128_000);
 
         let started = std::time::Instant::now();
         let scrubbed_sep = scrub_echoed(&sep_flood);
         let scrubbed_url = scrub_echoed(&url_flood);
+        let scrubbed_space = scrub_echoed(&space_flood);
         let elapsed = started.elapsed();
 
+        assert_eq!(scrubbed_space, space_flood);
         assert!(scrubbed_sep.ends_with("token=[REDACTED]\n"));
         assert!(!scrubbed_sep.contains("hunter2-tail"));
         assert!(scrubbed_url.ends_with("https://u:[REDACTED]@ex.com/p\n"));

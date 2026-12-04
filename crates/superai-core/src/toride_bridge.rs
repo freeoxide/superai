@@ -1642,9 +1642,8 @@ mod tests {
         assert_eq!(out.stderr, "for hunter2-secret");
     }
 
-    /// The planned argv of the six kinds carries no sensitive flag, so a
-    /// token the package manager echoes from its own config is masked by
-    /// shape alone; with `redact` off it comes back as is.
+    /// No planned argv of the six kinds has a sensitive flag: a token echoed
+    /// from the manager's config is masked by shape, kept with `redact` off.
     #[test]
     fn a_token_the_manager_echoes_from_its_config_is_masked_under_redact() {
         let args = [
@@ -1654,7 +1653,11 @@ mod tests {
         ];
         let output = CommandOutput::new(
             "Looking in indexes: https://user:hunter2-secret@registry.example.com/\n".to_owned(),
-            "npm error //registry.example.com/:_authToken=npm_hunter2-secret invalid\n".to_owned(),
+            concat!(
+                "npm error //registry.example.com/:_authToken=npm_hunter2-secret invalid\n",
+                "password = hunter2-secret\n",
+            )
+            .to_owned(),
             Some(1),
         );
 
@@ -1665,12 +1668,42 @@ mod tests {
         );
         assert_eq!(
             out.stderr,
-            "npm error //registry.example.com/:_authToken=[REDACTED] invalid\n"
+            concat!(
+                "npm error //registry.example.com/:_authToken=[REDACTED] invalid\n",
+                "password = [REDACTED]\n",
+            )
         );
 
         let out = to_process_output(&output, &args, false);
         assert_eq!(out.stdout, output.stdout);
         assert_eq!(out.stderr, output.stderr);
+    }
+
+    /// Credentials no argv value names lose only their value in a failed
+    /// verb's reason; with `redact` off the reason carries them raw.
+    #[test]
+    fn a_failed_verb_reason_loses_credentials_known_only_by_shape() {
+        let stderr = "Authorization: token ghp_ABC123xyz\npassword = hunter2-secret\n";
+        let failed = || RunnerError::CommandFailed {
+            program: "npm".to_owned(),
+            args: String::new(),
+            exit_code: Some(1),
+            stderr: stderr.to_owned(),
+        };
+        let mapped = map_runner_error(failed(), "install", "npm", &[], true);
+        let CoreError::Verification { reason, .. } = mapped else {
+            panic!("expected install_exit verification, got {mapped}")
+        };
+        assert!(
+            reason.ends_with("Authorization: token [REDACTED]\npassword = [REDACTED]"),
+            "{reason}"
+        );
+
+        let mapped = map_runner_error(failed(), "install", "npm", &[], false);
+        let CoreError::Verification { reason, .. } = mapped else {
+            panic!("expected install_exit verification, got {mapped}")
+        };
+        assert!(reason.ends_with(stderr.trim_end()), "{reason}");
     }
 
     #[test]
