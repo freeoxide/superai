@@ -110,5 +110,5 @@ exclude_re = [
     '^crates/superai-config/src/transaction\.rs:466:23: replace match guard e\.kind\(\) == std::io::ErrorKind::AlreadyExists with false in stage_temp_file_audited$',
     '^crates/superai-config/src/transaction\.rs:570:63: replace \|\| with && in commit_staged_file$',
     '^crates/superai-config/src/transaction\.rs:799:69: replace \|\| with && in commit_file_inner$',
-    '^crates/superai-config/src/transaction\.rs:2094:70: replace \|\| with && in Transaction::verify$',
+    '^crates/superai-config/src/transaction\.rs:2129:70: replace \|\| with && in Transaction::verify$',
 ]
