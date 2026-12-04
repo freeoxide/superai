@@ -22,11 +22,7 @@ impl Drop for Fixtures {
 }
 
 thread_local! {
-    #[expect(
-        clippy::missing_const_for_thread_local,
-        reason = "a const initializer never runs the destructor that removes the fixtures"
-    )]
-    static FIXTURES: RefCell<Fixtures> = RefCell::new(Fixtures(Vec::new()));
+    static FIXTURES: RefCell<Fixtures> = const { RefCell::new(Fixtures(Vec::new())) };
 }
 
 /// Remove one fixture. A test may have left it without the owner's bits, as
