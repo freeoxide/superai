@@ -1046,9 +1046,8 @@ fn fetch_available_version(
     })
 }
 
-/// Plan an update for `harness` (PKG-07): detect current, fetch available,
-/// compute compat impact, return a preview; never executes. Only through the
-/// method the binary is proven to have been installed by.
+/// Plan, never run, an update for `harness` (PKG-07): through a method a
+/// listing or a receipt proves, else the vendor's own updater, else a typed refusal.
 #[expect(
     clippy::too_many_lines,
     reason = "each PKG step runs as one verify/probe/plan flow; splitting scatters the transaction state"
@@ -1350,12 +1349,14 @@ fn require_provenance(
 /// What an executed update did (PKG-07).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdateOutcome {
-    /// The installed version already satisfies the available one; nothing ran.
+    /// The installed version did not change: a method route ran no update
+    /// command because it satisfies the available one, or the vendor updater ran.
     AlreadyUpToDate {
-        /// The installed version that satisfied the request.
+        /// The installed version, unchanged.
         version: String,
     },
-    /// The update command ran and the binary now proves the expected version.
+    /// The update command ran and the binary now proves a version the
+    /// available one admits, or on the vendor route a higher one than before.
     Updated {
         /// Version detected before the command, when a probe reported one.
         from: Option<String>,
@@ -1393,9 +1394,8 @@ fn detected_version(entry: &InstallCatalogEntry, detect_opts: &DetectOptions) ->
         .map(|raw| extract_version(raw).unwrap_or_else(|| raw.to_owned()))
 }
 
-/// Execute an update plan (PKG-07): an unconfirmed plan, a blocked one unless
-/// accepted, external/direct typed (PKG-10) and an entry needing admin are all
-/// refused; run nothing when already current; verify strictly.
+/// Execute an update plan (PKG-07) past the elevation, confirmation, block and
+/// external/direct (PKG-10) guards; a method route runs nothing when already current.
 pub fn execute_update(
     plan: &UpdatePlan,
     detect_opts: &DetectOptions,
