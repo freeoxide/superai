@@ -7508,31 +7508,8 @@ mod tests {
     #[test]
     fn reconfigure_lists_a_providers_models_in_its_entry() {
         let tmp = unique_temp("reconfigure_model_list");
-        let home = tmp.join("home");
-        let registry_path = tmp.join("registry.json");
-        let root = tmp.join(".opencode-work");
-        std::fs::create_dir_all(&root).unwrap();
-        let config = root.join("opencode.json");
         let original = r#"{"theme": "tokyonight"}"#;
-        std::fs::write(&config, original).unwrap();
-
-        let mut registry = Registry::load(&registry_path).unwrap();
-        let inst = Instance {
-            id: InstanceId::new("id-reconf-models").unwrap(),
-            name: InstanceName::new("work").unwrap(),
-            harness: HarnessId::new("opencode").unwrap(),
-            config_root: AbsolutePath::from_path(&root).unwrap(),
-            binary: None,
-            wrapper: None,
-            isolation: Isolation::RelocatedRoot,
-            origin: InstanceOrigin::Created,
-            ownership: Ownership::SuperaiCreated,
-            template: None,
-            created_at: now_iso8601(),
-            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
-        };
-        registry.insert(inst).unwrap();
-        registry.store(&registry_path).unwrap();
+        let (registry_path, home, config) = opencode_work(&tmp, original);
 
         let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
         let glm = ProviderId::new("glm").unwrap();
@@ -7561,7 +7538,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
         assert_eq!(
-            std::fs::read_dir(&root).unwrap().count(),
+            std::fs::read_dir(config.parent().unwrap()).unwrap().count(),
             1,
             "a refused sync leaves no backup behind"
         );
@@ -7587,6 +7564,9 @@ mod tests {
         assert!(
             diff.lexical_redacted
                 .contains("provider.glm.models.glm-4.5.limit.context: (absent) -> 128000")
+                && diff.lexical_redacted.contains(
+                    "provider.glm.models.glm-4.5.modalities.input: (absent) -> [\"text\"]"
+                )
                 && diff
                     .lexical_redacted
                     .contains("provider.glm.models: keeps (none)"),
@@ -7604,7 +7584,11 @@ mod tests {
         );
         assert_eq!(
             models["glm-4.5"],
-            serde_json::json!({"name": "GLM-4.5", "limit": {"context": 128_000, "output": 4_096}})
+            serde_json::json!({
+                "name": "GLM-4.5",
+                "limit": {"context": 128_000, "output": 4_096},
+                "modalities": {"input": ["text"], "output": ["text"]}
+            })
         );
         assert_eq!(models["glm-4v"]["name"], "GLM-4V");
         assert_eq!(after["theme"], "tokyonight", "foreign keys survive");

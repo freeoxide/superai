@@ -19,7 +19,7 @@ use crate::adapter::{Adapter, ConfigSurface, DocumentKind, ProviderShape};
 use crate::error::{CoreError, Result};
 use crate::ids::ProviderId;
 use crate::instance::Instance;
-use crate::provider::{ApiKeySink, Protocol, ProviderDefinition};
+use crate::provider::{ApiKeySink, Modality, Protocol, ProviderDefinition};
 use crate::provider_writes::{ProviderWrite, ProviderWriteBackup};
 use crate::template::Template;
 
@@ -1465,7 +1465,8 @@ pub enum ProviderChange<'a> {
         model: &'a str,
     },
     /// Write the provider's model list into its entry: each model the
-    /// provider has not retired, by name and token limits. Nothing is removed.
+    /// provider has not retired, by name, token limits and modalities.
+    /// Nothing is removed.
     SyncModelList {
         /// Provider whose models to list; its entry must already be there.
         provider: &'a ProviderDefinition,
@@ -1589,6 +1590,12 @@ fn describe_field(selector: &str, value: Option<&Value>) -> (String, bool) {
     }
 }
 
+/// Whether a diff line would print `value` under `selector` exactly as it stands.
+fn shown_as_written(selector: &str, value: &Value) -> bool {
+    let (shown, hidden) = describe_field(selector, Some(value));
+    !hidden && value.as_str() == Some(shown.as_str())
+}
+
 fn value_at<'a>(root: &'a Value, selector: &str) -> Option<&'a Value> {
     let mut current = root;
     for segment in selector.split('.') {
@@ -1644,6 +1651,32 @@ impl EditLines {
             self.redacted.push(selector.to_owned());
         }
         self.lines.push(format!("{selector}: {old} -> {new}"));
+    }
+
+    /// `changed` for a list of the harness's own words, which as an array it would
+    /// hide: shown where the selector names no secret and no part of the old is hidden.
+    fn changed_words(&mut self, selector: &str, old: Option<&Value>, new: &[Modality]) {
+        let new = Value::Array(
+            new.iter()
+                .map(|modality| Value::String(modality.to_string()))
+                .collect(),
+        );
+        if is_secret_selector(selector) {
+            return self.changed(selector, old, &new);
+        }
+        let (was, hidden) = match old {
+            None => ("(absent)".to_owned(), false),
+            Some(value @ Value::Array(words)) => (
+                value.to_string(),
+                !words.iter().all(|word| shown_as_written(selector, word)),
+            ),
+            Some(value) => describe_field(selector, Some(value)),
+        };
+        if hidden {
+            self.changed(selector, old, &new);
+        } else {
+            self.lines.push(format!("{selector}: {was} -> {new}"));
+        }
     }
 
     fn removed(&mut self, selector: &str, old: Option<&Value>) {
@@ -2453,12 +2486,40 @@ fn model_limits(model: &crate::provider::ModelInfo) -> [(&'static str, Option<u6
     ]
 }
 
-/// One model's `models` entry: what the file has under `path` plus the name
-/// and limits (opencode.md §1). `Err` names an entry or `limit` that is not an object.
+/// The `modalities` lists a model declares: `None` where it declares none.
+fn model_modalities(
+    model: &crate::provider::ModelInfo,
+) -> [(&'static str, Option<&[Modality]>); 2] {
+    fn declared(list: &[Modality]) -> Option<&[Modality]> {
+        (!list.is_empty()).then_some(list)
+    }
+    [
+        ("input", declared(&model.input_modalities)),
+        ("output", declared(&model.output_modalities)),
+    ]
+}
+
+/// The object the entry has under `key`, or an empty one to fill.
+fn leaf_object(
+    current: Option<&Value>,
+    path: &str,
+    key: &str,
+    surface_id: &str,
+) -> Result<serde_json::Map<String, Value>> {
+    match current.and_then(|entry| entry.get(key)) {
+        None => Ok(serde_json::Map::new()),
+        Some(Value::Object(object)) => Ok(object.clone()),
+        Some(_) => Err(not_an_object(&format!("{path}.{key}"), surface_id)),
+    }
+}
+
+/// One model's `models` entry: what the file has under `path` plus the name,
+/// limits and modalities (opencode.md §1). `Err` names one that is not an object.
 fn model_entry(
     path: &str,
     name: Value,
     limits: [(&'static str, Option<u64>); 2],
+    modalities: [(&'static str, Option<&[Modality]>); 2],
     current: Option<&Value>,
     surface_id: &str,
 ) -> Result<serde_json::Map<String, Value>> {
@@ -2469,17 +2530,26 @@ fn model_entry(
     };
     entry.insert("name".to_owned(), name);
     if limits.iter().any(|(_, tokens)| tokens.is_some()) {
-        let mut limit = match current.and_then(|entry| entry.get("limit")) {
-            None => serde_json::Map::new(),
-            Some(Value::Object(limit)) => limit.clone(),
-            Some(_) => return Err(not_an_object(&format!("{path}.limit"), surface_id)),
-        };
+        let mut limit = leaf_object(current, path, "limit", surface_id)?;
         for (leaf, tokens) in limits {
             if let Some(tokens) = tokens {
                 limit.insert(leaf.to_owned(), Value::from(tokens));
             }
         }
         entry.insert("limit".to_owned(), Value::Object(limit));
+    }
+    if modalities.iter().any(|(_, list)| list.is_some()) {
+        let mut declared = leaf_object(current, path, "modalities", surface_id)?;
+        for (leaf, list) in modalities {
+            if let Some(list) = list {
+                let words = list
+                    .iter()
+                    .map(|modality| Value::String(modality.to_string()))
+                    .collect();
+                declared.insert(leaf.to_owned(), Value::Array(words));
+            }
+        }
+        entry.insert("modalities".to_owned(), Value::Object(declared));
     }
     Ok(entry)
 }
@@ -2516,6 +2586,8 @@ fn plan_model_list(
         let base = models.and_then(|models| models.get(model.id.as_str()));
         let limits = model_limits(model);
         let wrote_limit = limits.iter().any(|(_, tokens)| tokens.is_some());
+        let modalities = model_modalities(model);
+        let wrote_modalities = modalities.iter().any(|(_, list)| list.is_some());
         let name = Value::String(name_or_id(
             model.display_name.as_deref().unwrap_or_default(),
             &model.id,
@@ -2535,14 +2607,34 @@ fn plan_model_list(
                 );
             }
         }
+        let base_modalities = base.and_then(|base| base.get("modalities"));
+        for (leaf, list) in modalities {
+            if let Some(list) = list {
+                diff.changed_words(
+                    &format!("{model_path}.modalities.{leaf}"),
+                    base_modalities.and_then(|declared| declared.get(leaf)),
+                    list,
+                );
+            }
+        }
         merged.insert(
             model.id.clone(),
-            Value::Object(model_entry(&model_path, name, limits, base, &surface.id)?),
+            Value::Object(model_entry(
+                &model_path,
+                name,
+                limits,
+                modalities,
+                base,
+                &surface.id,
+            )?),
         );
         diff.lines.push(format!(
             "{model_path}: keeps {}",
-            kept_keys(base.and_then(Value::as_object), |key| key != "name"
-                && !(wrote_limit && key == "limit"),)
+            kept_keys(base.and_then(Value::as_object), |key| {
+                key != "name"
+                    && !(wrote_limit && key == "limit")
+                    && !(wrote_modalities && key == "modalities")
+            })
         ));
         written.push(model.id.as_str());
     }
@@ -7282,6 +7374,253 @@ wire_api = "chat"
         );
         assert_eq!(models["glm-4"], serde_json::json!({"name": "glm-4"}));
         assert_eq!(models.as_object().unwrap().len(), 3, "{models}");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A sync writes the modalities a model declares, onto what the user put
+    /// under the key, and leaves the key alone on a model that declares none.
+    #[test]
+    fn a_model_list_sync_writes_the_modalities_a_model_declares() {
+        let dir = tmp_dir("model-list-modalities");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "modalities");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let seeded = SEEDED_MODELS
+            .replace(
+                "\"options\": {\"reasoningEffort\": \"high\"},",
+                "\"modalities\": {\"input\": [\"text\"]},\n          \"options\": {\"reasoningEffort\": \"high\"},",
+            )
+            .replace(
+                "\"my-model\": {\"name\": \"Mine\", \"limit\": {\"context\": 4096}}",
+                "\"my-model\": {\"name\": \"Mine\", \"limit\": {\"context\": 4096}},\n        \"glm-4\": {\"name\": \"Old\", \"modalities\": {\"input\": [\"text\"]}}",
+            );
+        std::fs::write(&config, &seeded).unwrap();
+        let mut provider = listed_provider("list-prov");
+        provider.model_list[0].input_modalities = vec![Modality::Text, Modality::Image];
+        provider.model_list[0].output_modalities = vec![Modality::Text];
+        let lines = [
+            "provider.list-prov.models.glm-4.5.name: Old name -> GLM-4.5",
+            "provider.list-prov.models.glm-4.5.limit.context: 1000 -> 128000",
+            "provider.list-prov.models.glm-4.5.limit.output: (absent) -> 4096",
+            "provider.list-prov.models.glm-4.5.modalities.input: [\"text\"] -> [\"text\",\"image\"]",
+            "provider.list-prov.models.glm-4.5.modalities.output: (absent) -> [\"text\"]",
+            "provider.list-prov.models.glm-4.5: keeps options, variants",
+            "provider.list-prov.models.glm-4.name: Old -> glm-4",
+            "provider.list-prov.models.glm-4: keeps modalities",
+            "provider.list-prov.models: keeps my-model",
+        ];
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.edits, lines);
+        assert_eq!(preview.redacted_fields, Vec::<String>::new());
+
+        let outcome = commit_sync(&instance, &adapter, &provider).unwrap();
+        assert_eq!(outcome.applied, lines);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let models = &after["provider"]["list-prov"]["models"];
+        assert_eq!(
+            models["glm-4.5"]["modalities"],
+            serde_json::json!({"input": ["text", "image"], "output": ["text"]})
+        );
+        assert_eq!(
+            models["glm-4"],
+            serde_json::json!({"name": "glm-4", "modalities": {"input": ["text"]}})
+        );
+
+        let first = std::fs::read_to_string(&config).unwrap();
+        commit_sync(&instance, &adapter, &provider).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            first,
+            "a second sync writes the same bytes"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A `modalities` on disk that is not an object is refused before any
+    /// byte moves.
+    #[test]
+    fn a_model_list_sync_refuses_modalities_that_are_not_an_object() {
+        let dir = tmp_dir("model-list-modalities-shape");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "modalities-shape");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let seeded = SEEDED_MODELS.replace(
+            "\"options\": {\"reasoningEffort\": \"high\"},",
+            "\"modalities\": \"text\",\n          \"options\": {\"reasoningEffort\": \"high\"},",
+        );
+        std::fs::write(&config, &seeded).unwrap();
+        let mut provider = listed_provider("list-prov");
+        provider.model_list[0].output_modalities = vec![Modality::Text];
+
+        let err = commit_sync(&instance, &adapter, &provider).unwrap_err();
+        let err = format!("{err}");
+        assert!(
+            err.contains("`provider.list-prov.models.glm-4.5.modalities`")
+                && err.contains("is not an object"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            seeded,
+            "nothing was written"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A model that declares one list leaves the other as the user wrote it,
+    /// and the preview has no line for that one.
+    #[test]
+    fn a_model_list_sync_leaves_the_list_a_model_declares_not() {
+        let dir = tmp_dir("model-list-modalities-one");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "modalities-one");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let seeded = r#"{"provider": {"list-prov": {"models": {"glm-4.5": {
+          "name": "Old",
+          "modalities": {"input": ["text"], "output": ["text"]}
+        }}}}}"#;
+        std::fs::write(&config, seeded).unwrap();
+        let mut provider = listed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].input_modalities = vec![Modality::Text, Modality::Image];
+        let lines = [
+            "provider.list-prov.models.glm-4.5.name: Old -> GLM-4.5",
+            "provider.list-prov.models.glm-4.5.limit.context: (absent) -> 128000",
+            "provider.list-prov.models.glm-4.5.limit.output: (absent) -> 4096",
+            "provider.list-prov.models.glm-4.5.modalities.input: [\"text\"] -> [\"text\",\"image\"]",
+            "provider.list-prov.models.glm-4.5: keeps (none)",
+            "provider.list-prov.models: keeps (none)",
+        ];
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.edits, lines);
+
+        let outcome = commit_sync(&instance, &adapter, &provider).unwrap();
+        assert_eq!(outcome.applied, lines);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["provider"]["list-prov"]["models"]["glm-4.5"]["modalities"],
+            serde_json::json!({"input": ["text", "image"], "output": ["text"]})
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A modality value on disk goes by the redaction policy: one that is not
+    /// a list is shown as it is, and a list holding a word the policy hides
+    /// takes the whole line into hiding.
+    #[test]
+    fn a_model_list_preview_shows_a_modality_value_by_the_policy() {
+        let dir = tmp_dir("model-list-modalities-policy");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "modalities-policy");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let seeded = r#"{"provider": {"list-prov": {"models": {"glm-4.5": {
+          "name": "Old",
+          "modalities": {"input": "text", "output": ["text", "sk-abc"]}
+        }}}}}"#;
+        std::fs::write(&config, seeded).unwrap();
+        let mut provider = listed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].input_modalities = vec![Modality::Text];
+        provider.model_list[0].output_modalities = vec![Modality::Text, Modality::Image];
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(
+            preview.edits,
+            [
+                "provider.list-prov.models.glm-4.5.name: Old -> GLM-4.5",
+                "provider.list-prov.models.glm-4.5.limit.context: (absent) -> 128000",
+                "provider.list-prov.models.glm-4.5.limit.output: (absent) -> 4096",
+                "provider.list-prov.models.glm-4.5.modalities.input: text -> [\"text\"]",
+                "provider.list-prov.models.glm-4.5.modalities.output: [REDACTED] -> [REDACTED]",
+                "provider.list-prov.models.glm-4.5: keeps (none)",
+                "provider.list-prov.models: keeps (none)",
+            ]
+        );
+        assert_eq!(
+            preview.redacted_fields,
+            ["provider.list-prov.models.glm-4.5.modalities.output"]
+        );
+
+        commit_sync(&instance, &adapter, &provider).unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["provider"]["list-prov"]["models"]["glm-4.5"]["modalities"],
+            serde_json::json!({"input": ["text"], "output": ["text", "image"]})
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Under a provider id that names a secret, the two lists are hidden like
+    /// every other field of that entry, list or no list on disk.
+    #[test]
+    fn a_model_list_preview_hides_the_modalities_under_a_provider_id_naming_a_secret() {
+        let dir = tmp_dir("model-list-modalities-secret");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "modalities-secret");
+        let config = instance.config_root.as_path().join("opencode.json");
+        std::fs::write(&config, r#"{"provider": {"auth-prov": {"models": {}}}}"#).unwrap();
+        let mut provider = listed_provider("auth-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].input_modalities = vec![Modality::Text];
+        provider.model_list[0].output_modalities = vec![Modality::Text];
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        let lists: Vec<&str> = preview
+            .edits
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.contains(".modalities."))
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                "provider.auth-prov.models.glm-4.5.modalities.input: (absent) -> [REDACTED]",
+                "provider.auth-prov.models.glm-4.5.modalities.output: (absent) -> [REDACTED]",
+            ]
+        );
+        assert_eq!(
+            preview.redacted_fields,
+            [
+                "provider.auth-prov.models.glm-4.5.name",
+                "provider.auth-prov.models.glm-4.5.limit.context",
+                "provider.auth-prov.models.glm-4.5.limit.output",
+                "provider.auth-prov.models.glm-4.5.modalities.input",
+                "provider.auth-prov.models.glm-4.5.modalities.output",
+            ]
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 
