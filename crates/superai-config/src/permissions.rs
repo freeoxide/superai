@@ -470,6 +470,9 @@ mod tests {
             std::fs::create_dir(&safe).unwrap();
             std::fs::create_dir(&open).unwrap();
             std::fs::create_dir(&target).unwrap();
+            // The refusal names the real path: macOS reaches its temp directory through /var,
+            // a symlink to /private/var.
+            let open = std::fs::canonicalize(&open).unwrap();
             std::fs::set_permissions(&safe, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
