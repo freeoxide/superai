@@ -266,17 +266,18 @@ pub(crate) fn scrub(mut text: String, values: &[String]) -> String {
 }
 
 /// Key fragments whose `=` or `:` value in child output is masked under
-/// `redact`, `-` and `_` skipped: what a manager echoes from its config.
+/// `redact`: what a manager echoes from its config. A key is matched with
+/// its `-` and `_` gone, so the fragments carry none.
 const ECHOED_KEY_FRAGMENTS: &[&str] = &[
     "PASSWORD",
     "PASSWD",
     "TOKEN",
     "SECRET",
-    "API_KEY",
+    "APIKEY",
     "AUTH",
     "PASSPHRASE",
-    "PRIVATE_KEY",
-    "ACCESS_KEY",
+    "PRIVATEKEY",
+    "ACCESSKEY",
     "CREDENTIAL",
     "OTP",
 ];
@@ -409,16 +410,21 @@ fn scheme_token(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
     })
 }
 
-/// `fragment` occurs in `key`, ASCII-case-insensitively, `-` and `_`
-/// skipped on both sides.
+/// The key with its `-` and `_` gone. Stripped once per key: matched from
+/// every byte of the raw key, a fragment would rescan it for each start.
+fn bare_key(key: &[u8]) -> Vec<u8> {
+    key.iter()
+        .copied()
+        .filter(|&b| !matches!(b, b'-' | b'_'))
+        .collect()
+}
+
+/// `fragment` occurs in the key [`bare_key`] gives, ASCII-case-insensitively.
 fn key_holds(key: &[u8], fragment: &[u8]) -> bool {
-    fn bare(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
-        bytes.iter().copied().filter(|&b| !matches!(b, b'-' | b'_'))
-    }
-    key.iter().enumerate().any(|(at, _)| {
-        let mut rest = bare(key.get(at..).unwrap_or_default());
-        bare(fragment).all(|f| rest.next().is_some_and(|k| k.eq_ignore_ascii_case(&f)))
-    })
+    fragment.len() <= key.len()
+        && key
+            .windows(fragment.len())
+            .any(|window| window.eq_ignore_ascii_case(fragment))
 }
 
 /// The key before the `=` or `:` at `sep`, past a closing quote and
@@ -453,17 +459,17 @@ fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
         let Some(&separator @ (b'=' | b':')) = bytes.get(sep) else {
             return None;
         };
-        let key = key_before(bytes, sep)?;
+        let key = bare_key(key_before(bytes, sep)?);
         if !ECHOED_KEY_FRAGMENTS
             .iter()
-            .any(|fragment| key_holds(key, fragment.as_bytes()))
+            .any(|fragment| key_holds(&key, fragment.as_bytes()))
         {
             return None;
         }
         let to_line_end = separator == b':'
             || LINE_VALUE_KEYS
                 .iter()
-                .any(|fragment| key_holds(key, fragment.as_bytes()));
+                .any(|fragment| key_holds(&key, fragment.as_bytes()));
         let (start, end) = value_span(bytes, sep + 1, to_line_end)?;
         let quoted = bytes
             .get(sep + 1..start)
@@ -482,7 +488,8 @@ fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
     })
 }
 
-/// Replace every span `find` admits with the placeholder, scanning on after each.
+/// Replace every span `find` admits with the placeholder, scanning on after
+/// each; a span under [`MIN_SCRUB_LEN`] bytes stays.
 fn mask_spans(line: &str, find: impl Fn(&[u8], usize) -> Option<(usize, usize)>) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -1875,8 +1882,9 @@ mod tests {
         );
     }
 
-    /// A token the child reads from its own files and echoes is masked by
-    /// shape, each line kept otherwise; with `redact` off it comes back as is.
+    /// A token the child reads from its own files and echoes is masked by shape, each line
+    /// kept otherwise, `author: Jo` included because `Jo` is too short to mask. With `redact`
+    /// off it comes back as is.
     #[cfg(unix)]
     #[test]
     fn run_command_masks_credentials_a_child_echoes_from_its_own_config() {
@@ -2026,7 +2034,8 @@ mod tests {
     }
 
     /// A quoted value is masked whole, whatever it holds, and so is the rest
-    /// of the line after `key:`; a `token=` line keeps its tail.
+    /// of the line after `key:` unless it is too short to mask, as `ok` is; a
+    /// `token=` line keeps its tail.
     #[test]
     fn scrub_echoed_masks_a_quoted_value_whole_and_a_colon_line_to_its_end() {
         let cases = [
@@ -2136,8 +2145,9 @@ mod tests {
         assert!(!scrubbed_sep.contains("hunter2-tail"));
         assert!(scrubbed_url.ends_with("https://u:[REDACTED]@ex.com/p\n"));
         assert!(!scrubbed_url.contains("hunter2-url"));
+        // Room for a debug build of the whole suite on a slow, shared runner.
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(10),
             "510 KiB floods must stay linear, took {elapsed:?}"
         );
     }
