@@ -1858,9 +1858,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// Quoted `Bearer`/`Basic` tokens and credential URLs placed after plain
-    /// URLs on the same line are masked; empty quotes and non-scheme words
-    /// like `basic_auth_mode` are left alone.
+    /// Quoted scheme tokens, credential URLs after plain URLs and values under
+    /// a key holding `AUTH` are masked; empty quotes and `basically` stay.
     #[test]
     fn scrub_echoed_handles_quoted_schemes_and_later_credential_urls() {
         let raw = concat!(
