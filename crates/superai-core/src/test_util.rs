@@ -25,8 +25,8 @@ thread_local! {
     static FIXTURES: RefCell<Fixtures> = const { RefCell::new(Fixtures(Vec::new())) };
 }
 
-/// Remove one fixture. A test may have left it without the owner's bits, as
-/// the checks of world-writable directories do, so those go back on first.
+/// Remove one fixture. A test may have left it unreadable, as the checks of
+/// private files do, so the owner's bits go back on first.
 fn remove_fixture(dir: &Path) {
     #[cfg(unix)]
     {
@@ -66,18 +66,30 @@ fn clear_readonly_recursive(root: &Path) {
                 visit(&entry.path());
             }
         } else if meta.is_file() {
-            let mut permissions = meta.permissions();
-            if permissions.readonly() {
-                #[expect(
-                    clippy::permissions_set_readonly_false,
-                    reason = "windows-only path; the readonly attribute is the only permission bit"
-                )]
-                permissions.set_readonly(false);
-                drop(std::fs::set_permissions(path, permissions));
-            }
+            clear_readonly(path, meta.permissions());
         }
     }
     visit(root);
+}
+
+/// Take the readonly attribute off one file. A `Drop` runs this, so a
+/// failure can only be printed.
+#[cfg(windows)]
+fn clear_readonly(path: &Path, mut permissions: std::fs::Permissions) {
+    if !permissions.readonly() {
+        return;
+    }
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "windows-only path; the readonly attribute is the only permission bit"
+    )]
+    permissions.set_readonly(false);
+    if let Err(e) = std::fs::set_permissions(path, permissions) {
+        eprintln!(
+            "superai-core: clearing readonly failed for {}: {e}",
+            path.display()
+        );
+    }
 }
 
 /// Create a fixture directory, parents included, at most 0755 whatever the
@@ -183,8 +195,6 @@ mod tests {
         let file = dir.join("probe.txt");
         std::fs::write(&file, b"hello").unwrap();
         assert!(file.exists());
-        drop(std::fs::remove_dir_all(&dir));
-        assert!(!dir.exists());
     }
 
     /// A fixture goes with the thread that asked for it, whether that thread
@@ -194,17 +204,17 @@ mod tests {
         let ended = std::thread::spawn(|| temp_dir_unique("core-thread-end"))
             .join()
             .expect("the thread ended");
-        let panicked = std::thread::spawn(|| {
+        // The path leaves the thread before the panic does; a JoinError carries nothing.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let panicked = std::thread::spawn(move || {
             let dir = temp_dir_unique("core-thread-panic");
             std::fs::write(dir.join("left.txt"), b"left").unwrap();
-            assert!(
-                std::panic::catch_unwind(|| panic!("the test failed")).is_err(),
-                "the panic was caught inside the thread"
-            );
-            dir
+            tx.send(dir).unwrap();
+            panic!("the test failed");
         })
-        .join()
-        .expect("a caught panic does not escape the thread");
+        .join();
+        assert!(panicked.is_err(), "the thread ends by panic");
+        let panicked = rx.recv().unwrap();
         for dir in [ended, panicked] {
             assert!(!dir.exists(), "{} outlived its thread", dir.display());
         }
@@ -243,7 +253,6 @@ mod tests {
         for h in handles {
             let dir = h.join().expect("thread panicked");
             assert!(seen.insert(dir.clone()), "duplicate dir {dir:?}");
-            drop(std::fs::remove_dir_all(&dir));
         }
         assert_eq!(seen.len(), threads);
     }
@@ -256,7 +265,6 @@ mod tests {
                 dir.exists() && dir.is_dir(),
                 "tmp_abs must be created: {dir:?}"
             );
-            drop(std::fs::remove_dir_all(&dir));
         }
         let s = tmp_abs_str("core-tmp-abs-str");
         assert!(
@@ -267,6 +275,5 @@ mod tests {
             Path::new(&s).exists(),
             "tmp_abs_str dir must be created: {s}"
         );
-        drop(std::fs::remove_dir_all(&s));
     }
 }

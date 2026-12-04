@@ -165,9 +165,8 @@ impl TempDir {
     }
 }
 
-/// Put the owner's bits back on a fixture a test left without them, as the
-/// checks of world-writable directories do: `remove_dir_all` cannot empty a
-/// directory it cannot read.
+/// Put the owner's bits back on a fixture a test left unreadable, as the
+/// checks of private files do: `remove_dir_all` cannot empty one it cannot read.
 #[cfg(unix)]
 fn restore_owner_bits(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -312,6 +311,19 @@ mod tests {
             !path.exists(),
             "the default policy deletes even after a panic"
         );
+    }
+
+    /// A fixture a test made unreadable goes the way of any other.
+    #[cfg(unix)]
+    #[test]
+    fn teardown_removes_a_fixture_left_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable = temp_dir_unique("config-unreadable");
+        let path = unreadable.path().to_path_buf();
+        std::fs::write(path.join("left.txt"), b"left").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o333)).unwrap();
+        TempDir::teardown(&path, KeepMode::No, false);
+        assert!(!path.exists(), "an unreadable fixture stayed behind");
     }
 
     #[test]

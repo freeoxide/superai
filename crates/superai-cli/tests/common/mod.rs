@@ -38,7 +38,7 @@ pub(crate) fn temp_dir(family: &str, tag: &str) -> PathBuf {
     {
         panic!("temp dir {} could not be cleared: {e}", dir.display());
     }
-    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
+    std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
     FIXTURES.with_borrow_mut(|fixtures| fixtures.0.push(dir.clone()));
     dir
 }
