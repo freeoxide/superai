@@ -2311,8 +2311,8 @@ mod tests {
         );
     }
 
-    // The receipt/update/uninstall tests below execute `#!/bin/sh` fake
-    // harness binaries, so they run on unix only.
+    // Most of the receipt/update/uninstall tests below execute `#!/bin/sh`
+    // fake harness binaries and are gated to unix; the rest run everywhere.
 
     #[cfg(unix)]
     #[test]

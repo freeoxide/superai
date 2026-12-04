@@ -161,7 +161,14 @@ impl TempDir {
         clear_readonly_recursive(path);
         #[cfg(unix)]
         restore_owner_bits(path);
-        drop(std::fs::remove_dir_all(path));
+        if let Err(e) = std::fs::remove_dir_all(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            announce(&format!(
+                "superai-config: cleanup failed for {}: {e}\n",
+                path.display()
+            ));
+        }
     }
 }
 
@@ -186,13 +193,9 @@ fn restore_owner_bits(path: &Path) {
     }
 }
 
-/// libtest captures `eprintln!` for passing tests, so route the notice to
-/// the real stderr: `SUPERAI_TEST_KEEP` output must stay visible unflagged.
-fn announce_keep(path: &Path) {
-    let message = format!(
-        "superai test util: keeping temp dir {} (SUPERAI_TEST_KEEP)\n",
-        path.display()
-    );
+/// Put a notice on the real stderr: libtest captures what a passing test
+/// prints, and a fixture that stayed behind is not a failed test.
+fn announce(message: &str) {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -203,6 +206,14 @@ fn announce_keep(path: &Path) {
         }
     }
     eprint!("{message}");
+}
+
+/// `SUPERAI_TEST_KEEP` output must stay visible unflagged.
+fn announce_keep(path: &Path) {
+    announce(&format!(
+        "superai test util: keeping temp dir {} (SUPERAI_TEST_KEEP)\n",
+        path.display()
+    ));
 }
 
 impl Drop for TempDir {
