@@ -952,6 +952,75 @@ mod tests {
         drop(std::fs::remove_dir_all(&home));
     }
 
+    /// Set in the child [`also_with_a_named_proxy`] spawns, so the child runs
+    /// the test body instead of spawning again.
+    const NAMED_PROXY_CHILD: &str = "SUPERAI_TEST_NAMED_PROXY_CHILD";
+
+    /// Run the test named `test`, this caller by full name, once more in a
+    /// child whose environment names `proxy`; the process's own stays as it is.
+    fn also_with_a_named_proxy(test: &'static str, proxy: &str) {
+        if std::env::var_os(NAMED_PROXY_CHILD).is_some() {
+            return;
+        }
+        let mut command = std::process::Command::new(
+            std::env::current_exe().unwrap_or_else(|e| panic!("current exe: {e}")),
+        );
+        command.arg("--exact").arg(test).env(NAMED_PROXY_CHILD, "1");
+        // A NO_PROXY naming loopback would excuse the proxy and hide a regression.
+        for name in ["NO_PROXY", "no_proxy"] {
+            command.env_remove(name);
+        }
+        for name in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            command.env(name, proxy);
+        }
+        let child = command
+            .output()
+            .unwrap_or_else(|e| panic!("spawn the named-proxy child: {e}"));
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the named-proxy child failed or ran no test: {}{stdout}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    /// A proxy named in the environment takes neither the import nor the probe off
+    /// the machine: both reach the loopback gateway, and the proxy is never asked.
+    #[test]
+    fn the_import_and_the_probe_ignore_a_named_proxy() {
+        let proxy = MockGateway::start(ok(&model_list(&json!([card("m", ALL, None)]))), 2);
+        also_with_a_named_proxy(
+            "provider_import::tests::the_import_and_the_probe_ignore_a_named_proxy",
+            &proxy.origin,
+        );
+
+        let home = temp_dir_unique("provider-import-named-proxy");
+        let (gateway, imported) = imported(&home, 2);
+        let probe = &imported.provider.health_probes[0];
+        let result = execute_probe(&imported.provider, probe, &HealthConfig::default(), None);
+        assert!(result.base.valid, "{}", result.base.reason);
+        let heads = gateway.heads();
+        assert_eq!(
+            heads.len(),
+            2,
+            "the import or the probe did not reach the gateway: {heads:?}"
+        );
+        drop(std::fs::remove_dir_all(&home));
+
+        let heads = proxy.heads();
+        assert!(
+            heads.is_empty(),
+            "a loopback request went to the proxy: {heads:?}"
+        );
+    }
+
     #[test]
     fn the_local_gateway_probe_refuses_redirects_off_plain_http_loopback() {
         let home = temp_dir_unique("provider-import-probe-redirect-bounds");
