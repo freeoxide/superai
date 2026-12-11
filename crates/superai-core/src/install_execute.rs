@@ -2467,6 +2467,15 @@ mod tests {
         }
     }
 
+    /// Execute opts a sealed probe carries for one injected PATH dir.
+    #[cfg(unix)]
+    fn sealed_probe_opts(path_dir: &Path) -> ExecuteOpts {
+        ExecuteOpts {
+            env: vec![("PATH".to_owned(), path_dir.to_string_lossy().into_owned())],
+            ..ExecuteOpts::default()
+        }
+    }
+
     /// Fake harness executable that answers `--version` with `version`;
     /// returns its path.
     #[cfg(unix)]
@@ -6203,7 +6212,7 @@ mod tests {
             detect_fake.expect(
                 &launcher_str,
                 ["--version"],
-                ExecuteOpts::default(),
+                sealed_probe_opts(&bin_dir),
                 Ok(version_probe_output(ver)),
             );
         };
@@ -6291,7 +6300,7 @@ mod tests {
             detect_fake.expect(
                 &launcher_str,
                 ["--version"],
-                ExecuteOpts::default(),
+                sealed_probe_opts(&bin_dir),
                 Ok(output),
             );
         };
@@ -6403,7 +6412,7 @@ mod tests {
         detect_fake.expect(
             &launcher_str,
             ["--version"],
-            ExecuteOpts::default(),
+            sealed_probe_opts(&bin_dir),
             Ok(version_probe_output("1.2.3")),
         );
         let mut opts = path_only_opts(&bin_dir, &home);
@@ -6422,14 +6431,14 @@ mod tests {
             detect_fake.expect(
                 &launcher_str,
                 ["--version"],
-                ExecuteOpts::default(),
+                sealed_probe_opts(&bin_dir),
                 Ok(version_probe_output(before)),
             );
             if let Some(after_ver) = after {
                 detect_fake.expect(
                     &launcher_str,
                     ["--version"],
-                    ExecuteOpts::default(),
+                    sealed_probe_opts(&bin_dir),
                     Ok(ProcessOutput::new(
                         format!("{after_ver}\n"),
                         String::new(),
@@ -6510,7 +6519,7 @@ mod tests {
         detect_fake.expect(
             &launcher_str,
             ["--version"],
-            ExecuteOpts::default(),
+            sealed_probe_opts(&bin_dir),
             Ok(version_probe_output("1.2.3")),
         );
         let mut opts = path_only_opts(&bin_dir, &home);
@@ -6530,7 +6539,7 @@ mod tests {
         plain_fake.expect(
             plain_bin.to_string_lossy().as_ref(),
             ["--version"],
-            ExecuteOpts::default(),
+            sealed_probe_opts(&plain_dir),
             Ok(version_probe_output("1.2.3")),
         );
         let mut plain_opts = path_only_opts(&plain_dir, &home);
@@ -6570,7 +6579,7 @@ mod tests {
         detect_fake.expect(
             &launcher_str,
             ["--version"],
-            ExecuteOpts::default(),
+            sealed_probe_opts(&bin_dir),
             Ok(version_probe_output("1.2.3")),
         );
         let receipt_plan = plan_update(&harness, &opts, None, false, Some("1.4.0"), &home).unwrap();

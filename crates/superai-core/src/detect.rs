@@ -837,6 +837,7 @@ fn probe_version_for_path(
     let exec_opts = ExecuteOpts {
         timeout: Some(opts.probe_timeout),
         cwd: None,
+        env: probe_path_env(opts),
         output_limit: Some(64 * 1024),
         ..Default::default()
     };
@@ -899,6 +900,7 @@ fn is_executable_file(path: &Path) -> bool {
 fn probe_arch_mismatch(path: &Path, opts: &DetectOptions) -> bool {
     let exec_opts = ExecuteOpts {
         timeout: Some(Duration::from_secs(2)),
+        env: probe_path_env(opts),
         output_limit: Some(8 * 1024),
         ..Default::default()
     };
@@ -953,6 +955,7 @@ fn probe_mise_managed(
 ) -> Option<Vec<Detection>> {
     let exec_opts = ExecuteOpts {
         timeout: Some(Duration::from_secs(2)),
+        env: probe_path_env(opts),
         output_limit: Some(8 * 1024),
         ..Default::default()
     };
@@ -1024,6 +1027,7 @@ fn probe_homebrew(
 ) -> Option<Detection> {
     let exec_opts = ExecuteOpts {
         timeout: Some(opts.probe_timeout),
+        env: probe_path_env(opts),
         output_limit: Some(64 * 1024),
         ..Default::default()
     };
@@ -1091,6 +1095,7 @@ fn probe_npm(
 ) -> Option<Detection> {
     let exec_opts = ExecuteOpts {
         timeout: Some(opts.probe_timeout),
+        env: probe_path_env(opts),
         output_limit: Some(256 * 1024),
         ..Default::default()
     };
@@ -1210,6 +1215,7 @@ fn probe_cargo(
 ) -> Option<Vec<Detection>> {
     let exec_opts = ExecuteOpts {
         timeout: Some(opts.probe_timeout),
+        env: probe_path_env(opts),
         output_limit: Some(256 * 1024),
         ..Default::default()
     };
@@ -1295,9 +1301,23 @@ fn probe_cargo(
     }
 }
 
+fn joined_path_dirs(opts: &DetectOptions) -> String {
+    std::env::join_paths(opts.resolve_path_dirs())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// PATH env sealing bare-name probes to the injected dirs, when injected.
+fn probe_path_env(opts: &DetectOptions) -> Vec<(String, String)> {
+    match &opts.path_dirs {
+        Some(_) => vec![("PATH".to_owned(), joined_path_dirs(opts))],
+        None => Vec::new(),
+    }
+}
+
 /// Exec opts for package-manager probes, scoped to the injected environment.
 fn package_probe_opts(opts: &DetectOptions, home: Option<&Path>) -> ExecuteOpts {
-    let mut env = Vec::new();
+    let mut env = vec![("PATH".to_owned(), joined_path_dirs(opts))];
     if let Some(home) = home {
         env.push(("HOME".to_owned(), home.to_string_lossy().into_owned()));
     }
@@ -1516,6 +1536,7 @@ fn probe_bundle_id(bundle_id: &str, opts: &DetectOptions) -> Option<PathBuf> {
     // `mdfind` returns app paths for the bundle id; absent mdfind means no evidence.
     let exec_opts = ExecuteOpts {
         timeout: Some(opts.probe_timeout),
+        env: probe_path_env(opts),
         output_limit: Some(8 * 1024),
         ..Default::default()
     };
@@ -2830,7 +2851,10 @@ mod tests {
         fake.expect(
             "npm",
             ["list", "-g", "@openai/codex", "--depth=0", "--json"],
-            ExecuteOpts::default(),
+            ExecuteOpts {
+                env: vec![("PATH".to_owned(), String::new())],
+                ..ExecuteOpts::default()
+            },
             Ok(ProcessOutput::new(
                 r#"{"dependencies":{"@openai/codex":{"version":"2.4.0"}}}"#.to_owned(),
                 String::new(),
@@ -2840,7 +2864,10 @@ mod tests {
         .expect(
             "npm",
             ["prefix", "-g"],
-            ExecuteOpts::default(),
+            ExecuteOpts {
+                env: vec![("PATH".to_owned(), String::new())],
+                ..ExecuteOpts::default()
+            },
             Ok(ProcessOutput::new(
                 "/fake/npm-prefix\n".to_owned(),
                 String::new(),
