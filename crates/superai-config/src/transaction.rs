@@ -428,6 +428,17 @@ pub fn stage_temp_file(
     content: &[u8],
     injector: Option<&dyn Injector>,
 ) -> Result<PathBuf> {
+    stage_temp_file_audited(target, content, None, injector).map(|(temp, _)| temp)
+}
+
+/// [`stage_temp_file`], and the warning the staged bytes owe when they hold a
+/// secret and the open descriptor's mode lets other users reach it.
+pub(crate) fn stage_temp_file_audited(
+    target: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+    injector: Option<&dyn Injector>,
+) -> Result<(PathBuf, Option<String>)> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -467,7 +478,7 @@ pub fn stage_temp_file(
     };
     // Permissions land while empty (umask cannot widen them) through the held
     // fd, so a swapped name cannot misdirect the chmod.
-    if let Err(e) = apply_mode(&f, &final_temp, resolve_final_mode(target, None)) {
+    if let Err(e) = apply_mode(&f, &final_temp, resolve_final_mode(target, mode)) {
         remove_temp(&final_temp);
         return Err(e);
     }
@@ -491,8 +502,13 @@ pub fn stage_temp_file(
             return Err(e);
         }
     }
+    let audit = crate::permissions::audit(&f, &final_temp);
     drop(f);
-    Ok(final_temp)
+    let warning = match audit {
+        Ok(audit) => crate::permissions::exposure_warning(&audit, target, content),
+        Err(e) => Some(format!("permissions check skipped: {e}")),
+    };
+    Ok((final_temp, warning))
 }
 
 /// Commit a staged temp over `target`; with `expected`, the target is re-read
@@ -578,13 +594,17 @@ pub fn commit_staged_file(
     Ok(())
 }
 
-/// Report from a single-file commit through the mutation boundary.
+/// Outcome of a single-file commit: previous backup (if any), verified hex
+/// digest on disk, and non-fatal warnings from the boundary.
 #[derive(Debug, Clone)]
 pub struct FileCommitReport {
     /// Backup of the previous contents; `None` for a creation.
     pub backup: Option<BackupEntry>,
     /// Hex digest of the committed bytes (read back and verified on disk).
     pub digest: String,
+    /// Non-fatal warnings the transaction recorded, among them a committed
+    /// file that holds a secret other users can read or write.
+    pub warnings: Vec<String>,
 }
 
 /// Detect a case-insensitive sibling (QAL-09): on such filesystems the write
@@ -622,6 +642,35 @@ pub fn commit_file(
     commit_file_expecting(id, target, content, kind, None)
 }
 
+#[derive(Clone, Copy)]
+struct CommitFileOptions<'a> {
+    expected: Option<&'a Snapshot>,
+    follow_roots: &'a [PathBuf],
+    file_mode: Option<u32>,
+}
+
+/// [`commit_file`] with explicit Unix permission bits applied to the staged fd
+/// before bytes are written and before the rename into place.
+pub fn commit_file_with_mode(
+    id: &str,
+    target: &Path,
+    content: &[u8],
+    kind: DocumentKind,
+    mode: u32,
+) -> Result<FileCommitReport> {
+    commit_file_inner(
+        id,
+        target,
+        content,
+        kind,
+        CommitFileOptions {
+            expected: None,
+            follow_roots: &[],
+            file_mode: Some(mode),
+        },
+    )
+}
+
 /// [`commit_file`] with a caller-supplied conflict token: any foreign change
 /// since that read aborts with `ConcurrentModification`.
 pub fn commit_file_expecting(
@@ -644,6 +693,31 @@ pub fn commit_file_expecting_with_roots(
     expected: Option<&Snapshot>,
     follow_roots: &[PathBuf],
 ) -> Result<FileCommitReport> {
+    commit_file_inner(
+        id,
+        target,
+        content,
+        kind,
+        CommitFileOptions {
+            expected,
+            follow_roots,
+            file_mode: None,
+        },
+    )
+}
+
+fn commit_file_inner(
+    id: &str,
+    target: &Path,
+    content: &[u8],
+    kind: DocumentKind,
+    opts: CommitFileOptions<'_>,
+) -> Result<FileCommitReport> {
+    let CommitFileOptions {
+        expected,
+        follow_roots,
+        file_mode,
+    } = opts;
     // Typed refusal before any staging work.
     if std::fs::symlink_metadata(target).is_ok_and(|m| m.is_dir()) {
         return Err(ConfigError::io(
@@ -676,6 +750,9 @@ pub fn commit_file_expecting_with_roots(
         }],
     )
     .with_symlink_follow_roots(follow_roots.to_vec());
+    if let Some(mode) = file_mode {
+        transaction = transaction.with_file_mode(mode);
+    }
     if let Err(e) = transaction.prepare() {
         cleanup_staged_temps(&transaction.staged_temps);
         return Err(e);
@@ -735,6 +812,7 @@ pub fn commit_file_expecting_with_roots(
     Ok(FileCommitReport {
         backup,
         digest: compute_digest(content),
+        warnings: transaction.warnings().to_vec(),
     })
 }
 
@@ -1172,6 +1250,10 @@ pub struct Transaction {
     journal_completed: Vec<PathBuf>,
     /// Non-fatal path-safety warnings surfaced through the outcome.
     warnings: Vec<String>,
+    /// Explicit Unix mode override applied to staged write descriptors.
+    file_mode: Option<u32>,
+    /// Mode per `Write`, keyed by the step's path; each one wins over `file_mode`.
+    write_modes: HashMap<PathBuf, u32>,
 }
 
 impl Transaction {
@@ -1191,7 +1273,25 @@ impl Transaction {
             journal_state: None,
             journal_completed: Vec::new(),
             warnings: Vec::new(),
+            file_mode: None,
+            write_modes: HashMap::new(),
         }
+    }
+
+    /// Set Unix mode bits on each staged file descriptor before writing bytes.
+    /// A mode given to one `Write` by [`Self::with_write_mode`] wins.
+    #[must_use = "the mode override is only enabled on the returned transaction"]
+    pub fn with_file_mode(mut self, mode: u32) -> Self {
+        self.file_mode = Some(mode);
+        self
+    }
+
+    /// Stage the `Write` of `path` at `mode` instead of the target's own bits,
+    /// so the file lands with its final permissions and the audit sees them.
+    #[must_use = "the mode override is only enabled on the returned transaction"]
+    pub fn with_write_mode(mut self, path: &Path, mode: u32) -> Self {
+        self.write_modes.insert(path.to_path_buf(), mode);
+        self
     }
 
     /// Attach a failure injector observing the production boundaries (QAL-06).
@@ -1452,6 +1552,7 @@ impl Transaction {
         self.validate_plan()?;
         self.sort_steps();
         self.apply_symlink_follow_retargeting()?;
+        self.check_write_modes()?;
         self.write_journal(JournalPhase::Plan)?;
 
         let snapshots = self.snapshot_targets();
@@ -1593,6 +1694,7 @@ impl Transaction {
     fn stage_all_writes(&mut self) -> Result<Vec<(PathBuf, PathBuf)>> {
         let mut staged: Vec<PathBuf> = Vec::new();
         let mut staged_map: Vec<(PathBuf, PathBuf)> = Vec::new(); // (target, temp)
+        let mut warnings: Vec<String> = Vec::new();
         let result = (|| {
             for step in &self.steps {
                 let FileAction::Write {
@@ -1605,7 +1707,8 @@ impl Transaction {
                 };
                 self.inject(Point::ParseStaged)?;
                 validate_bytes_for_kind(content, *kind, path)?;
-                let temp_path = self.stage_write(path, content)?;
+                let (temp_path, warning) = self.stage_write(path, content)?;
+                warnings.extend(warning);
                 staged.push(temp_path.clone());
                 staged_map.push((path.clone(), temp_path));
             }
@@ -1614,6 +1717,7 @@ impl Transaction {
         match result {
             Ok(()) => {
                 self.staged_temps = staged;
+                self.warnings.extend(warnings);
                 Ok(staged_map)
             }
             Err(e) => {
@@ -1627,8 +1731,9 @@ impl Transaction {
         }
     }
 
-    fn stage_write(&self, target: &Path, content: &[u8]) -> Result<PathBuf> {
-        stage_temp_file(target, content, self.injector.as_deref())
+    fn stage_write(&self, target: &Path, content: &[u8]) -> Result<(PathBuf, Option<String>)> {
+        let mode = self.write_modes.get(target).copied().or(self.file_mode);
+        stage_temp_file_audited(target, content, mode, self.injector.as_deref())
     }
 
     /// Retarget `Write` steps on allowed symlinks to their referents (MUT-02)
@@ -1646,9 +1751,30 @@ impl Transaction {
             }
         }
         for (idx, link, referent) in retargets {
+            // The mode follows the step, or the write would land at the target's own bits.
+            if let Some(mode) = self.write_modes.remove(&link) {
+                self.write_modes.insert(referent.clone(), mode);
+            }
             if let Some(FileAction::Write { path, .. }) = self.steps.get_mut(idx) {
                 path.clone_from(&referent);
                 self.symlink_followed.push((link, referent));
+            }
+        }
+        Ok(())
+    }
+
+    /// A mode for a path no `Write` names would never apply: refused, not skipped.
+    fn check_write_modes(&self) -> Result<()> {
+        for path in self.write_modes.keys() {
+            let named = self.steps.iter().any(
+                |step| matches!(step, FileAction::Write { path: target, .. } if target == path),
+            );
+            if !named {
+                return Err(ConfigError::UnsupportedOperation {
+                    path: path.clone(),
+                    selector: "write_mode".to_owned(),
+                    reason: "no Write step names this path".to_owned(),
+                });
             }
         }
         Ok(())
@@ -4420,6 +4546,20 @@ mod tests {
         denied
     }
 
+    /// Whether the chmod actually denies this process (root bypasses).
+    #[cfg(unix)]
+    fn perm_denies_dir_write_probe(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.join("probe-write");
+        let denied = std::fs::File::create(&probe).is_err();
+        if !denied {
+            std::fs::remove_file(&probe).unwrap();
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        denied
+    }
+
     /// What to do with the parent when `ParentSync` fires (rename landed,
     /// right before the parent fsync).
     #[cfg(unix)]
@@ -4670,6 +4810,135 @@ mod tests {
         drop(std::fs::remove_dir_all(&root));
     }
 
+    /// A taken temp name is the only refusal the loop retries; any other
+    /// error from the exclusive create is returned unchanged.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stage_temp_file_surfaces_non_collision_errors_untouched() {
+        let root = tmp_root();
+        // The temp name runs 24 bytes past the target's, and Linux caps a
+        // file name at 255.
+        let over_long = root.join("a".repeat(255));
+        let err = stage_temp_file(&over_long, b"payload", None).unwrap_err();
+        match &err {
+            ConfigError::Io { source, .. } => assert_eq!(
+                source.kind(),
+                std::io::ErrorKind::InvalidFilename,
+                "the refused create must surface, got {err}"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// A write that leaves a secret in a file other users can read is
+    /// reported by the single-file boundary and by a transaction alike. A
+    /// private file, a file without a secret and a fresh file report nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_committed_secret_in_a_readable_file_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_root();
+        let loose = root.join("loose.env");
+        std::fs::write(&loose, b"MODEL=opus\n").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let report = commit_file(
+            "secret-audit",
+            &loose,
+            b"API_KEY=sk-not-a-key\n",
+            DocumentKind::Env,
+        )
+        .unwrap();
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        let warning = &report.warnings[0];
+        assert!(
+            warning.contains(&loose.display().to_string()) && warning.contains("644"),
+            "{warning}"
+        );
+        assert!(!warning.contains("sk-not-a-key"), "{warning}");
+
+        let quiet =
+            commit_file("secret-audit", &loose, b"MODEL=sonnet\n", DocumentKind::Env).unwrap();
+        assert!(quiet.warnings.is_empty(), "{:?}", quiet.warnings);
+
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let private = commit_file(
+            "secret-audit",
+            &loose,
+            b"API_KEY=sk-rotated\n",
+            DocumentKind::Env,
+        )
+        .unwrap();
+        assert!(private.warnings.is_empty(), "{:?}", private.warnings);
+
+        // A file the boundary creates is owner-only, so it is silent too.
+        let fresh = root.join("fresh.env");
+        let report = commit_file(
+            "secret-audit",
+            &fresh,
+            b"API_KEY=sk-fresh\n",
+            DocumentKind::Env,
+        )
+        .unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        let id = OperationId::new("secret-audit-tx").unwrap();
+        let mut txn = Transaction::new(
+            id,
+            vec![FileAction::Write {
+                path: loose.clone(),
+                content: b"API_KEY=sk-again\n".to_vec(),
+                kind: DocumentKind::Env,
+            }],
+        );
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let outcome = txn.execute().unwrap();
+        assert!(outcome.success);
+        let names_it =
+            |warning: &String| warning.contains("loose.env") && warning.contains("read or write");
+        assert!(
+            outcome.diagnostics_redacted.iter().any(names_it),
+            "{:?}",
+            outcome.diagnostics_redacted
+        );
+        assert!(txn.warnings().iter().any(names_it));
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_file_with_mode_stages_private_fd_before_rename() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_root();
+        let target = root.join("secret.env");
+        std::fs::write(&target, b"OLD=1\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (staged, warning) =
+            stage_temp_file_audited(&target, b"API_KEY=sk-staged\n", Some(0o600), None).unwrap();
+        let staged_mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            staged_mode, 0o600,
+            "staged temp must be 0o600 before rename"
+        );
+        assert!(warning.is_none(), "{warning:?}");
+        remove_temp(&staged);
+
+        let report = commit_file_with_mode(
+            "private-env",
+            &target,
+            b"API_KEY=sk-private\n",
+            DocumentKind::Env,
+            0o600,
+        )
+        .unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let final_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(final_mode, 0o600, "committed target must land at 0o600");
+        drop(std::fs::remove_dir_all(&root));
+    }
+
     #[cfg(unix)]
     #[test]
     fn commit_surfaces_parent_open_errors_against_the_parent_path() {
@@ -4837,6 +5106,54 @@ mod tests {
         assert!(
             !staged.exists(),
             "the staged temp is removed after the copy"
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// The copy fallback is only for a rename that crosses devices; any other
+    /// refusal is returned unchanged and the target keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn commit_staged_file_surfaces_a_refused_rename_without_copying() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_root();
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let target = locked.join("cfg.json");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let staged = root.join("staged.tmp");
+        std::fs::write(&staged, b"new").unwrap();
+        let commit = || {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let result = commit_staged_file(&target, &staged, None, None);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            result
+        };
+        if !perm_denies_dir_write_probe(&locked) {
+            // DAC_OVERRIDE (e.g. root): the mode cannot refuse the rename, so
+            // here only the landing can be pinned.
+            commit().expect("a rename nobody refuses lands the staged bytes");
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            drop(std::fs::remove_dir_all(&root));
+            return;
+        }
+        match commit() {
+            Err(ConfigError::Io { path, source }) => {
+                assert_eq!(path, target, "the refusal is reported against the target");
+                assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("expected the refused rename, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"old",
+            "nothing may be copied over the target"
+        );
+        assert_eq!(
+            std::fs::read(&staged).unwrap(),
+            b"new",
+            "the staged file stays where it was"
         );
         drop(std::fs::remove_dir_all(&root));
     }
@@ -5562,5 +5879,69 @@ mod tests {
             "the lexicographically first variant must be reported"
         );
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A mode for a path no `Write` names would never apply: the transaction
+    /// refuses before anything is staged or written.
+    #[test]
+    fn a_write_mode_for_a_path_no_step_names_is_refused() {
+        let root = tmp_root();
+        let target = root.join("notes.txt");
+        let mut transaction = Transaction::new(
+            OperationId::new("op-mode-without-step").unwrap(),
+            vec![FileAction::Write {
+                path: target.clone(),
+                content: b"new".to_vec(),
+                kind: DocumentKind::TextFragment,
+            }],
+        )
+        .with_write_mode(&root.join("other.txt"), 0o600);
+
+        let outcome = transaction.execute().unwrap();
+
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert!(
+            outcome
+                .diagnostics_redacted
+                .iter()
+                .any(|line| line.contains("write_mode")),
+            "{:?}",
+            outcome.diagnostics_redacted
+        );
+        assert!(
+            !target.exists(),
+            "nothing may be written under a refused mode"
+        );
+    }
+
+    /// A mode given for a write that follows a link lands on the referent.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_mode_follows_its_write_to_the_referent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_root();
+        std::fs::create_dir_all(root.join("allowed")).unwrap();
+        let referent = root.join("allowed").join("real.txt");
+        std::fs::write(&referent, b"old").unwrap();
+        std::fs::set_permissions(&referent, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = root.join("note.txt");
+        std::os::unix::fs::symlink(&referent, &link).unwrap();
+
+        let mut transaction = Transaction::new(
+            OperationId::new("op-mode-through-link").unwrap(),
+            vec![FileAction::Write {
+                path: link.clone(),
+                content: b"new".to_vec(),
+                kind: DocumentKind::TextFragment,
+            }],
+        )
+        .with_symlink_follow_roots(vec![root.join("allowed")])
+        .with_write_mode(&link, 0o600);
+
+        let outcome = transaction.execute().unwrap();
+
+        assert!(outcome.success, "{:?}", outcome.diagnostics_redacted);
+        let mode = std::fs::metadata(&referent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the mode stayed behind on the link's path");
     }
 }

@@ -2,7 +2,7 @@
 //! Secret-bearing values go in [`RedactedString`]; it never exposes them.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -426,6 +426,48 @@ pub enum CoreError {
         /// Documented install path (docs URL / marketplace instructions).
         instructions: String,
     },
+
+    /// No package manager can be proven to own a detected binary, so none
+    /// may update or uninstall it (PKG-07/08).
+    #[error(
+        "unknown install method for harness `{harness}` at {}: {reason}; {instructions}",
+        path.as_deref().unwrap_or(Path::new("<no path>")).display()
+    )]
+    InstallProvenanceUnknown {
+        /// Harness identifier.
+        harness: String,
+        /// The detected binary this refusal is about, when one was found.
+        path: Option<PathBuf>,
+        /// Why no install method could be proven.
+        reason: String,
+        /// How to do it by hand instead.
+        instructions: String,
+    },
+
+    /// An install, update or uninstall needs administrator rights. superai
+    /// never elevates and never prompts, so nothing runs.
+    #[error(
+        "elevation required for harness `{harness}` operation `{operation}`: superai never \
+         elevates or prompts; do it by hand, see {instructions}"
+    )]
+    ElevationRequired {
+        /// Harness identifier.
+        harness: String,
+        /// The refused operation: `install`, `update` or `uninstall`.
+        operation: &'static str,
+        /// Where the operation is documented, the catalog entry's `docs`.
+        instructions: String,
+    },
+
+    /// A plan reached an executor as the preview it was built as. Nothing
+    /// runs until the plan is confirmed after the user has seen it.
+    #[error("harness `{harness}` {operation} plan is still a preview: confirm it before executing")]
+    PlanNotConfirmed {
+        /// Harness identifier.
+        harness: String,
+        /// The refused operation: `install`, `update` or `uninstall`.
+        operation: &'static str,
+    },
 }
 
 /// Result alias for core operations.
@@ -626,6 +668,31 @@ mod tests {
             CoreError::ExternalInstallRequired {
                 harness: "warp".to_owned(),
                 instructions: "open https://example.com/docs/install".to_owned(),
+            },
+            CoreError::InstallProvenanceUnknown {
+                harness: "codex-cli".to_owned(),
+                path: Some(PathBuf::from(crate::test_util::tmp_abs_str(
+                    "user/.local/bin/codex",
+                ))),
+                reason: "found by `path` and no install receipt names it".to_owned(),
+                instructions: "update it the way it was installed, see https://example.com"
+                    .to_owned(),
+            },
+            CoreError::InstallProvenanceUnknown {
+                harness: "codex-cli".to_owned(),
+                path: None,
+                reason: "found by `path` and no install receipt names it".to_owned(),
+                instructions: "update it the way it was installed, see https://example.com"
+                    .to_owned(),
+            },
+            CoreError::ElevationRequired {
+                harness: "warp".to_owned(),
+                operation: "install",
+                instructions: "https://example.com/docs/install".to_owned(),
+            },
+            CoreError::PlanNotConfirmed {
+                harness: "warp".to_owned(),
+                operation: "uninstall",
             },
         ];
         for err in variants {

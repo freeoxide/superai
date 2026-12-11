@@ -67,7 +67,7 @@ Transitive participants that warrant standing attention (from `Cargo.lock`,
 | tracing / tracing-core / tracing-attributes | toride-runner | log framework compiled in; no subscriber installed here, so nothing is emitted |
 | which | toride-runner | binary discovery for runner defaults; the bridge supplies explicit argv, so this path is not exercised |
 | camino / serde_yaml / unsafe-libyaml | toride-registry | camino is a UTF-8 path wrapper; serde_yaml is upstream-archived, enters only through first-party toride-registry with no network feature, candidate to drop in a toride-side cleanup |
-| libsqlite3-sys | rusqlite (superai-usage) | ships build.rs and compiles the bundled SQLite C amalgamation; pinned by rusqlite's `bundled` feature, workspace-level decision recorded in the superai-usage section below |
+| libsqlite3-sys | rusqlite (superai-usage) | ships build.rs and compiles the bundled SQLite C amalgamation (0.39.1 bundles SQLite 3.54.1, past RUSTSEC-2026-0459); pinned by rusqlite's `bundled` feature, workspace-level decision recorded in the superai-usage section below |
 | foldhash (Zlib) | rusqlite→sqlite-wasm-rs→rsqlite-vfs→hashbrown, and hashlink→hashbrown | license added to deny.toml allowlist 2026-10-13; OSI-approved permissive (orlp, crates.io `foldhash`, 0.2.0, active), same rationale as option-ext/MPL-2.0 |
 | toride-diagnostic-types / toride-fs / similar | toride-proxy, toride-wireguard | pure-Rust support crates (diagnostic types, fs scaffolding, diff rendering); no build scripts, no networking |
 | base64 (second 0.22 line) | toride-wireguard | version duplicate alongside the graph's other base64; `bans.multiple-versions` is warn-only in deny.toml, tracked here so the duplicate stays deliberate |
@@ -82,7 +82,7 @@ above), plus:
 | superai-core | path (workspace) | L2 layer; `ProviderId` keys the usage registry | in-tree | no | sits between core and cli; consumes ids and adapter declarations, adds no interface types |
 | serde_json | 1.x (preserve_order, raw_value; workspace) | parse harness usage artifacts (USG-03 readers, cost tables) | dtolnay/serde-rs; 1.0.151 in the lock, active | YES (limbs detection) | raw_value used by cost.rs's models.dev table parsing (cost.rs:14); same codec discipline as superai-config |
 | jiff | 0.2.x (serde; workspace) | window resets, cost periods, DST-correct day bucketing (USG-04/05) | BurntSushi; 0.2.38 in the lock, active | no | typed timestamps, zone-aware month-to-date; used by cost.rs and both readers |
-| rusqlite | 0.40.x (bundled; workspace) | opencode v2 history reader (USG-03) | rusqlite org (gwenn); 0.40.2 in the lock, active | YES (libsqlite3-sys, see participants table) | decision: `features = ["bundled"]` pinned at the workspace root (Cargo.toml), so the reader needs no system libsqlite3 and behaves identically on every machine; the trade is the C-amalgamation participant above; foreign dbs open with SQLITE_OPEN_READ_ONLY only (reader/opencode.rs) |
+| rusqlite | 0.41.x (bundled; workspace) | opencode v2 history reader (USG-03) | rusqlite org (gwenn); 0.41.1 in the lock, active | YES (libsqlite3-sys, see participants table) | decision: `features = ["bundled"]` pinned at the workspace root (Cargo.toml), so the reader needs no system libsqlite3 and behaves identically on every machine; the trade is the C-amalgamation participant above; foreign dbs open with SQLITE_OPEN_READ_ONLY only (reader/opencode.rs) |
 | ureq | 3.x (rustls, gzip; default-features off) | llmproxy ledger client and poller transport (USG-08/09) | crates.io `ureq` (algesten); 3.4.0 in the lock, active | no | timeout-capped agents (llmproxy.rs:602, poller.rs:447) with transport errors mapped to typed failures (poller.rs:415); the models.dev pricing fetch rides core's shared client instead (fetch_models_dev_bytes, cost.rs:1029) |
 
 ## superai-cli (L4 — the one binary)
@@ -119,5 +119,7 @@ and toride-wireguard, 0.1, first-party) and superai-usage's landed ureq, at
 the 206-package lock; re-reviewed 2026-10-23 after a drift check caught two
 omissions, superai-config's memchr (landed d5e7044, 2026-10-02) and
 superai-cli's usage-subcommand dependencies (landed 4058227, 2026-10-13);
-rows added, the lockfile still at 206 packages with no new participants.
-Re-verify on every lockfile diff.
+rows added, the lockfile still at 206 packages with no new participants;
+re-reviewed 2026-12-02 for RUSTSEC-2026-0459, bumping rusqlite 0.40.2 to
+0.41.1 and libsqlite3-sys 0.38.2 to 0.39.1, lockfile still at 206 packages
+with no new participant. Re-verify on every lockfile diff.

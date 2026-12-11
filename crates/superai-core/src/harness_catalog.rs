@@ -1968,8 +1968,8 @@ mod tests {
             let is_research_blocked =
                 entry.is_some_and(|e| e.support == AdapterSupport::ResearchBlocked);
             let is_unsupported = entry.is_some_and(|e| e.support == AdapterSupport::Unsupported);
-            // Only strictly enforce ResearchBlocked for concrete adapters (antigravity, openclaw);
-            // generic ResearchBlocked adapters (crush, deepseek) currently return Ok and are allowed.
+            // ResearchBlocked rows outside this list (codegeex, ori, terminus)
+            // accept an instance record.
             let is_concrete_research_blocked = matches!(
                 harness_id.as_str(),
                 crate::adapters::antigravity::HARNESS_ID_STR
@@ -2000,7 +2000,6 @@ mod tests {
                     );
                 }
             } else {
-                // For generic ResearchBlocked (crush, deepseek) allow Ok; for others require Ok.
                 assert!(
                     res.is_ok(),
                     "validate_instance should succeed for matching harness `{harness_id}`: {:?}",

@@ -27,7 +27,9 @@ use crate::install_catalog::{
     CommandTokens, InstallCatalogEntry, InstallMethod, InstallMethodKind,
 };
 use crate::install_execute::{EXEC_TIMEOUT, OUTPUT_LIMIT, minimal_env_vars};
-use crate::process::{ProcessOutput, display_command, scrub_stderr, shell_metachar_in};
+use crate::process::{
+    ProcessOutput, display_command, scrub_stream, sensitive_values, shell_metachar_in,
+};
 
 /// `(spec, output)` pairs retained per bridge so verb callers can recover
 /// the child's real output; backends swallow it inside their sync verbs.
@@ -407,8 +409,17 @@ fn map_plan_error(err: toride_apps::Error, verb: &str) -> CoreError {
     }
 }
 
-/// Map a runner failure from a backend verb. Displays are rebuilt from the
-/// planned argv so toride's `***` placeholder never surfaces.
+/// What a routed child's output is scrubbed against: the planned argv and
+/// the env the forced posture hands it. Nothing when `redact` is off.
+fn scrub_values(args: &[String], redact: bool) -> Vec<String> {
+    if !redact {
+        return Vec::new();
+    }
+    sensitive_values(args, &minimal_env_vars())
+}
+
+/// Map a runner failure from a backend verb. The display is rebuilt from the
+/// planned argv and the stderr scrubbed again, whatever the runner did.
 fn map_runner_error(
     err: RunnerError,
     verb: &str,
@@ -428,11 +439,7 @@ fn map_runner_error(
             kind: format!("{verb}_exit"),
             reason: format!(
                 "{verb} command `{display}` failed with {exit_code:?}: {}",
-                if redact {
-                    "[REDACTED]".to_owned()
-                } else {
-                    stderr.trim().to_owned()
-                }
+                scrub_stream(stderr, &scrub_values(args, redact), redact).trim()
             ),
         },
         RunnerError::CommandTimeout { timeout, .. } => CoreError::BinaryDetection {
@@ -515,10 +522,11 @@ fn map_run_error(
     }
 }
 
-fn to_process_output(output: &CommandOutput, redact: bool) -> ProcessOutput {
+fn to_process_output(output: &CommandOutput, args: &[String], redact: bool) -> ProcessOutput {
+    let values = scrub_values(args, redact);
     ProcessOutput::new(
-        output.stdout.clone(),
-        scrub_stderr(&output.stderr, redact),
+        scrub_stream(output.stdout.clone(), &values, redact),
+        scrub_stream(output.stderr.clone(), &values, redact),
         output.exit_code,
     )
 }
@@ -592,7 +600,7 @@ impl TorideBridge {
                     ),
                 })
             },
-            |output| Ok(to_process_output(&output, redact)),
+            |output| Ok(to_process_output(&output, args, redact)),
         )
     }
 
@@ -621,7 +629,7 @@ impl TorideBridge {
     }
 
     /// Execute a six-kind update recognized from its toride-generated argv
-    /// (the `UpdateCommandRunner` seam hands over plain tokens). `None` when
+    /// (the `ProcessRunner` seam hands over plain tokens). `None` when
     /// the argv is not a routed update shape; the caller runs it natively.
     pub fn update_by_argv(
         &self,
@@ -857,6 +865,7 @@ mod tests {
             version_source: String::new(),
             constraints: PlatformConstraints::default(),
             detect: DetectHints::default(),
+            self_update: None,
             requires_admin: false,
             checksum: None,
             conflicts: Vec::new(),
@@ -1283,8 +1292,10 @@ mod tests {
         assert_eq!(recorded[0].timeout, Some(EXEC_TIMEOUT));
     }
 
+    /// A failed install maps to `install_exit` and under redaction still shows its stderr; the
+    /// scrub is pinned by `a_failed_verb_reason_keeps_its_text_and_loses_the_token`.
     #[test]
-    fn bridge_install_failure_maps_to_install_exit_with_redacted_stderr() {
+    fn bridge_install_failure_maps_to_install_exit_and_keeps_its_stderr() {
         let spy = SpyRunner::default();
         spy.enqueue(CommandOutput::from_stderr("registry unreachable", 1));
         let bridge = TorideBridge::with_runner(Arc::new(spy));
@@ -1303,8 +1314,7 @@ mod tests {
                 assert_eq!(path, PathBuf::from("npm"));
                 assert_eq!(kind, "install_exit");
                 assert!(reason.contains("npm install -g @openai/codex"), "{reason}");
-                assert!(reason.contains("[REDACTED]"), "{reason}");
-                assert!(!reason.contains("registry unreachable"), "{reason}");
+                assert!(reason.contains("registry unreachable"), "{reason}");
             }
             other => panic!("expected install_exit verification, got {other}"),
         }
@@ -1579,10 +1589,121 @@ mod tests {
             CoreError::Verification { kind, reason, .. } => {
                 assert_eq!(kind, "update_exit");
                 assert!(reason.contains("npm update -g @openai/codex"), "{reason}");
-                assert!(reason.contains("[REDACTED]"), "{reason}");
+                assert!(reason.contains("network unreachable"), "{reason}");
             }
             other => panic!("expected update_exit verification, got {other}"),
         }
+    }
+
+    /// The planned argv of the six kinds carries no sensitive flag, so the
+    /// scrub is driven from `map_runner_error` with an argv that does.
+    #[test]
+    fn a_failed_verb_reason_keeps_its_text_and_loses_the_token() {
+        let args = ["--token".to_owned(), "hunter2-secret".to_owned()];
+        let failed = RunnerError::CommandFailed {
+            program: "npm".to_owned(),
+            args: String::new(),
+            exit_code: Some(1),
+            stderr: "auth failed for hunter2-secret".to_owned(),
+        };
+        let mapped = map_runner_error(failed.clone(), "install", "npm", &args, true);
+        let CoreError::Verification { reason, .. } = mapped else {
+            panic!("expected install_exit verification, got {mapped}")
+        };
+        assert!(reason.ends_with("auth failed for [REDACTED]"), "{reason}");
+        assert!(!reason.contains("hunter2-secret"), "{reason}");
+
+        let mapped = map_runner_error(failed, "install", "npm", &args, false);
+        let reason = match mapped {
+            CoreError::Verification { reason, .. } => reason,
+            other => panic!("expected install_exit verification, got {other}"),
+        };
+        assert!(
+            reason.ends_with("auth failed for hunter2-secret"),
+            "without redaction the stderr is raw: {reason}"
+        );
+    }
+
+    #[test]
+    fn captured_output_is_scrubbed_on_both_streams_when_redacted() {
+        let args = ["--token".to_owned(), "hunter2-secret".to_owned()];
+        let output = CommandOutput::new(
+            "issued hunter2-secret".to_owned(),
+            "for hunter2-secret".to_owned(),
+            Some(0),
+        );
+        let out = to_process_output(&output, &args, true);
+        assert_eq!(out.stdout, "issued [REDACTED]");
+        assert_eq!(out.stderr, "for [REDACTED]");
+        assert_eq!(out.exit_code, Some(0));
+
+        let out = to_process_output(&output, &args, false);
+        assert_eq!(out.stdout, "issued hunter2-secret");
+        assert_eq!(out.stderr, "for hunter2-secret");
+    }
+
+    /// No planned argv of the six kinds has a sensitive flag: a token echoed
+    /// from the manager's config is masked by shape, kept with `redact` off.
+    #[test]
+    fn a_token_the_manager_echoes_from_its_config_is_masked_under_redact() {
+        let args = [
+            "install".to_owned(),
+            "-g".to_owned(),
+            "@openai/codex".to_owned(),
+        ];
+        let output = CommandOutput::new(
+            "Looking in indexes: https://user:hunter2-secret@registry.example.com/\n".to_owned(),
+            concat!(
+                "npm error //registry.example.com/:_authToken=npm_hunter2-secret invalid\n",
+                "password = hunter2-secret\n",
+            )
+            .to_owned(),
+            Some(1),
+        );
+
+        let out = to_process_output(&output, &args, true);
+        assert_eq!(
+            out.stdout,
+            "Looking in indexes: https://user:[REDACTED]@registry.example.com/\n"
+        );
+        assert_eq!(
+            out.stderr,
+            concat!(
+                "npm error //registry.example.com/:_authToken=[REDACTED] invalid\n",
+                "password = [REDACTED]\n",
+            )
+        );
+
+        let out = to_process_output(&output, &args, false);
+        assert_eq!(out.stdout, output.stdout);
+        assert_eq!(out.stderr, output.stderr);
+    }
+
+    /// Credentials no argv value names lose only their value in a failed
+    /// verb's reason; with `redact` off the reason carries them raw.
+    #[test]
+    fn a_failed_verb_reason_loses_credentials_known_only_by_shape() {
+        let stderr = "Authorization: token ghp_ABC123xyz\npassword = hunter2-secret\n";
+        let failed = || RunnerError::CommandFailed {
+            program: "npm".to_owned(),
+            args: String::new(),
+            exit_code: Some(1),
+            stderr: stderr.to_owned(),
+        };
+        let mapped = map_runner_error(failed(), "install", "npm", &[], true);
+        let CoreError::Verification { reason, .. } = mapped else {
+            panic!("expected install_exit verification, got {mapped}")
+        };
+        assert!(
+            reason.ends_with("Authorization: token [REDACTED]\npassword = [REDACTED]"),
+            "{reason}"
+        );
+
+        let mapped = map_runner_error(failed(), "install", "npm", &[], false);
+        let CoreError::Verification { reason, .. } = mapped else {
+            panic!("expected install_exit verification, got {mapped}")
+        };
+        assert!(reason.ends_with(stderr.trim_end()), "{reason}");
     }
 
     #[test]

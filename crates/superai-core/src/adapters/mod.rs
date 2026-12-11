@@ -298,12 +298,16 @@ fn reclaim_pipe(
 }
 
 fn run_probe(binary: &Path, args: &[String], budget: Duration) -> Option<String> {
-    let spawned = Command::new(binary)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let spawned = crate::process::spawn_under_pipe_lock(|| {
+        crate::process::retrying_busy(|| {
+            Command::new(binary)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+    });
     let mut child: Child = match spawned {
         Ok(child) => child,
         Err(err) => {
@@ -1099,7 +1103,7 @@ mod decl_tests {
         ("claude-code", ".mcp.json", "mcpServers"),
         ("claude-desktop", "claude_desktop_config.json", "mcpServers"),
         ("claw-code", "settings.json", "mcpServers"),
-        ("cline", "cline_mcp_settings.json", "mcpServers"),
+        ("cline", "settings/cline_mcp_settings.json", "mcpServers"),
         ("coco", "cortex/mcp.json", "mcpServers"),
         ("codex-cli", "config.toml", "mcp_servers"),
         ("command-code", "mcp.json", "mcpServers"),
@@ -1123,12 +1127,12 @@ mod decl_tests {
         ("jcode", "mcp.json", "mcpServers"),
         ("junie-cli", "mcp/mcp.json", "mcpServers"),
         ("kilo-code", "global kilo.jsonc", "mcp"),
-        ("kilocode-cli", "kilo.jsonc", "mcp"),
+        ("kilocode-cli", "config/kilo/kilo.jsonc", "mcp"),
         ("kimi-code-cli", "mcp.json", "mcpServers"),
         ("kiro", "settings/mcp.json", "mcpServers"),
         ("kode", "config.json", "mcpServers"),
         ("legacy-kimi-cli", "mcp.json", "mcpServers"),
-        ("mimo-code", "mimocode.jsonc", "mcp"),
+        ("mimo-code", "config/mimocode.jsonc", "mcp"),
         ("minimax-code", ".mcp.json", "mcpServers"),
         ("mistral-vibe", "config.toml", "mcp_servers"),
         ("muse-code", "settings.json", "mcp_servers"),
@@ -1145,7 +1149,7 @@ mod decl_tests {
         ("warp", ".mcp.json", "mcpServers"),
         ("windsurf", "mcp_config.json", "mcpServers"),
         ("workbuddy", ".mcp.json", "mcpServers"),
-        ("zed-acp", "settings.json", "context_servers"),
+        ("zed-acp", "zed/settings.json", "context_servers"),
         ("zulu-cli", "mcp.json", "mcpServers"),
     ];
 

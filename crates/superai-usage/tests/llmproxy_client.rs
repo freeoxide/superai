@@ -4,6 +4,9 @@
 //! engine, and degradation when the proxy is unreachable. The mock is a
 //! `std::net::TcpListener` on 127.0.0.1; no network beyond loopback.
 
+#[cfg(unix)]
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -736,17 +739,77 @@ mod tests {
         ));
     }
 
+    /// Set in the child [`also_with_a_named_proxy`] spawns, so the child runs
+    /// the test body instead of spawning again.
+    const NAMED_PROXY_CHILD: &str = "SUPERAI_TEST_NAMED_PROXY_CHILD";
+
+    /// Run the test named `test`, this caller by full name, once more in a
+    /// child whose environment names `proxy`; the process's own stays as it is.
+    fn also_with_a_named_proxy(test: &'static str, proxy: &str) {
+        if std::env::var_os(NAMED_PROXY_CHILD).is_some() {
+            return;
+        }
+        let mut command = std::process::Command::new(
+            std::env::current_exe().unwrap_or_else(|e| panic!("current exe: {e}")),
+        );
+        command.arg("--exact").arg(test).env(NAMED_PROXY_CHILD, "1");
+        // A NO_PROXY naming loopback would excuse the proxy and hide a regression.
+        for name in ["NO_PROXY", "no_proxy"] {
+            command.env_remove(name);
+        }
+        for name in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            command.env(name, proxy);
+        }
+        let child = command
+            .output()
+            .unwrap_or_else(|e| panic!("spawn the named-proxy child: {e}"));
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the named-proxy child failed or ran no test: {}{stdout}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    /// A proxy named in the environment is never handed the loopback request,
+    /// the bearer token with it; the ledger on loopback still answers.
+    #[test]
+    fn the_client_ignores_a_named_proxy() {
+        let proxy = MockLedger::start((0..8).map(|_| Reply::Reset).collect());
+        also_with_a_named_proxy("tests::the_client_ignores_a_named_proxy", &proxy.base_url());
+
+        let mock = MockLedger::start(vec![Reply::Respond {
+            status: "200 OK",
+            body: fixture("summary-provider.json"),
+        }]);
+        let client = make_client(&mock.base_url());
+        let summary = client
+            .summary("24h", SummaryGroupBy::Provider)
+            .unwrap_or_else(|e| panic!("fixture summary failed: {e:?}"));
+        assert_eq!(summary.rows.len(), 2);
+        assert_eq!(
+            mock.sent().len(),
+            1,
+            "the ledger on loopback was not reached"
+        );
+        let leaked = proxy.sent();
+        assert!(
+            leaked.is_empty(),
+            "a loopback request went to the proxy: {} request(s)",
+            leaked.len()
+        );
+    }
+
     #[cfg(unix)]
     fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-usage-llmproxy-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir: {e}"));
-        dir
+        crate::common::temp_dir("usage-llmproxy", tag)
     }
 
     #[test]
@@ -848,6 +911,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("event ts: {e:?}")),
                 provider: "anthropic".to_owned(),
                 model: "claude-sonnet-4-5".to_owned(),
+                session_id: None,
                 input_tokens: 1_000_000,
                 output_tokens: 0,
                 cache_read_tokens: None,

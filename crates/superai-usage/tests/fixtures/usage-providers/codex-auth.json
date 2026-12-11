@@ -1,0 +1,9 @@
+{
+  "auth_mode": "chatgpt",
+  "tokens": {
+    "id_token": "codex-id-token-sentinel-fake",
+    "access_token": "codex-access-token-sentinel-fake",
+    "refresh_token": "codex-refresh-token-sentinel-fake",
+    "account_id": "codex-account-id-sentinel-fake"
+  }
+}

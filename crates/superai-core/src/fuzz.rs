@@ -917,9 +917,12 @@ mod tests {
                 probe_system: false,
                 probe_apps: false,
                 probe_timeout: std::time::Duration::from_secs(2),
+                runner: None,
             };
 
-            let result = std::panic::catch_unwind(|| detect_all_for_entry(&entry, &opts));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                detect_all_for_entry(&entry, &opts)
+            }));
             assert!(result.is_ok(), "detect_all_for_entry panicked at {iter}");
             let detections = result.expect("catch ok");
             // At most one hit per PATH dir per executable, plus the

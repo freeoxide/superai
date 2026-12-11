@@ -85,6 +85,7 @@ Non-conflicting settings across all files are preserved. `OPENCODE_CONFIG_DIR` p
         "claude-sonnet-4-5": {
           "name": "Claude Sonnet 4.5",
           "limit": { "context": 200000, "output": 65536 },   // token limits (auto from models.dev for known providers)
+          "modalities": { "input": ["text", "image"], "output": ["text"] },   // each a list of text|audio|image|video|pdf
           "options": { "thinking": { "type": "enabled", "budgetTokens": 16000 } },
           "variants": { "high": { "reasoningEffort": "high" }, "fast": { "disabled": true } }
         }
@@ -290,6 +291,7 @@ Re-verified 2026-10-12. OpenCode now ships two stable lines that install side by
 - Global config stays `$XDG_CONFIG_HOME/opencode/opencode.json(c)` (default `~/.config/opencode/`); file names, JSONC format, and the `$schema` URL are unchanged. `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME` all still root the global paths (source: `packages/util/src/global-roots.ts` at tag v2.0.27).
 - `OPENCODE_CONFIG` (file layered between global and project) and `OPENCODE_CONFIG_CONTENT` (inline, highest) work unchanged (source: `packages/cli/src/server-process.ts` at v2.0.27 wires both into the config service).
 - MCP still lives under `mcp` in `opencode.json`; plugins still auto-load from `.opencode/plugins/` and `~/.config/opencode/plugins/`.
+- A model's `modalities.input` and `modalities.output` still count: v2 reads them as the model's capabilities, beside `tools` (source: `packages/core/src/v1/config/migrate.ts`, `migrateModel`, at tag v2.1.4; the v1 model type with the five literals is `packages/core/src/v1/config/provider.ts` at that tag).
 
 ### What v2 changes
 - **Key renames** ([v2 config](https://opencode.ai/v2/docs/config/), verified against `packages/schema/src/config.ts` at v2.0.27): `provider` → `providers` (per-provider `npm`/`options` → `package`/`settings`; `settings.baseURL` replaces `options.baseURL`; a provider's credential env vars are declared in `env`), `agent` → `agents`, `command` → `commands`, `plugin` → `plugins` (array entries may be `package`+`options` objects; arrays from multiple files merge instead of override), `permission` → `permissions` (a map of tool rules becomes an ordered array of `{action, resource, effect}` rules), `autoupdate` → `update` (`true|false|"notify"` becomes `"auto"|"disable"|"notify"`), `snapshot` → `snapshots`, `attachment.image` → `media`. Dropped: `small_model`, `disabled_providers`, `enabled_providers`, `keybinds`, `theme` (TUI settings move to `cli.json`). New keys: `username`, `skills`, `references`, `websearch`, `warming`, `worktree`, `tool_output`.

@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Row};
 
+use super::identifier;
 use crate::cost::{RecordedUsage, UsageEvent};
 
 /// Resolve the v2 history database per docs/harness-configs/opencode.md: a
@@ -76,6 +77,7 @@ pub enum OpenDbFailure {
 const HISTORY_QUERY: &str = "\
 SELECT
     parsed.time_created,
+    parsed.session_id,
     json_extract(parsed.data, '$.model.providerID') AS provider_id,
     json_extract(parsed.data, '$.model.id') AS model_id,
     json_extract(parsed.data, '$.tokens.input') AS tokens_input,
@@ -177,6 +179,10 @@ fn text_cell<'a>(row: &'a Row<'_>, column: &str) -> Option<&'a str> {
 fn row_event(row: &Row<'_>) -> Option<UsageEvent> {
     let provider = text_cell(row, "provider_id")?.to_owned();
     let model = text_cell(row, "model_id")?.to_owned();
+    let session_id = text_cell(row, "session_id")
+        .map(str::trim)
+        .and_then(identifier)
+        .map(str::to_owned);
     let input_tokens = zero_when_absent(token_cell(row, "tokens_input")?)?;
     let output = zero_when_absent(token_cell(row, "tokens_output")?)?;
     let reasoning = zero_when_absent(token_cell(row, "tokens_reasoning")?)?;
@@ -197,6 +203,7 @@ fn row_event(row: &Row<'_>) -> Option<UsageEvent> {
         timestamp: Timestamp::from_millisecond(created_ms).ok()?,
         provider,
         model,
+        session_id,
         input_tokens,
         output_tokens: output.checked_add(reasoning)?,
         cache_read_tokens,
@@ -325,12 +332,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlinked_database_is_refused_before_open() {
-        let dir = std::env::temp_dir().join(format!(
-            "superai-opencode-symlink-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_util::temp_dir("opencode", "symlink");
         let real = dir.join("real.db");
         std::fs::write(&real, b"sqlite bytes").unwrap();
         let linked = dir.join("opencode.db");

@@ -2947,7 +2947,8 @@ pub struct SkillConfigOutcome {
     pub surface_path: PathBuf,
     /// Human-readable summaries of each applied change.
     pub changes: Vec<String>,
-    /// Non-blocking notes (e.g. all-or-nothing switch semantics).
+    /// Non-blocking notes (all-or-nothing switch semantics, permission
+    /// warnings about the surface file).
     pub notes: Vec<String>,
 }
 
@@ -2998,6 +2999,8 @@ pub fn set_skill_enabled_via_config(
     let current = load_surface_value_for_config(&surface_path, kind)?;
     let mut changes = Vec::new();
     let mut notes = Vec::new();
+    // Every write audits the surface again; the caller gets one line per warning.
+    let mut warnings = Vec::new();
 
     let lookup = |value: &Value, selector: &str| -> Option<Value> {
         let mut node = value;
@@ -3026,14 +3029,14 @@ pub fn set_skill_enabled_via_config(
                     new_list.push(skill_id.as_str().to_owned());
                 }
                 if new_list != names {
-                    apply_config_set(
+                    warnings.extend(apply_config_set(
                         &surface_path,
                         kind,
                         selector,
                         Value::Array(new_list.iter().map(|n| Value::String(n.clone())).collect()),
                         lookup(&current, selector),
                         &decl,
-                    )?;
+                    )?);
                     changes.push(format!(
                         "{selector}: {} `{}`",
                         if enabled { "removed" } else { "added" },
@@ -3045,14 +3048,14 @@ pub fn set_skill_enabled_via_config(
                 let desired = !enabled;
                 let current_value = lookup(&current, selector);
                 if current_value.as_ref() != Some(&Value::Bool(desired)) {
-                    apply_config_set(
+                    warnings.extend(apply_config_set(
                         &surface_path,
                         kind,
                         selector,
                         Value::Bool(desired),
                         current_value,
                         &decl,
-                    )?;
+                    )?);
                     changes.push(format!(
                         "{selector}: {}",
                         if desired {
@@ -3116,14 +3119,14 @@ pub fn set_skill_enabled_via_config(
             }
         };
         if let Some(new_value) = new_value {
-            apply_config_set(
+            warnings.extend(apply_config_set(
                 &surface_path,
                 kind,
                 selector,
                 new_value,
                 current_value,
                 &decl,
-            )?;
+            )?);
             changes.push(format!(
                 "{selector}: {} the registry skills dir",
                 if enabled { "added" } else { "removed" }
@@ -3134,6 +3137,9 @@ pub fn set_skill_enabled_via_config(
     if changes.is_empty() {
         notes.push("already in the requested state; no changes".to_owned());
     }
+    warnings.sort();
+    warnings.dedup();
+    notes.extend(warnings);
     Ok(SkillConfigOutcome {
         surface_path,
         changes,
@@ -3167,6 +3173,8 @@ fn load_surface_value_for_config(
     }
 }
 
+/// Apply one `Set` through the executor and return its warnings, so a loose
+/// file mode on a surface that holds a secret reaches the caller.
 fn apply_config_set(
     path: &Path,
     kind: superai_config::document::DocumentKind,
@@ -3174,7 +3182,7 @@ fn apply_config_set(
     value: Value,
     expected_old: Option<Value>,
     decl: &crate::adapter::SkillConfigDecl,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let parsed =
         superai_config::document::Selector::parse(selector).map_err(|e| CoreError::Validation {
             field: "skill_config_decl".to_owned(),
@@ -3188,8 +3196,8 @@ fn apply_config_set(
         .with_owned_keys(decl.owned_selectors())
         .with_create_parent(true);
     op.expected_old = expected_old.map(Some);
-    superai_config::executor::apply(path, kind, &op).map_err(CoreError::Config)?;
-    Ok(())
+    let outcome = superai_config::executor::apply(path, kind, &op).map_err(CoreError::Config)?;
+    Ok(outcome.warnings)
 }
 
 /// Find consumers of a skill across instance skills dirs: links pointing
@@ -4742,6 +4750,86 @@ mod tests {
         drop(std::fs::remove_dir_all(&root));
         drop(std::fs::remove_dir_all(&cfg_root));
         drop(std::fs::remove_dir_all(&jsonc_root));
+    }
+
+    /// The executor's permission warning reaches the caller: a 0644 surface
+    /// holding a key yields one note naming the file, never the key.
+    #[cfg(unix)]
+    #[test]
+    fn set_skill_enabled_via_config_reports_a_secret_in_a_file_others_can_read() {
+        use crate::adapters::amp::AmpAdapter;
+        use std::os::unix::fs::PermissionsExt;
+        let root = unique_root("cfg-enable-warn-reg");
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).unwrap();
+        let src_parent = unique_root("cfg-enable-warn-src");
+        std::fs::create_dir_all(&src_parent).unwrap();
+        let src = make_skill_dir(&src_parent, "cfg-skill");
+        let mut reg = SkillRegistry::load(&root).unwrap();
+        reg.install_skill(&SkillSource::local_dir(src.to_str().unwrap()), true)
+            .unwrap();
+        let skill_id = SkillId::new("cfg-skill").unwrap();
+
+        let cfg_root = unique_root("cfg-enable-warn-instance");
+        drop(std::fs::remove_dir_all(&cfg_root));
+        std::fs::create_dir_all(&cfg_root).unwrap();
+        let settings = cfg_root.join("settings.json");
+        std::fs::write(
+            &settings,
+            concat!(
+                "{\n  \"amp\": {\"skills\": {\"disableClaudeCodeSkills\": true}},\n",
+                "  \"apiKey\": \"not-a-real-key\"\n}\n"
+            ),
+        )
+        .unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let amp = AmpAdapter::new().unwrap();
+
+        set_mode(0o644);
+        let outcome = set_skill_enabled_via_config(&cfg_root, &reg, &skill_id, &amp, true).unwrap();
+        let audit: Vec<&String> = outcome
+            .notes
+            .iter()
+            .filter(|note| note.contains("holds a secret"))
+            .collect();
+        assert_eq!(
+            audit.len(),
+            1,
+            "one line for two writes: {:?}",
+            outcome.notes
+        );
+        let line = audit[0];
+        assert!(
+            line.contains(&settings.display().to_string()) && line.contains("644"),
+            "{line}"
+        );
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .all(|note| !note.contains("not-a-real-key")),
+            "{:?}",
+            outcome.notes
+        );
+
+        set_mode(0o600);
+        let outcome =
+            set_skill_enabled_via_config(&cfg_root, &reg, &skill_id, &amp, false).unwrap();
+        assert!(!outcome.changes.is_empty());
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .all(|note| !note.contains("holds a secret")),
+            "{:?}",
+            outcome.notes
+        );
+
+        drop(std::fs::remove_dir_all(&root));
+        drop(std::fs::remove_dir_all(&cfg_root));
+        drop(std::fs::remove_dir_all(&src_parent));
     }
 
     #[test]

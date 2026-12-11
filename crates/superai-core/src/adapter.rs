@@ -1015,6 +1015,24 @@ impl fmt::Display for McpDestShape {
     }
 }
 
+/// Shape of the provider entry a harness reads (PRV-03). The owned selectors
+/// cannot always tell: harnesses that own `provider` read different shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderShape {
+    /// `OpenCode` and its forks: a `provider.<id>` map whose entry holds `npm`, `name`, `options`.
+    /// The v2 `providers.<id>` layout (`package`, `settings`) needs a version gate: 1.x drops it.
+    OpenCodeProviderMap,
+    /// Codex CLI: a `model_providers.<id>` table holding `name`, `base_url`, `env_key`,
+    /// `wire_api` and static headers. No `model_catalog_json` file is written: undocumented shape.
+    CodexModelProviders,
+    /// Zed: a `language_models.openai_compatible.<id>` object of `api_url` and
+    /// `available_models`, plus `agent.default_model`.
+    ZedOpenAiCompatible,
+    /// Cline: the flat `apiProvider`, `openAiBaseUrl` and `openAiModelId` keys
+    /// of `providers.json`. No render writes the key beside them.
+    ClineOpenAiCompatible,
+}
+
 /// Where an adapter expects MCP servers to be persisted (EXT-08/09).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpAdapterDecl {
@@ -1424,6 +1442,24 @@ pub trait Adapter: Send + Sync + fmt::Debug {
     /// undeclared, and resolution treats the pair as Unknown, never guessing.
     fn capability_declarations(&self) -> Vec<AdapterCapabilityDecl> {
         Vec::new()
+    }
+
+    /// Provider-entry shape the harness reads (PRV-03). With `None` the owned
+    /// selectors decide alone; a plain `provider` map then refuses to render.
+    fn provider_shape(&self) -> Option<ProviderShape> {
+        None
+    }
+
+    /// Whether the harness documents a `models` map in a provider entry (`name`
+    /// and token limits per model); it counts only beside [`ProviderShape::OpenCodeProviderMap`].
+    fn documents_provider_models(&self) -> bool {
+        false
+    }
+
+    /// Model roles the harness pins through a variable of its own, as `(role, owned selector)`;
+    /// a role may have several. An env-key render writes what a provider assigns.
+    fn model_role_selectors(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
     }
 
     /// MCP adapter declaration, if the harness supports MCP servers (EXT-08).

@@ -1,0 +1,27 @@
+{
+  "plan_type": "plus",
+  "rate_limit": {
+    "allowed": true,
+    "limit_reached": false,
+    "primary_window": {
+      "used_percent": 42.5,
+      "limit_window_seconds": 18000,
+      "reset_at": 1760378400,
+      "reset_after_seconds": 5400
+    },
+    "secondary_window": {
+      "used_percent": 17.25,
+      "limit_window_seconds": 604800,
+      "reset_at": 1760841600,
+      "reset_after_seconds": 432000
+    }
+  },
+  "credits": {
+    "has_credits": false,
+    "unlimited": false,
+    "balance": "0"
+  },
+  "rate_limit_reset_credits": {
+    "available_count": 0
+  }
+}

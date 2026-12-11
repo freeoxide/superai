@@ -462,6 +462,10 @@ impl Adapter for CodexCliAdapter {
         ]
     }
 
+    fn provider_shape(&self) -> Option<crate::adapter::ProviderShape> {
+        Some(crate::adapter::ProviderShape::CodexModelProviders)
+    }
+
     fn mcp_decl(&self) -> Option<crate::adapter::McpAdapterDecl> {
         Some(crate::adapter::McpAdapterDecl::new(
             "config.toml",

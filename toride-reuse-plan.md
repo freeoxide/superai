@@ -2,8 +2,25 @@
 
 Status: implemented in part. The adopt verdicts deferred here were acted on
 in PR #8 (backend execution for the six userland kinds, behind the SecRunner
-bridge); the ports in the build order remain open work. Read this as the
-2026-10-08 analysis snapshot, not the current plan.
+bridge). Of the ports in the build order, three have landed since: the
+permission audit (5e4323f), in-capture output limiting (956f983), and the
+value-level secret scrub for both streams, so those rows and sections
+describe what superai used to do. Read this as the 2026-10-08 analysis
+snapshot, not the current plan.
+
+One verdict outside that order has also been acted on. cfc340a gave the
+update flow a typed outcome, up to date or updated with the versions probed
+around the run, and left the plan as the preview. With it the method of an
+update or an uninstall comes only from provenance: the manager's own listing,
+or else a receipt for the exact binary. The `foreign` flag, the explicit
+allow and the method fallbacks that the sections below describe are gone, so
+those passages read as history too.
+
+73af196 added one update route on top of that. Where the install catalog
+names the vendor's own updater for a harness and the binary sits where the
+vendor's installer puts it, the installed binary updates itself and no
+receipt is written. An uninstall still needs a package manager proven by a
+listing or a receipt.
 
 This report compares superai's crates against toride's to decide which components superai could replace with a toride piece, where it should copy a design instead, and where its own code is the better fit. The repos are /home/axent/fo/superai and /home/axent/fo/toride. Written 2026-10-08. Each section records its own crates.io publish checks from that day.
 

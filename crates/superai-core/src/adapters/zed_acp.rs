@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::adapter::{
     ADAPTER_REVISION, Adapter, ConfigScope, ConfigSurface, DetectionResult, DocumentKind,
-    PathResolver, Platform, ProductStatus, RestartBehavior, SurfaceOwnership, VersionResolution,
-    WrapperPlan,
+    PathResolver, Platform, ProductStatus, ProviderShape, RestartBehavior, SurfaceOwnership,
+    VersionResolution, WrapperPlan,
 };
 use crate::error::CoreError;
 use crate::ids::HarnessId;
@@ -218,6 +218,8 @@ impl Adapter for ZedAcpAdapter {
     fn config_surfaces(&self) -> Vec<ConfigSurface> {
         let mut surfaces = Vec::new();
 
+        // The wrapper sets XDG_CONFIG_HOME to the instance root, and Zed reads
+        // its settings and keymap from `<XDG_CONFIG_HOME>/zed/`.
         let settings_resolver = PathResolver::new(
             Some("~/.config/zed/settings.json"),
             Some("~/.config/zed/settings.json"),
@@ -225,7 +227,7 @@ impl Adapter for ZedAcpAdapter {
             "~/.config/zed/settings.json",
         );
         let mut settings = ConfigSurface::new(
-            "settings.json",
+            "zed/settings.json",
             settings_resolver,
             DocumentKind::Json,
             ConfigScope::User,
@@ -244,7 +246,7 @@ impl Adapter for ZedAcpAdapter {
             "~/.config/zed/keymap.json",
         );
         let mut keymap = ConfigSurface::new(
-            "keymap.json",
+            "zed/keymap.json",
             keymap_resolver,
             DocumentKind::Json,
             ConfigScope::User,
@@ -403,12 +405,16 @@ impl Adapter for ZedAcpAdapter {
 
     fn mcp_decl(&self) -> Option<crate::adapter::McpAdapterDecl> {
         Some(crate::adapter::McpAdapterDecl::new(
-            "settings.json",
+            "zed/settings.json",
             "context_servers",
             DocumentKind::Json,
             ConfigScope::User,
             RestartBehavior::Reload,
         ).with_read_only("context_servers entries use a nested command object schema the canonical renderer does not emit; inspect/diff-only until a per-adapter renderer exists"))
+    }
+
+    fn provider_shape(&self) -> Option<ProviderShape> {
+        Some(ProviderShape::ZedOpenAiCompatible)
     }
 
     fn plugin_absence_reason(&self) -> Option<&'static str> {
@@ -484,9 +490,42 @@ mod tests {
     fn surfaces_include_settings_and_wrappers() {
         let a = adapter();
         let s = a.config_surfaces();
-        assert!(s.iter().any(|x| x.id == "settings.json"));
+        assert!(s.iter().any(|x| x.id == "zed/settings.json"));
         assert!(s.iter().any(|x| x.id == "agent_servers"));
         assert!(s.iter().any(|x| x.kind == DocumentKind::Json));
+    }
+
+    /// The wrapper hands Zed `XDG_CONFIG_HOME=<root>`, and Zed reads its files
+    /// from `<XDG_CONFIG_HOME>/zed/`: each surface and the MCP dest sit there.
+    #[test]
+    fn wrapper_and_surfaces_agree_on_where_zed_reads() {
+        let a = adapter();
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".zed-work"));
+        let xdg = a
+            .plan_wrapper(&inst)
+            .unwrap()
+            .env_vars
+            .into_iter()
+            .find(|(name, _)| name == "XDG_CONFIG_HOME")
+            .map(|(_, value)| std::path::PathBuf::from(value))
+            .unwrap();
+        assert_eq!(xdg, inst.config_root.as_path());
+        let reads = |file: &str| xdg.join("zed").join(file);
+        let root = inst.config_root.as_path();
+        let surfaces = a.config_surfaces();
+        let settings = surfaces
+            .iter()
+            .find(|surface| root.join(&surface.id) == reads("settings.json"))
+            .expect("a surface addresses the settings file Zed reads");
+        assert!(!settings.owned_selectors.is_empty());
+        assert!(
+            surfaces
+                .iter()
+                .any(|surface| root.join(&surface.id) == reads("keymap.json")),
+            "keymap"
+        );
+        let decl = a.mcp_decl().unwrap();
+        assert_eq!(root.join(&decl.dest_file), reads("settings.json"));
     }
 
     #[test]

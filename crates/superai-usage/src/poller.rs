@@ -1,7 +1,8 @@
-//! API-key usage pollers (USG-09, subplan 15) under the PRV-07 probe
+//! API-key and plan-usage pollers (USG-09, subplan 15) under the PRV-07 probe
 //! discipline: every poll is one explicit, bounded, redacted request that
 //! returns; nothing here schedules or repeats itself. Response shapes are
-//! ported from the CodexBar snapshot's provider docs and fetchers.
+//! ported from the CodexBar snapshot's provider docs and fetchers, except
+//! the Codex and Gemini plan shapes, which come from magpie.
 
 use std::fs::File;
 use std::io::Read;
@@ -21,8 +22,8 @@ use crate::window::{LaneReading, RateWindow};
 /// URLs; no variant ever carries a credential or response-body bytes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PollError {
-    /// The request was not sent: bad URL, bad header value, or a refused
-    /// endpoint override.
+    /// The request was not sent: bad URL, bad header value, incomplete
+    /// session file, or a refused endpoint override.
     #[error("invalid poll request: {reason}")]
     Invalid {
         /// What was refused.
@@ -594,14 +595,31 @@ pub fn clinepass_providers_path(
     }
 }
 
-/// Read the Cline session, read-only, from `path`. A missing file and a
-/// malformed or credential-less one both yield `None`; a non-regular file is
-/// refused. Only the `cline` entry's `settings` is consulted, with Cline's
-/// own precedence (`auth.accessToken`, then `apiKey`, then `auth.apiKey`).
-pub fn clinepass_session(
+fn same_regular_file(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if !after.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev() && before.ino() == after.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = before;
+        true
+    }
+}
+
+fn read_session_file(path: &Path, max_bytes: usize) -> Result<Option<String>, PollError> {
+    read_session_file_with_hook(path, max_bytes, || {})
+}
+
+fn read_session_file_with_hook(
     path: &Path,
     max_bytes: usize,
-) -> Result<Option<ClinePassSession>, PollError> {
+    between_stat_and_open: impl FnOnce(),
+) -> Result<Option<String>, PollError> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(None);
     };
@@ -613,15 +631,38 @@ pub fn clinepass_session(
             reason: format!("{} is not a regular file", path.display()),
         });
     }
+    between_stat_and_open();
     let file = File::open(path).map_err(|_source| PollError::Transport { class: "io" })?;
+    let opened = file
+        .metadata()
+        .map_err(|_source| PollError::Transport { class: "io" })?;
+    if !same_regular_file(&meta, &opened) {
+        return Err(PollError::Invalid {
+            reason: format!("{} is not a regular file", path.display()),
+        });
+    }
     let mut text = String::new();
-    let mut capped = file.take((max_bytes + 1) as u64);
+    let mut capped = file.take((max_bytes as u64).saturating_add(1));
     capped
         .read_to_string(&mut text)
         .map_err(|_source| PollError::Transport { class: "io" })?;
     if text.len() > max_bytes {
         return Err(PollError::Oversized { limit: max_bytes });
     }
+    Ok(Some(text))
+}
+
+/// Read the Cline session, read-only, from `path`. A missing file and a
+/// malformed or credential-less one both yield `None`; a non-regular file is
+/// refused. Only the `cline` entry's `settings` is consulted, with Cline's
+/// own precedence (`auth.accessToken`, then `apiKey`, then `auth.apiKey`).
+pub fn clinepass_session(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<ClinePassSession>, PollError> {
+    let Some(text) = read_session_file(path, max_bytes)? else {
+        return Ok(None);
+    };
     Ok(parse_clinepass_session(&text))
 }
 
@@ -706,6 +747,261 @@ pub fn poll_clinepass(
 ) -> Result<ProviderUsageSnapshot, PollError> {
     let body = dispatch(&PollRequest::get(endpoint, bearer(secret)?), limits)?;
     parse_clinepass_limits(&body)
+}
+
+/// Access token and account id read from Codex's `auth.json`, kept inside
+/// [`PollSecret`] so no rendering reveals them.
+#[derive(Debug, Clone)]
+pub struct CodexPlanSession {
+    access: PollSecret,
+    account: PollSecret,
+}
+
+/// Read the Codex sign-in, read-only, from `path`. Missing, unparsable,
+/// `auth_mode == "apikey"`, or token-less files yield `Ok(None)`; a
+/// non-regular file or an access token without `tokens.account_id` is refused.
+pub fn codex_session(path: &Path, max_bytes: usize) -> Result<Option<CodexPlanSession>, PollError> {
+    let Some(text) = read_session_file(path, max_bytes)? else {
+        return Ok(None);
+    };
+    parse_codex_session(&text)
+}
+
+fn parse_codex_session(text: &str) -> Result<Option<CodexPlanSession>, PollError> {
+    let Ok(root) = parse_json(text) else {
+        return Ok(None);
+    };
+    if !root.is_object() || text_field(&root, "auth_mode") == Some("apikey") {
+        return Ok(None);
+    }
+    let Some(tokens) = obj_field(&root, "tokens") else {
+        return Ok(None);
+    };
+    let Some(access) = text_field(tokens, "access_token") else {
+        return Ok(None);
+    };
+    let Some(account) = text_field(tokens, "account_id") else {
+        return Err(PollError::Invalid {
+            reason: "codex auth.json has an access token without tokens.account_id".to_owned(),
+        });
+    };
+    Ok(Some(CodexPlanSession {
+        access: PollSecret::new(access),
+        account: PollSecret::new(account),
+    }))
+}
+
+fn codex_window(raw: Option<&Value>) -> Result<LaneReading, PollError> {
+    let Some(window) = raw.filter(|value| !value.is_null()) else {
+        return Ok(LaneReading::Unavailable);
+    };
+    if !window.is_object() {
+        return Err(parse_err("codex rate window must be an object"));
+    }
+    let percent = number_field(window, "used_percent")
+        .ok_or_else(|| parse_err("used_percent must be a finite number"))?;
+    let window_minutes = match window.get("limit_window_seconds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => {
+            let Some(secs) = number.as_i64() else {
+                return Err(parse_err("limit_window_seconds must be an integer"));
+            };
+            if secs > 0 {
+                let mins = u32::try_from(secs / 60)
+                    .map_err(|_error| parse_err("limit_window_seconds is out of range"))?;
+                Some(mins)
+            } else {
+                None
+            }
+        }
+        Some(_) => return Err(parse_err("limit_window_seconds must be an integer or null")),
+    };
+    let resets_at = match window.get("reset_at") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(0) => None,
+            Some(secs) if secs > 0 => Some(
+                Timestamp::from_second(secs)
+                    .map_err(|_error| parse_err("reset_at is outside the timestamp range"))?,
+            ),
+            _ => return Err(parse_err("reset_at must be a non-negative integer")),
+        },
+        Some(_) => return Err(parse_err("reset_at must be an integer or null")),
+    };
+    let reset_description = match window.get("reset_after_seconds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => {
+            let Some(secs) = number.as_i64() else {
+                return Err(parse_err("reset_after_seconds must be an integer"));
+            };
+            (secs > 0).then(|| format!("resets in {secs}s"))
+        }
+        Some(_) => return Err(parse_err("reset_after_seconds must be an integer or null")),
+    };
+    Ok(lane(percent, window_minutes, resets_at, reset_description))
+}
+
+/// Parse the `/backend-api/wham/usage` response: `rate_limit.primary_window`
+/// and `rate_limit.secondary_window` fill the primary and secondary lanes with
+/// raw `used_percent`, and `tertiary` stays unavailable. An absent or null
+/// `rate_limit` yields an all-unavailable snapshot, matching magpie.
+pub fn parse_codex_usage(body: &str) -> Result<ProviderUsageSnapshot, PollError> {
+    let root = root_object(body)?;
+    let mut snapshot = ProviderUsageSnapshot::empty("codex");
+    let rate_limit = match root.get("rate_limit") {
+        None | Some(Value::Null) => return Ok(snapshot),
+        Some(value) if value.is_object() => value,
+        Some(_) => return Err(parse_err("rate_limit must be an object or null")),
+    };
+    snapshot.primary = codex_window(rate_limit.get("primary_window"))?;
+    snapshot.secondary = codex_window(rate_limit.get("secondary_window"))?;
+    Ok(snapshot)
+}
+
+/// Poll `endpoint` (the documented
+/// `https://chatgpt.com/backend-api/wham/usage` URL) with the access token
+/// and account id from [`codex_session`].
+pub fn poll_codex_plan(
+    endpoint: &str,
+    session: &CodexPlanSession,
+    limits: &PollLimits,
+) -> Result<ProviderUsageSnapshot, PollError> {
+    let mut headers = bearer(&session.access)?;
+    headers.push(("chatgpt-account-id", session.account.expose().to_owned()));
+    let body = dispatch(&PollRequest::get(endpoint, headers), limits)?;
+    parse_codex_usage(&body)
+}
+
+/// Gemini CLI sign-in file path: `$GEMINI_CLI_HOME/.gemini/oauth_creds.json`
+/// when `GEMINI_CLI_HOME` is set and non-blank, else `~/.gemini/oauth_creds.json`.
+pub fn gemini_creds_path(gemini_cli_home: Option<&str>, home: &Path) -> PathBuf {
+    let base = match gemini_cli_home.map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => home.to_path_buf(),
+    };
+    base.join(".gemini").join("oauth_creds.json")
+}
+
+/// Access token and optional Google Cloud project id read from Gemini CLI's
+/// `oauth_creds.json`, kept inside [`PollSecret`] so no rendering reveals the
+/// token.
+#[derive(Debug, Clone)]
+pub struct GeminiPlanSession {
+    access: PollSecret,
+    project: Option<String>,
+}
+
+/// Read the Gemini CLI sign-in, read-only, from `path`. Missing, unparsable,
+/// or token-less files yield `Ok(None)`; a non-regular or oversized file is
+/// refused. Refresh tokens are ignored and never leave the file.
+pub fn gemini_session(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<GeminiPlanSession>, PollError> {
+    let Some(text) = read_session_file(path, max_bytes)? else {
+        return Ok(None);
+    };
+    Ok(parse_gemini_session(&text))
+}
+
+fn parse_gemini_session(text: &str) -> Option<GeminiPlanSession> {
+    let root = parse_json(text).ok()?;
+    if !root.is_object() {
+        return None;
+    }
+    let access = text_field(&root, "access_token")?;
+    let project = text_field(&root, "project").map(str::to_owned);
+    Some(GeminiPlanSession {
+        access: PollSecret::new(access),
+        project,
+    })
+}
+
+/// Parse the `v1internal:retrieveUserQuota` response: deduplicated non-vertex
+/// `buckets` with a `remainingFraction` fill `extras` (sorted by `modelId`),
+/// and the highest-used bucket fills `primary`; `secondary` and `tertiary`
+/// stay unavailable.
+pub fn parse_gemini_quota(body: &str) -> Result<ProviderUsageSnapshot, PollError> {
+    let root = root_object(body)?;
+    let buckets = root
+        .get("buckets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| parse_err("buckets must be an array"))?;
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut parsed: Vec<(String, f64, Option<Timestamp>)> = Vec::new();
+    for raw in buckets {
+        if !raw.is_object() {
+            return Err(parse_err("quota bucket must be an object"));
+        }
+        let model_id = match raw.get("modelId") {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(id)) => {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                trimmed
+            }
+            Some(_) => return Err(parse_err("bucket modelId must be a string")),
+        };
+        if model_id.ends_with("_vertex") || seen.contains(model_id) {
+            continue;
+        }
+        let remaining = match raw.get("remainingFraction") {
+            None | Some(Value::Null) => continue,
+            Some(_) => number_field(raw, "remainingFraction")
+                .ok_or_else(|| parse_err("remainingFraction must be a finite number"))?,
+        };
+        let resets_at = match raw.get("resetTime") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.trim().is_empty() => None,
+            Some(Value::String(text)) => Some(reset_instant(text)?),
+            Some(_) => return Err(parse_err("resetTime must be a timestamp or null")),
+        };
+        seen.insert(model_id.to_owned());
+        parsed.push((model_id.to_owned(), (1.0 - remaining) * 100.0, resets_at));
+    }
+    parsed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut snapshot = ProviderUsageSnapshot::empty("gemini");
+    let mut peak: Option<(f64, Option<Timestamp>)> = None;
+    for (model_id, used, resets_at) in parsed {
+        if peak.is_none_or(|(best, _)| used > best) {
+            peak = Some((used, resets_at));
+        }
+        snapshot.extras.push(NamedLane {
+            id: model_id.clone(),
+            title: model_id,
+            reading: lane(used, None, resets_at, None),
+        });
+    }
+    if let Some((used, resets_at)) = peak {
+        snapshot.primary = lane(used, None, resets_at, None);
+    }
+    Ok(snapshot)
+}
+
+/// Poll `endpoint` (the documented
+/// `https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` URL)
+/// with the access token from [`gemini_session`] and an optional Google Cloud
+/// project id override (falling back to any project recorded in the session).
+pub fn poll_gemini_plan(
+    endpoint: &str,
+    session: &GeminiPlanSession,
+    project: Option<&str>,
+    limits: &PollLimits,
+) -> Result<ProviderUsageSnapshot, PollError> {
+    let mut headers = bearer(&session.access)?;
+    headers.push(("Content-Type", "application/json".to_owned()));
+    let effective_project = project
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or(session.project.as_deref());
+    let payload = match effective_project {
+        Some(id) => serde_json::json!({ "project": id }).to_string(),
+        None => "{}".to_owned(),
+    };
+    let body = dispatch(&PollRequest::post(endpoint, headers, payload), limits)?;
+    parse_gemini_quota(&body)
 }
 
 /// Parse the `/user/balance` response: per-currency `balance_infos`; USD is
@@ -1542,5 +1838,48 @@ mod tests {
             );
         }
         assert!(format!("{secret:?}").contains("[REDACTED]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_regular_file_rejects_swapped_inodes_and_directories() {
+        let dir = crate::test_util::temp_dir("poller", "inode");
+        let first = dir.join("first.json");
+        let second = dir.join("second.json");
+        std::fs::write(&first, b"{}").unwrap();
+        std::fs::write(&second, b"{}").unwrap();
+
+        let first_meta = std::fs::symlink_metadata(&first).unwrap();
+        let first_open = File::open(&first).unwrap().metadata().unwrap();
+        let second_open = File::open(&second).unwrap().metadata().unwrap();
+        let dir_meta = std::fs::metadata(&dir).unwrap();
+
+        assert!(same_regular_file(&first_meta, &first_open));
+        assert!(
+            !same_regular_file(&first_meta, &second_open),
+            "a swapped file with a different inode must fail the post-open identity check"
+        );
+        assert!(!same_regular_file(&first_meta, &dir_meta));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_session_file_refuses_a_symlink_swapped_between_stat_and_open() {
+        let dir = crate::test_util::temp_dir("poller", "toctou");
+        let target = dir.join("auth.json");
+        let decoy = dir.join("secret.json");
+        std::fs::write(&target, b"{\"ok\":true}").unwrap();
+        std::fs::write(&decoy, b"{\"secret\":true}").unwrap();
+
+        let result = read_session_file_with_hook(&target, 1024, || {
+            std::fs::remove_file(&target).unwrap();
+            std::os::unix::fs::symlink(&decoy, &target).unwrap();
+        });
+        assert!(
+            matches!(result, Err(PollError::Invalid { .. })),
+            "swapped symlink between stat and open must be refused, got {result:?}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

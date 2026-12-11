@@ -339,7 +339,7 @@ pub(crate) fn atomic_write_expecting(
                 #[cfg(windows)]
                 windows_clear_readonly(path);
                 rename_attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10 * rename_attempts));
+                std::thread::sleep(rename_retry_delay(rename_attempts));
             }
             Err(e) => {
                 remove_temp(&temp_path);
@@ -363,6 +363,10 @@ pub(crate) fn atomic_write_expecting(
     }
 
     Ok(())
+}
+
+fn rename_retry_delay(attempt: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(10 * attempt)
 }
 
 #[cfg(test)]
@@ -1192,5 +1196,15 @@ mod tests {
         }
         set_dir_mode(&parent, 0o755);
         drop(std::fs::remove_dir_all(&parent));
+    }
+
+    /// Each wait grows in step with its attempt: the third is three times the
+    /// first. Read off the schedule, since a slow runner blurs timed waits.
+    #[test]
+    fn rename_retry_delay_grows_with_each_attempt() {
+        use std::time::Duration;
+        let first = rename_retry_delay(1);
+        assert_eq!(first, Duration::from_millis(10));
+        assert_eq!(rename_retry_delay(3), first * 3);
     }
 }

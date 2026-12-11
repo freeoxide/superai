@@ -1,8 +1,9 @@
 # Claude Code transcripts (usage source)
 
-Verified 2026-10-13 against this repo's reader
+Reader verified 2026-10-13 against this repo's reader
 (`crates/superai-usage/src/reader/jsonl.rs`, `scan_claude_transcripts`) and its
-fixtures (`crates/superai-usage/tests/fixtures/claude/`). The porting origin is
+fixtures (`crates/superai-usage/tests/fixtures/claude/`); session-id and
+pricing notes updated 2026-12-02. The porting origin is
 CodexBar's `ClaudeConfigPaths.costProjectsRoots` scanner; this repo's code is
 the authority. Harness background: [../harness-configs/claude-code.md](../harness-configs/claude-code.md).
 
@@ -36,9 +37,11 @@ the top level unless noted:
   `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`.
   An absent counter reads as 0; a present-but-unreadable one spoils the whole
   payload into the skipped count.
-- Dedup key: `message.id` plus `requestId` when present, else `sessionId`,
-  checked per source in order line then `message`, each source trying
-  `sessionId`, `session_id`, then `metadata.sessionId`.
+- Session id and dedup key: the reader resolves a session id per source in
+  order line then `message`, trying `sessionId`, `session_id`, and
+  `metadata.sessionId` (up to 1024 bytes), and attaches it to every usage
+  event. The dedup key pairs `message.id` with `requestId` when present,
+  otherwise with that session id.
 
 Streaming chunks repeat cumulative usage per message; per dedup key the
 reader keeps the most complete row, so a copied transcript under two roots
@@ -79,11 +82,20 @@ merged with any loadable models.dev cache under
 `$HOME/.cache/superai/...`). Units are USD per 1M tokens, input, output,
 cache-read, and cache-write each priced where the catalog prices them. These
 are estimates, never a bill. Unpriced model ids surface as `missing_pricing`;
-skipped lines and unreadable artifacts make every total a floor. No
-long-context threshold tier is priced: the dossier records one upstream
-(CostUsagePricing.swift:763-794), but neither the bundled table nor the
-models.dev catalog publishes threshold rates, so such events estimate at the
-base rate until a rate source exists.
+skipped lines and unreadable artifacts make every total a floor.
+Context-length tiers from models.dev apply when a request's prompt tokens
+(input, cache-read, and cache-write combined) strictly exceed a tier's
+threshold, pricing the whole request at the highest matching tier and using
+the base rate for any omitted token class. Every tier rate follows the same
+six-decimal exact-scale rule as base rates, so a model with an over-precise
+tier rate is skipped and surfaces as `missing_pricing`. Model-id lookups check
+exact keys first, then normalize within the same provider by lowercasing,
+stripping any vendor prefix, folding version separators (`.` or `p` between
+digits) and whitespace/underscores into `-`, and stripping trailing `YYYYMMDD`
+or `YYMMDD` snapshot dates so dated ids like `claude-sonnet-4-5-20250929` match
+`claude-sonnet-4-5`. If multiple catalog keys normalize to the same id with
+different rates, the lookup returns unpriced rather than guessing. No peak-hour
+pricing is applied.
 
 ## Upstream links
 

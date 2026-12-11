@@ -482,19 +482,12 @@ mod tests {
 
     use super::*;
     use crate::abuse;
+    use crate::test_util::temp_dir_unique;
     use crate::vps::plan::{DeployRequest, IngressMode, ProviderToml, TunnelKind, plan_deploy};
     use crate::vps::remote::{Fault, FixtureHost, FixtureRemote, HostKeyPolicy as Policy};
     use crate::vps::render::{
         REMOTE_ENV_PATH, REMOTE_NGINX_SITE_PATH, REMOTE_SERVER_CONF_PATH, REMOTE_WG_CONF_PATH,
     };
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("superai-vps-exec-{tag}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn tls_request(dir: &Path, secret_env: &str) -> DeployRequest {
         let binary = dir.join("llmproxy");
@@ -529,7 +522,7 @@ mod tests {
 
     #[test]
     fn full_deploy_commits_every_step_and_starts_the_service() {
-        let dir = temp_dir("full");
+        let dir = temp_dir_unique("vps-exec-full");
         let remote = FixtureRemote::new("root@203.0.113.10");
         let plan = plan_deploy(&tls_request(&dir, &sentinel_env()), &remote).unwrap();
         let journal = execute_deploy(&plan, &remote).unwrap();
@@ -555,7 +548,7 @@ mod tests {
 
     #[test]
     fn journal_and_previews_never_carry_the_secret() {
-        let dir = temp_dir("secret");
+        let dir = temp_dir_unique("vps-exec-secret");
         let remote = FixtureRemote::new("root@host");
         let plan = plan_deploy(&tls_request(&dir, &sentinel_env()), &remote).unwrap();
         abuse::assert_no_sentinel_in_debug(&plan, "deploy plan");
@@ -575,7 +568,7 @@ mod tests {
 
     #[test]
     fn foreign_unit_and_site_are_backed_up_before_overwrite() {
-        let dir = temp_dir("foreign-exec");
+        let dir = temp_dir_unique("vps-exec-foreign-exec");
         let remote = FixtureRemote::new("root@host");
         remote.insert_file(
             REMOTE_UNIT_PATH,
@@ -614,7 +607,7 @@ mod tests {
 
     #[test]
     fn mid_sequence_failure_rolls_back_created_files_and_restores_backups() {
-        let dir = temp_dir("rollback");
+        let dir = temp_dir_unique("vps-exec-rollback");
         let remote = FixtureRemote::new("root@host");
         let foreign_unit = b"[Unit]\nDescription=foreign-unit\n";
         remote.insert_file(REMOTE_UNIT_PATH, foreign_unit, 0o644);
@@ -649,7 +642,7 @@ mod tests {
 
     #[test]
     fn a_failed_redeploy_leaves_a_pre_existing_service_running() {
-        let dir = temp_dir("redeploy-rollback");
+        let dir = temp_dir_unique("vps-exec-redeploy-rollback");
         let remote = FixtureRemote::new("root@host");
         let first = plan_deploy(&tls_request(&dir, &sentinel_env()), &remote).unwrap();
         execute_deploy(&first, &remote).unwrap();
@@ -731,7 +724,7 @@ mod tests {
 
     #[test]
     fn a_foreign_enabled_link_is_backed_up_and_rollback_restores_it() {
-        let dir = temp_dir("link-rollback");
+        let dir = temp_dir_unique("vps-exec-link-rollback");
         let remote = FixtureRemote::new("root@host");
         remote.insert_file(
             "/etc/nginx/sites-enabled/llmproxy.conf",
@@ -759,7 +752,7 @@ mod tests {
 
     #[test]
     fn tunnel_deploy_binds_the_proxy_to_the_wireguard_interface_with_auth() {
-        let dir = temp_dir("tunnel-complete");
+        let dir = temp_dir_unique("vps-exec-tunnel-complete");
         let remote = FixtureRemote::new("root@host");
         let plan = plan_deploy(&wg_request(&dir), &remote).unwrap();
         assert!(plan.steps.iter().any(|step| matches!(
@@ -798,7 +791,7 @@ mod tests {
 
     #[test]
     fn tls_deploy_configures_client_keys_behind_the_public_site() {
-        let dir = temp_dir("tls-auth");
+        let dir = temp_dir_unique("vps-exec-tls-auth");
         let remote = FixtureRemote::new("root@host");
         let plan = plan_deploy(&tls_request(&dir, &sentinel_env()), &remote).unwrap();
         execute_deploy(&plan, &remote).unwrap();
@@ -813,7 +806,7 @@ mod tests {
 
     #[test]
     fn a_missing_env_key_is_named_without_its_value() {
-        let dir = temp_dir("env-keys");
+        let dir = temp_dir_unique("vps-exec-env-keys");
         let mut request = tls_request(&dir, &sentinel_env());
         let partial = dir.join("partial.env");
         std::fs::write(
@@ -834,7 +827,7 @@ mod tests {
 
     #[test]
     fn blocked_preflight_refuses_execution_typed() {
-        let dir = temp_dir("blocked");
+        let dir = temp_dir_unique("vps-exec-blocked");
         let remote = FixtureRemote::new("root@host");
         remote.set_host(FixtureHost {
             systemd_version: None,
@@ -852,7 +845,7 @@ mod tests {
 
     #[test]
     fn upgrade_replaces_the_binary_and_restarts_on_a_managed_host() {
-        let dir = temp_dir("upgrade");
+        let dir = temp_dir_unique("vps-exec-upgrade");
         let remote = FixtureRemote::new("root@host");
         let plan = plan_deploy(&tls_request(&dir, &sentinel_env()), &remote).unwrap();
         execute_deploy(&plan, &remote).unwrap();
@@ -888,7 +881,7 @@ mod tests {
 
     #[test]
     fn upgrade_refuses_unmanaged_hosts_and_rolls_back_a_failed_restart() {
-        let dir = temp_dir("upgrade-refuse");
+        let dir = temp_dir_unique("vps-exec-upgrade-refuse");
         let remote = FixtureRemote::new("root@host");
         let request = UpgradeRequest {
             host: "root@203.0.113.10".to_owned(),
@@ -954,7 +947,7 @@ mod tests {
 
     #[test]
     fn wireguard_tunnel_deploy_committed_and_rolls_back_secretly() {
-        let dir = temp_dir("wg");
+        let dir = temp_dir_unique("vps-exec-wg");
         let request = wg_request(&dir);
         let remote = FixtureRemote::new("root@host");
         let plan = plan_deploy(&request, &remote).unwrap();
@@ -976,7 +969,7 @@ mod tests {
 
     #[test]
     fn rollback_removes_a_unit_the_failed_run_itself_created() {
-        let dir = temp_dir("unit-rollback");
+        let dir = temp_dir_unique("vps-exec-unit-rollback");
         let remote = FixtureRemote::new("root@host");
         let plan = plan_deploy(&tls_request(&dir, &sentinel_env()), &remote).unwrap();
         let reloads_before = remote.reload_count();
@@ -995,7 +988,7 @@ mod tests {
 
     #[test]
     fn redeploy_diff_of_a_secret_file_never_shows_either_value() {
-        let dir = temp_dir("secret-diff");
+        let dir = temp_dir_unique("vps-exec-secret-diff");
         let remote = FixtureRemote::new("root@host");
         let first = plan_deploy(&tls_request(&dir, &sentinel_env()), &remote).unwrap();
         execute_deploy(&first, &remote).unwrap();
@@ -1037,7 +1030,7 @@ LLMPROXY_CLIENT_KEY_SECRET=client-secret
 
     #[test]
     fn provider_placeholders_are_interpolated_on_the_host_not_in_plan() {
-        let dir = temp_dir("interpolate");
+        let dir = temp_dir_unique("vps-exec-interpolate");
         let mut request = tls_request(&dir, &sentinel_env());
         request.providers = vec![ProviderToml {
             name: "anthropic".to_owned(),
@@ -1092,7 +1085,7 @@ LLMPROXY_CLIENT_KEY_SECRET=client-secret
 
     #[test]
     fn tls_plans_enable_the_site_and_preflight_the_ingress_tools() {
-        let dir = temp_dir("tls-tools");
+        let dir = temp_dir_unique("vps-exec-tls-tools");
         let remote = FixtureRemote::new("root@host");
         let plan = plan_deploy(&tls_request(&dir, &sentinel_env()), &remote).unwrap();
         for name in ["ingress-nginx", "ingress-certbot", "ingress-openssl"] {

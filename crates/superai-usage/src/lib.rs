@@ -8,7 +8,7 @@ pub mod abuse;
 pub mod cost;
 /// llmproxy `/usage` ledger client (USG-08, subplan 15).
 pub mod llmproxy;
-/// API-key usage pollers (USG-09, subplan 15).
+/// API-key and plan-usage pollers (USG-09, subplan 15).
 pub mod poller;
 /// Local usage-artifact readers (USG-03).
 pub mod reader;
@@ -18,5 +18,7 @@ pub mod registry;
 pub mod window;
 
 mod error;
+#[cfg(test)]
+mod test_util;
 
 pub use error::{Result, UsageError};

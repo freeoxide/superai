@@ -19,7 +19,8 @@ pub struct OperationOutcome {
     pub changed: bool,
     /// Redacted edit summary; never secret-shaped values.
     pub redacted_summary: String,
-    /// Codec warnings (e.g. DOC-10 reformatting notes).
+    /// Codec warnings (DOC-10 reformatting notes) and loose-mode warnings;
+    /// never file contents.
     pub warnings: Vec<String>,
 }
 
@@ -75,15 +76,18 @@ fn render_slot(op: &Operation, value: Option<&Value>) -> String {
     }
 }
 
+/// The parts of a key selector as the engine addresses them: split on dots,
+/// each part trimmed, empty parts dropped.
+pub fn key_parts(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split('.')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+}
+
 /// Canonical addressed form: dotted for `Key`/`TomlTable`, typed otherwise.
 fn selector_address(selector: &Selector) -> String {
     match selector {
-        Selector::Key(k) => k
-            .split('.')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("."),
+        Selector::Key(k) => key_parts(k).collect::<Vec<_>>().join("."),
         Selector::TomlTable(parts) => parts.join("."),
         other => other.to_typed_string(),
     }
@@ -250,12 +254,7 @@ fn key_target(selector: &Selector, path: &Path, op: &Operation) -> Result<(Vec<S
             ));
         }
     };
-    let segments: Vec<String> = raw
-        .split('.')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let segments: Vec<String> = key_parts(raw).map(str::to_owned).collect();
     let Some(leaf) = segments.last().cloned() else {
         return Err(ConfigError::unsupported_operation(
             path,
@@ -805,9 +804,10 @@ fn summarize(op: &Operation, before: Option<&Value>, after: &Value) -> String {
 }
 
 /// Apply `op` through the codec for `kind`: fresh read, policy enforcement,
-/// write back only on a semantic change. Opaque documents are refused.
+/// write back only on a semantic change. Opaque documents are refused. A
+/// write that leaves a secret where other users can reach it warns.
 pub fn apply(path: &Path, kind: DocumentKind, op: &Operation) -> Result<OperationOutcome> {
-    match kind {
+    let outcome = match kind {
         DocumentKind::StrictJson => apply_json_family(path, op, JsonFamily::Strict),
         DocumentKind::JsonC => apply_json_family(path, op, JsonFamily::JsonC),
         DocumentKind::Yaml => apply_json_family(path, op, JsonFamily::Yaml),
@@ -819,7 +819,8 @@ pub fn apply(path: &Path, kind: DocumentKind, op: &Operation) -> Result<Operatio
             op.selector().to_typed_string(),
             "opaque documents are read-only".to_owned(),
         )),
-    }
+    }?;
+    Ok(outcome)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -860,11 +861,12 @@ fn apply_json_family(path: &Path, op: &Operation, family: JsonFamily) -> Result<
     };
     let mut outcome = apply_to_value(path, &mut value, op)?;
     if outcome.changed {
-        match family {
-            JsonFamily::Strict => crate::json::store_value(path, &value)?,
-            JsonFamily::JsonC => crate::jsonc::store_value(path, &value)?,
-            JsonFamily::Yaml => crate::yaml::store_value(path, &value)?,
-        }
+        let report = match family {
+            JsonFamily::Strict => crate::json::store_value(path, &value),
+            JsonFamily::JsonC => crate::jsonc::store_value(path, &value),
+            JsonFamily::Yaml => crate::yaml::store_value(path, &value),
+        }?;
+        outcome.warnings.extend(report.warnings);
         let note = match family {
             JsonFamily::Strict => crate::json::formatting_change_warning(&old_text),
             JsonFamily::JsonC => crate::jsonc::formatting_change_warning(&old_text),
@@ -1061,7 +1063,9 @@ fn apply_toml(path: &Path, op: &Operation) -> Result<OperationOutcome> {
     toml_apply_mutation(path, op, &mut doc)?;
 
     let old_text = read_text_or_empty(path)?;
-    crate::toml_file::store(path, &doc)?;
+    outcome
+        .warnings
+        .extend(crate::toml_file::store(path, &doc)?.warnings);
     if let Some(note) = crate::toml_file::formatting_change_warning(&old_text) {
         outcome.warnings.push(note.to_owned());
     }
@@ -1191,7 +1195,14 @@ fn apply_env(path: &Path, op: &Operation) -> Result<OperationOutcome> {
         outcome.changed = false;
         return Ok(outcome);
     }
-    crate::env_file::commit_delta(path, fresh, &new_vars)?;
+    // The map changed above, so a write always follows here.
+    let Some(report) = crate::env_file::commit_delta(path, fresh, &new_vars)? else {
+        return Err(ConfigError::verification(
+            path,
+            "env edit changed the map but wrote nothing".to_owned(),
+        ));
+    };
+    outcome.warnings.extend(report.warnings);
     Ok(outcome)
 }
 
@@ -1299,7 +1310,7 @@ fn apply_text_fragment(path: &Path, op: &Operation) -> Result<OperationOutcome> 
         });
     }
 
-    crate::raw_editor::commit_with_snapshot_and_base(
+    let report = crate::raw_editor::commit_with_snapshot_and_base(
         path,
         new_text.as_bytes(),
         Some(&snap),
@@ -1314,7 +1325,7 @@ fn apply_text_fragment(path: &Path, op: &Operation) -> Result<OperationOutcome> 
                 .flatten()
                 .as_deref(),
         ),
-        warnings: Vec::new(),
+        warnings: report.warnings,
     })
 }
 
@@ -1986,6 +1997,123 @@ mod tests {
         let siblings = std::fs::read_dir(dir).unwrap().flatten().count();
         assert_eq!(siblings, 1, "a no-op must not leave a backup sibling");
         drop(std::fs::remove_file(&path));
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_apply_warns_when_a_secret_lands_where_others_can_reach_it() {
+        let (_dir, path) = scratch("apply-env-mode", ".env");
+        std::fs::write(&path, "MODEL=opus\n").unwrap();
+        let write_key = |value: &str| {
+            set_op("key:API_KEY", json!(value)).with_owned_keys(vec!["API_KEY".into()])
+        };
+
+        set_mode(&path, 0o644);
+        let first = "sk-live-sentinel-not-a-key";
+        let outcome = apply(&path, DocumentKind::Env, &write_key(first)).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        let warning = &outcome.warnings[0];
+        assert!(warning.contains(&path.display().to_string()), "{warning}");
+        assert!(
+            warning.contains("read") && warning.contains("644"),
+            "{warning}"
+        );
+        assert!(!warning.contains(first), "{warning}");
+
+        set_mode(&path, 0o600);
+        let outcome = apply(&path, DocumentKind::Env, &write_key("sk-rotated-one")).unwrap();
+        assert!(outcome.changed, "a rotated key must change the file");
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+
+        set_mode(&path, 0o666);
+        let outcome = apply(&path, DocumentKind::Env, &write_key("sk-rotated-two")).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        let warning = &outcome.warnings[0];
+        assert!(
+            warning.contains("read or write") && warning.contains("666"),
+            "{warning}"
+        );
+
+        // An edit that changes nothing is not a write, so it stays silent.
+        let outcome = apply(&path, DocumentKind::Env, &write_key("sk-rotated-two")).unwrap();
+        assert!(!outcome.changed);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_apply_stays_silent_on_a_loose_file_that_holds_no_secret() {
+        let (_dir, path) = scratch("apply-env-open", ".env");
+        std::fs::write(&path, "MODEL=opus\n").unwrap();
+        set_mode(&path, 0o666);
+
+        let op = set_op("key:MODEL", json!("sonnet")).with_owned_keys(vec!["MODEL".into()]);
+        let outcome = apply(&path, DocumentKind::Env, &op).unwrap();
+        assert!(outcome.changed);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    }
+
+    /// Every codec hands back the boundary's report: a write that leaves a
+    /// secret in a file other users can read warns by path and mode, in JSON,
+    /// JSONC, TOML and the whole-file env rewrite alike. A file the write
+    /// creates is owner-only, so YAML, which only ever creates, is silent.
+    #[cfg(unix)]
+    #[test]
+    fn file_apply_reports_a_readable_secret_through_every_codec() {
+        const KEY: &str = "sk-sentinel-9f2a-not-a-key";
+        let json = format!("{{\"api_key\":\"{KEY}\",\"model\":\"a\"}}").into_bytes();
+        let toml = format!("api_key = \"{KEY}\"\nmodel = \"a\"\n").into_bytes();
+        let cases: [(&str, &[u8], &str, Value); 5] = [
+            ("json", &json, "key:model", json!("b")),
+            ("jsonc", &json, "key:model", json!("b")),
+            ("toml", &toml, "key:model", json!("b")),
+            ("env", b"", "key:API_KEY", json!(KEY)),
+            ("yaml", b"", "key:model", json!("b")),
+        ];
+        for (ext, initial, selector, value) in cases {
+            let (_dir, path) = scratch("apply-codec-audit", &format!(".{ext}"));
+            let creates = ext == "yaml";
+            if !creates {
+                std::fs::write(&path, initial).unwrap();
+                set_mode(&path, 0o644);
+            }
+            let owned = selector.trim_start_matches("key:").to_owned();
+            let outcome = apply(
+                &path,
+                DocumentKind::from_path(&path),
+                &set_op(selector, value).with_owned_keys(vec![owned]),
+            )
+            .unwrap_or_else(|e| panic!("{ext}: {e}"));
+            assert!(outcome.changed, "{ext}");
+            let shown = format!("{:?}", outcome.warnings);
+            if creates {
+                assert!(outcome.warnings.is_empty(), "{ext}: {shown}");
+                continue;
+            }
+            // A codec may add its own formatting note; one warning is the audit's.
+            let mut audit = outcome
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("holds a secret"));
+            let warning = audit.next().unwrap_or_else(|| panic!("{ext}: {shown}"));
+            assert!(audit.next().is_none(), "{ext}: {shown}");
+            assert!(
+                warning.contains(&path.display().to_string())
+                    && warning.contains("read")
+                    && warning.contains("644")
+                    && !warning.contains(KEY),
+                "{ext}: {warning}"
+            );
+            drop(std::fs::remove_file(&path));
+        }
     }
 
     #[test]

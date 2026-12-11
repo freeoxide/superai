@@ -202,26 +202,30 @@ fn yaml_text(path: &Path, value: impl serde::Serialize) -> Result<String> {
     Ok(text)
 }
 
-fn commit_yaml(path: &Path, text: &str) -> Result<()> {
+fn commit_yaml(path: &Path, text: &str) -> Result<crate::transaction::FileCommitReport> {
     crate::transaction::commit_file(
         "yaml-store",
         path,
         text.as_bytes(),
         crate::document::DocumentKind::Yaml,
-    )?;
-    Ok(())
+    )
 }
 
 /// Write normalized YAML; every changing write to an existing file is
 /// refused with `LossyWrite` before any disk mutation (DOC-06).
-pub fn store(path: &Path, config: &Map<String, Value>) -> Result<()> {
+pub fn store(
+    path: &Path,
+    config: &Map<String, Value>,
+) -> Result<crate::transaction::FileCommitReport> {
     ensure_lossless_write(path)?;
     let text = yaml_text(path, config)?;
     commit_yaml(path, &text)
 }
 
-/// [`store`] for any root; same gate and boundary.
-pub fn store_value(path: &Path, value: &Value) -> Result<()> {
+/// [`store`] for any root, returning the boundary's
+/// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
+/// and warnings); same gate.
+pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::FileCommitReport> {
     ensure_lossless_write(path)?;
     let text = yaml_text(path, value)?;
     commit_yaml(path, &text)
@@ -229,7 +233,7 @@ pub fn store_value(path: &Path, value: &Value) -> Result<()> {
 
 /// Read fresh, apply `edit`, write back only if changed; changing edits on
 /// existing files are refused, missing files are created.
-pub fn edit<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Map<String, Value>),
 {
@@ -237,13 +241,13 @@ where
     let original = config.clone();
     edit(&mut config);
     if config == original {
-        return Ok(());
+        return Ok(None);
     }
-    store(path, &config)
+    store(path, &config).map(Some)
 }
 
 /// [`edit`] over [`Value`]; no-ops stay byte-identical, changes refused.
-pub fn edit_value<F>(path: &Path, edit: F) -> Result<()>
+pub fn edit_value<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCommitReport>>
 where
     F: FnOnce(&mut Value),
 {
@@ -251,9 +255,9 @@ where
     let original = value.clone();
     edit(&mut value);
     if value == original {
-        return Ok(());
+        return Ok(None);
     }
-    store_value(path, &value)
+    store_value(path, &value).map(Some)
 }
 
 #[cfg(test)]
@@ -726,5 +730,52 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let map = load(&path).unwrap();
         assert_eq!(map["a"], Value::Number(1.into()));
+    }
+
+    /// An existing target is always refused, so `store`, `edit` and
+    /// `edit_value` only ever create a 0600 file, with no backup and no warning.
+    #[cfg(unix)]
+    #[test]
+    fn writes_to_a_created_file_report_no_exposure_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, path) = scratch("created.yaml");
+        drop(std::fs::remove_file(&path));
+        let key = Value::String("sk-yaml-never-leak".into());
+        let created_private = |report: &crate::transaction::FileCommitReport| {
+            assert!(
+                report.backup.is_none(),
+                "a created file has no previous contents"
+            );
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "a key a new file holds stays private");
+            assert_eq!(
+                report.digest,
+                crate::atomic::compute_digest(&std::fs::read(&path).unwrap())
+            );
+        };
+
+        let mut map = Map::new();
+        map.insert("api_key".into(), key.clone());
+        created_private(&store(&path, &map).unwrap());
+
+        drop(std::fs::remove_file(&path));
+        let edited = edit(&path, |m| {
+            m.insert("api_key".into(), key.clone());
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        created_private(&edited);
+
+        drop(std::fs::remove_file(&path));
+        let edited_value = edit_value(&path, |v| {
+            if let Value::Object(m) = v {
+                m.insert("api_key".into(), key);
+            }
+        })
+        .unwrap()
+        .expect("a changing edit reports its write");
+        created_private(&edited_value);
     }
 }

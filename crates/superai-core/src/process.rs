@@ -26,12 +26,18 @@ pub(crate) fn contains_shell_metachars(value: &str) -> bool {
     shell_metachar_in(value).is_some()
 }
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::{PipeReader, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::error::CoreError;
+use crate::error::{CoreError, RedactedString};
 
 /// Maximum combined stdout+stderr captured per command (1 MiB).
 pub const MAX_OUTPUT_BYTES: usize = 1_048_576;
@@ -44,6 +50,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 // lifetime never extends a probe past its budget.
 const REAP_GRACE: Duration = Duration::from_millis(500);
 
+// One read from a child's stream; crossing the cap overshoots by at most
+// two of these, one per stream.
+const READ_CHUNK: usize = 8 * 1024;
+
 /// Flags whose following value is redacted; long-form only, since short
 /// flags like `-p` alias to non-secret meanings across tools.
 pub const REDACT_FLAGS: &[&str] = &[
@@ -51,16 +61,45 @@ pub const REDACT_FLAGS: &[&str] = &[
     "--passwd",
     "--token",
     "--access-token",
+    "--api-token",
+    "--auth-token",
+    "--refresh-token",
     "--api-key",
     "--apikey",
     "--secret",
+    "--client-secret",
     "--key",
     "--private-key",
     "--ssh-key",
     "--passphrase",
     "--password-command",
     "--email",
+    "--otp",
 ];
+
+// Fragments matched against the upper-cased name of an env var whose value
+// is then scrubbed like a flag value.
+const REDACT_ENV_KEYS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "APIKEY",
+    "PRIVATE_KEY",
+    "PASSPHRASE",
+    "PASSCOMMAND",
+    "AUTH",
+    "BEARER",
+    "GH_",
+    "CREDENTIAL",
+    "ACCESS_KEY",
+    "ACCESSKEY",
+];
+
+// A shorter value would take ordinary words out of the output far more
+// often than it hides a secret.
+const MIN_SCRUB_LEN: usize = 3;
 
 /// Captured output of a completed command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,9 +146,11 @@ pub struct ExecuteOpts {
     pub env_remove: Vec<String>,
     /// Start the child from an empty environment instead of the inherited one.
     pub clear_env: bool,
-    /// Combined byte cap on captured stdout+stderr.
+    /// Combined byte cap on captured stdout+stderr; a child that crosses it
+    /// is killed.
     pub output_limit: Option<usize>,
-    /// Whether to redact sensitive args in error messages.
+    /// Redact sensitive flag values, secret-named `env` entries and echoed
+    /// credentials in error messages and output; inherited variables add none.
     pub redact: bool,
 }
 
@@ -179,20 +220,330 @@ pub fn display_command(executable: &str, args: &[String], redact: bool) -> Strin
     out
 }
 
-/// Scrub secret-bearing stderr, best-effort: any redact-flag keyword seen
-/// in the field replaces the whole field with `[REDACTED]`.
-pub fn scrub_stderr(stderr: &str, redact: bool) -> String {
-    if redact {
-        let lower = stderr.to_ascii_lowercase();
-        for flag in REDACT_FLAGS {
-            if lower.contains(flag.trim_start_matches('-')) {
-                return "[REDACTED]".to_owned();
+/// The flag values `redact_args` masks in `args` plus secret-named `env`
+/// values, blank and too-short ones left out, longest first.
+pub(crate) fn sensitive_values(args: &[String], env: &[(String, String)]) -> Vec<String> {
+    let mut found: Vec<&str> = Vec::new();
+    let mut takes_value = false;
+    for arg in args {
+        if takes_value {
+            found.push(arg);
+            takes_value = false;
+            continue;
+        }
+        let inline = REDACT_FLAGS.iter().find_map(|flag| {
+            arg.strip_prefix(*flag)
+                .and_then(|rest| rest.strip_prefix('='))
+        });
+        match inline {
+            // `--flag=` leaves the value to the next argument.
+            Some("") => takes_value = true,
+            Some(value) => found.push(value),
+            None => takes_value = REDACT_FLAGS.contains(&arg.as_str()),
+        }
+    }
+    for (name, value) in env {
+        let upper = name.to_uppercase();
+        if REDACT_ENV_KEYS.iter().any(|key| upper.contains(key)) {
+            found.push(value);
+        }
+    }
+    found.retain(|value| value.len() >= MIN_SCRUB_LEN && !value.trim().is_empty());
+    found.sort_unstable();
+    found.dedup();
+    found.sort_by_key(|value| Reverse(value.len()));
+    found.iter().map(|&value| value.to_owned()).collect()
+}
+
+/// Replace every `values` entry in `text` with the redaction placeholder.
+pub(crate) fn scrub(mut text: String, values: &[String]) -> String {
+    for value in values {
+        if text.contains(value.as_str()) {
+            text = text.replace(value.as_str(), RedactedString::placeholder());
+        }
+    }
+    text
+}
+
+/// Key fragments whose `=` or `:` value in child output is masked under
+/// `redact`: what a manager echoes from its config. A key is matched with
+/// its `-` and `_` gone, so the fragments carry none.
+const ECHOED_KEY_FRAGMENTS: &[&str] = &[
+    "PASSWORD",
+    "PASSWD",
+    "TOKEN",
+    "SECRET",
+    "APIKEY",
+    "AUTH",
+    "PASSPHRASE",
+    "PRIVATEKEY",
+    "ACCESSKEY",
+    "CREDENTIAL",
+    "OTP",
+];
+
+/// `Authorization` and secrets that can hold spaces: their unquoted value
+/// runs to the end of the line after `=`, as after `:` for secret-named keys.
+const LINE_VALUE_KEYS: &[&str] = &[
+    "AUTHORIZATION",
+    "PASSWD",
+    "PASSWORD",
+    "PASSPHRASE",
+    "SECRET",
+];
+
+/// Scheme words kept in front of the credential in an echoed value.
+const ECHOED_SCHEMES: &[&str] = &[
+    "apikey",
+    "basic",
+    "bearer",
+    "dpop",
+    "negotiate",
+    "oauth",
+    "token",
+];
+
+/// Bound the key back-scan so a long line full of `:` or `=` stays linear.
+const MAX_ECHOED_KEY_LEN: usize = 128;
+
+fn token_end(bytes: &[u8], start: usize) -> usize {
+    bytes
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .position(|b| b.is_ascii_whitespace() || b"\"',;".contains(b))
+        .map_or(bytes.len(), |at| start + at)
+}
+
+fn is_space_or_quote(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == b'"' || byte == b'\''
+}
+
+/// The value from `at`, past whitespace and at most one opening quote: to
+/// the closing quote when quoted, else to a delimiter or the line end.
+fn value_span(bytes: &[u8], mut at: usize, to_line_end: bool) -> Option<(usize, usize)> {
+    let line_end = bytes.trim_ascii_end().len();
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let quote = match bytes.get(at) {
+        Some(&quote @ (b'"' | b'\'')) => {
+            at += 1;
+            Some(quote)
+        }
+        _ => None,
+    };
+    if at >= line_end && quote.is_none() {
+        return None;
+    }
+    let end = match quote {
+        Some(quote) => (at..line_end)
+            .find(|&i| bytes.get(i) == Some(&quote) && bytes.get(i.wrapping_sub(1)) != Some(&b'\\'))
+            .unwrap_or(line_end),
+        None if to_line_end => line_end,
+        None => token_end(bytes, at),
+    };
+    Some((at, end))
+}
+
+fn position_from(bytes: &[u8], from: usize, wanted: impl Fn(u8) -> bool) -> Option<usize> {
+    bytes
+        .get(from..)
+        .unwrap_or_default()
+        .iter()
+        .position(|b| wanted(*b))
+        .map(|at| from + at)
+}
+
+/// The password of the next URL userinfo, `scheme://user:pass@`, from `from`.
+fn url_password(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut at = from;
+    while let Some(colon) = position_from(bytes, at, |b| b == b':') {
+        at = colon + 1;
+        if bytes.get(at..at + 2) != Some(b"//") {
+            continue;
+        }
+        let authority = at + 2;
+        let end = position_from(bytes, authority, |b| {
+            matches!(b, b'/' | b'?' | b'#') || is_space_or_quote(b)
+        })
+        .unwrap_or(bytes.len());
+        let Some(auth) = bytes.get(authority..end) else {
+            at = end;
+            continue;
+        };
+        let Some(host_rel) = auth.iter().rposition(|&b| b == b'@') else {
+            at = end;
+            continue;
+        };
+        if let Some(sep_rel) = auth
+            .get(..host_rel)
+            .and_then(|userinfo| userinfo.iter().position(|&b| b == b':'))
+        {
+            let start = authority + sep_rel + 1;
+            let host = authority + host_rel;
+            if start < host {
+                return Some((start, host));
             }
         }
-        stderr.to_owned()
-    } else {
-        stderr.to_owned()
+        at = end;
     }
+    None
+}
+
+/// The token after the next `Bearer` or `Basic` from `from`.
+fn scheme_token(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    (from..bytes.len()).find_map(|at| {
+        let rest = bytes.get(at..)?;
+        let word = [b"bearer".as_slice(), b"basic".as_slice()]
+            .into_iter()
+            .find(|word| {
+                rest.get(..word.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(word))
+            })?;
+        let standalone = at == 0 || !bytes.get(at - 1).is_some_and(u8::is_ascii_alphanumeric);
+        let after = at + word.len();
+        if !standalone || !matches!(bytes.get(after), Some(b' ' | b'\t')) {
+            return None;
+        }
+        value_span(bytes, after, false)
+    })
+}
+
+/// The key with its `-` and `_` gone. Stripped once per key: matched from
+/// every byte of the raw key, a fragment would rescan it for each start.
+fn bare_key(key: &[u8]) -> Vec<u8> {
+    key.iter()
+        .copied()
+        .filter(|&b| !matches!(b, b'-' | b'_'))
+        .collect()
+}
+
+/// `fragment` occurs in the key [`bare_key`] gives, ASCII-case-insensitively.
+fn key_holds(key: &[u8], fragment: &[u8]) -> bool {
+    fragment.len() <= key.len()
+        && key
+            .windows(fragment.len())
+            .any(|window| window.eq_ignore_ascii_case(fragment))
+}
+
+/// The key before the `=` or `:` at `sep`, past a closing quote and
+/// horizontal whitespace; `None` when no key precedes.
+fn key_before(bytes: &[u8], sep: usize) -> Option<&[u8]> {
+    let mut end = sep;
+    let mut closed = false;
+    while let Some(&b) = bytes.get(end.wrapping_sub(1)) {
+        let is_quote = matches!(b, b'"' | b'\'');
+        if !(matches!(b, b' ' | b'\t') || (is_quote && !closed)) {
+            break;
+        }
+        closed |= is_quote;
+        end -= 1;
+    }
+    let floor = end.saturating_sub(MAX_ECHOED_KEY_LEN);
+    let start = (floor..end)
+        .rev()
+        .take_while(|&i| {
+            bytes
+                .get(i)
+                .is_some_and(|b| !is_space_or_quote(*b) && !b",{([:=;})]&?".contains(b))
+        })
+        .last()?;
+    bytes.get(start..end)
+}
+
+/// The value after the next secret-named `key=value` or `key: value` from
+/// `from`, past a scheme word in front, which stays.
+fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    (from..bytes.len()).find_map(|sep| {
+        let Some(&separator @ (b'=' | b':')) = bytes.get(sep) else {
+            return None;
+        };
+        let key = bare_key(key_before(bytes, sep)?);
+        if !ECHOED_KEY_FRAGMENTS
+            .iter()
+            .any(|fragment| key_holds(&key, fragment.as_bytes()))
+        {
+            return None;
+        }
+        let to_line_end = separator == b':'
+            || LINE_VALUE_KEYS
+                .iter()
+                .any(|fragment| key_holds(&key, fragment.as_bytes()));
+        let (start, end) = value_span(bytes, sep + 1, to_line_end)?;
+        let quoted = bytes
+            .get(sep + 1..start)
+            .is_some_and(|skipped| skipped.iter().any(|&b| matches!(b, b'"' | b'\'')));
+        let word_end = token_end(bytes, start);
+        let is_scheme = !quoted
+            && ECHOED_SCHEMES.iter().any(|scheme| {
+                bytes
+                    .get(start..word_end)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(scheme.as_bytes()))
+            });
+        if !is_scheme {
+            return Some((start, end));
+        }
+        value_span(bytes, word_end, to_line_end)
+    })
+}
+
+/// Replace every span `find` admits with the placeholder, scanning on after
+/// each; a span under [`MIN_SCRUB_LEN`] bytes stays.
+fn mask_spans(line: &str, find: impl Fn(&[u8], usize) -> Option<(usize, usize)>) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let (mut copied, mut next) = (0, 0);
+    while let Some((start, end)) = find(bytes, next) {
+        let span = line.get(start..end).unwrap_or_default();
+        if span != RedactedString::placeholder() && end.saturating_sub(start) >= MIN_SCRUB_LEN {
+            out.push_str(line.get(copied..start).unwrap_or_default());
+            out.push_str(RedactedString::placeholder());
+            copied = end;
+        }
+        next = end;
+    }
+    out.push_str(line.get(copied..).unwrap_or_default());
+    out
+}
+
+/// Mask the credentials a child echoes from its own files, which no argv or
+/// env value names: a URL password, a `Bearer` or `Basic` token, a secret-named value.
+pub(crate) fn scrub_echoed(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| {
+            let line = mask_spans(line, url_password);
+            let line = mask_spans(&line, scheme_token);
+            mask_spans(&line, key_value)
+        })
+        .collect()
+}
+
+/// [`scrub`] then [`scrub_echoed`]; with `redact` off `text` comes back as is.
+pub(crate) fn scrub_stream(text: String, values: &[String], redact: bool) -> String {
+    if !redact {
+        return text;
+    }
+    scrub_echoed(&scrub(text, values))
+}
+
+/// Both captured streams, sensitive values of `args` and `env` replaced and
+/// echoed credentials masked; with `redact` off they come back as captured.
+fn scrub_output(
+    stdout: String,
+    stderr: String,
+    args: &[String],
+    env: &[(String, String)],
+    redact: bool,
+) -> (String, String) {
+    if !redact {
+        return (stdout, stderr);
+    }
+    let values = sensitive_values(args, env);
+    (
+        scrub_stream(stdout, &values, redact),
+        scrub_stream(stderr, &values, redact),
+    )
 }
 
 /// Fold ASCII a-z to A-Z across UTF-16 units; every other unit (non-ASCII,
@@ -347,11 +698,17 @@ pub fn run_command(
             reason: "executable must not contain NUL".to_owned(),
         });
     }
-    for arg in args {
+    for (index, arg) in args.iter().enumerate() {
         if arg.contains('\0') {
+            // Under redaction the argument may be the secret itself.
+            let reason = if opts.redact {
+                format!("argument at index {index} must not contain NUL")
+            } else {
+                format!("arg must not contain NUL: `{arg}`")
+            };
             return Err(CoreError::Validation {
                 field: "arg".to_owned(),
-                reason: format!("arg must not contain NUL: `{arg}`"),
+                reason,
             });
         }
     }
@@ -373,22 +730,280 @@ pub fn run_command(
         cmd = cmd.full_env(compose_child_env(opts));
     }
 
-    cmd = cmd.stdin_null().stdout_capture().stderr_capture();
-
     let timeout = opts.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    let limit = opts.output_limit.unwrap_or(MAX_OUTPUT_BYTES);
     let display = display_command(executable, args, opts.redact);
+    let (stdout_raw, stderr_raw, exit_code) =
+        run_capped(&cmd, executable, &display, timeout, limit)?;
 
-    let handle = cmd
-        .unchecked()
-        .start()
-        .map_err(|e| CoreError::BinaryDetection {
-            binary: executable.to_owned(),
-            reason: format!("failed to spawn `{display}`: {e}"),
-        })?;
+    let stdout = String::from_utf8_lossy(&stdout_raw).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_raw).into_owned();
+    let (stdout, stderr) = scrub_output(stdout, stderr, args, &opts.env, opts.redact);
 
-    let output = match handle.wait_timeout(timeout) {
-        // wait_timeout borrows the handle; clone unhooks the captured bytes.
-        Ok(Some(output)) => output.clone(),
+    Ok(ProcessOutput::new(stdout, stderr, exit_code))
+}
+
+/// Seam for running child processes with explicit argv and bounded options.
+pub trait ProcessRunner: Send + Sync + std::fmt::Debug {
+    /// Run `executable` with `args` under `opts`.
+    fn run(
+        &self,
+        executable: &str,
+        args: &[String],
+        opts: &ExecuteOpts,
+    ) -> Result<ProcessOutput, CoreError>;
+}
+
+/// Production [`ProcessRunner`] backed by [`run_command`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemProcessRunner;
+
+impl ProcessRunner for SystemProcessRunner {
+    fn run(
+        &self,
+        executable: &str,
+        args: &[String],
+        opts: &ExecuteOpts,
+    ) -> Result<ProcessOutput, CoreError> {
+        run_command(executable, args, opts)
+    }
+}
+
+/// One byte tally for both output streams of a child. The reader that
+/// pushes it past `limit` kills the child at once; the main thread reaps.
+struct OutputCap {
+    handle: duct::Handle,
+    limit: usize,
+    bytes: AtomicUsize,
+    kill_refused: Mutex<Option<std::io::Error>>,
+}
+
+impl OutputCap {
+    /// Charge `n` read bytes; true when this read pushed the total past
+    /// the cap, which kills the child.
+    fn charge(&self, n: usize) -> bool {
+        let prev = self.bytes.fetch_add(n, Ordering::AcqRel);
+        if prev.saturating_add(n) > self.limit {
+            self.stop_child();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The tally decides: it never shrinks, so past `limit` means crossed.
+    fn over_limit(&self) -> bool {
+        self.bytes.load(Ordering::Acquire) > self.limit
+    }
+
+    /// Kill the child from whichever reader crossed; a refusal is kept for
+    /// the main thread, the only one that can report it.
+    fn stop_child(&self) {
+        if let Err(e) = self.handle.kill() {
+            *self
+                .kill_refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(e);
+        }
+    }
+
+    /// The cap error, after a bounded reap; a refused kill or a reap that
+    /// did not confirm the child gone is appended to the reason.
+    fn exceeded(&self, executable: &str, display: &str) -> CoreError {
+        let kill_note = match self
+            .kill_refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            Some(e) => format!(" (kill failed: {e})"),
+            None => String::new(),
+        };
+        let wait_note = match self.handle.wait_timeout(REAP_GRACE) {
+            Ok(Some(_)) => String::new(),
+            Ok(None) => " (child not reaped; abandoned)".to_owned(),
+            Err(e) => format!(" (wait failed: {e})"),
+        };
+        CoreError::Verification {
+            path: PathBuf::from(executable),
+            kind: "output_limit".to_owned(),
+            reason: format!(
+                "command output limit exceeded: `{display}` (limit: {} bytes, observed: {} bytes){kill_note}{wait_note}",
+                self.limit,
+                self.bytes.load(Ordering::Acquire)
+            ),
+        }
+    }
+}
+
+/// How one stream ended under the cap.
+enum StreamEnd {
+    /// EOF, with the bytes that stayed under the cap.
+    Eof(Vec<u8>),
+    /// The cap was crossed: the child is killed and nothing is kept.
+    Crossed,
+}
+
+/// Read `stream` in bounded chunks and keep what stays under the cap; a
+/// read-to-end would buffer a newline-free flood until memory runs out.
+fn read_under_cap(stream: &mut PipeReader, cap: &OutputCap) -> std::io::Result<StreamEnd> {
+    let mut retained = Vec::new();
+    let mut buf = [0u8; READ_CHUNK];
+    loop {
+        if cap.over_limit() {
+            return Ok(StreamEnd::Crossed);
+        }
+        let n = match stream.read(&mut buf) {
+            Ok(0) => return Ok(StreamEnd::Eof(retained)),
+            Ok(n) => n,
+            Err(e) => return Err(e),
+        };
+        if cap.charge(n) {
+            return Ok(StreamEnd::Crossed);
+        }
+        retained.extend(buf.iter().take(n).copied());
+    }
+}
+
+/// Drain one stream on its own thread and report how it ended.
+fn spawn_reader(
+    mut stream: PipeReader,
+    cap: Arc<OutputCap>,
+) -> Receiver<std::io::Result<StreamEnd>> {
+    let (tx, rx) = mpsc::channel();
+    // The send Result is the thread's value: once the main thread has
+    // returned a cap or timeout error, its receiver is gone by design.
+    std::thread::spawn(move || tx.send(read_under_cap(&mut stream, &cap)));
+    rx
+}
+
+/// One reader's bytes, or `None` when it stopped at the cap, is still
+/// reading at `deadline` behind a pipe-holding descendant, or died.
+fn take_stream(
+    reader: &Receiver<std::io::Result<StreamEnd>>,
+    deadline: std::time::Instant,
+) -> std::io::Result<Option<Vec<u8>>> {
+    match reader.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        Ok(Ok(StreamEnd::Eof(bytes))) => Ok(Some(bytes)),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(StreamEnd::Crossed))
+        | Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+    }
+}
+
+/// Without `pipe2` a concurrent spawn can inherit a write end and hold off EOF
+/// for good. Every direct spawn takes this lock; `DuctRunner` has its own lock.
+pub(crate) fn spawn_under_pipe_lock<T>(spawn: impl FnOnce() -> T) -> T {
+    #[cfg(any(target_os = "macos", target_os = "aix", target_os = "haiku"))]
+    {
+        static PIPE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = PIPE_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        spawn()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "aix", target_os = "haiku")))]
+    {
+        spawn()
+    }
+}
+
+#[cfg(test)]
+const BUSY_RETRIES: u32 = 16;
+#[cfg(not(test))]
+const BUSY_RETRIES: u32 = 0;
+
+/// Run `start`. In tests `Text file busy` gets more tries: another test's
+/// fork copies the handle on an executable just written and run.
+pub(crate) fn retrying_busy<T>(start: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut retries = BUSY_RETRIES;
+    let mut delay = Duration::from_millis(1);
+    loop {
+        let started = start();
+        if !is_text_file_busy(started.as_ref().err()) || retries == 0 {
+            return started;
+        }
+        retries -= 1;
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(64));
+    }
+}
+
+/// `ETXTBSY`, the same number on every unix target this crate builds for.
+#[cfg(unix)]
+fn is_text_file_busy(error: Option<&std::io::Error>) -> bool {
+    error.is_some_and(|e| e.raw_os_error() == Some(26))
+}
+
+#[cfg(not(unix))]
+fn is_text_file_busy(_: Option<&std::io::Error>) -> bool {
+    false
+}
+
+/// Start `cmd` with both output streams on pipes this process reads; the
+/// returned cap owns the child.
+fn start_captured(
+    cmd: &duct::Expression,
+    executable: &str,
+    display: &str,
+    limit: usize,
+) -> Result<(Arc<OutputCap>, PipeReader, PipeReader), CoreError> {
+    spawn_under_pipe_lock(|| {
+        let open_pipe = |stream: &str| {
+            std::io::pipe().map_err(|e| CoreError::BinaryDetection {
+                binary: executable.to_owned(),
+                reason: format!("failed to spawn `{display}`: {stream} pipe: {e}"),
+            })
+        };
+        let (stdout, out_tx) = open_pipe("stdout")?;
+        let (stderr, err_tx) = open_pipe("stderr")?;
+        let handle = {
+            // Scoped so the parent holds no write end once the child runs.
+            retrying_busy(|| {
+                cmd.stdin_null()
+                    .stdout_file(out_tx.try_clone()?)
+                    .stderr_file(err_tx.try_clone()?)
+                    .unchecked()
+                    .start()
+            })
+            .map_err(|e| CoreError::BinaryDetection {
+                binary: executable.to_owned(),
+                reason: format!("failed to spawn `{display}`: {e}"),
+            })?
+        };
+        let cap = OutputCap {
+            handle,
+            limit,
+            bytes: AtomicUsize::new(0),
+            kill_refused: Mutex::new(None),
+        };
+        Ok((Arc::new(cap), stdout, stderr))
+    })
+}
+
+/// Run `cmd` under `timeout` and the output cap `limit`; returns the raw
+/// streams and the exit code.
+fn run_capped(
+    cmd: &duct::Expression,
+    executable: &str,
+    display: &str,
+    timeout: Duration,
+    limit: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Option<i32>), CoreError> {
+    let (cap, out_pipe, err_pipe) = start_captured(cmd, executable, display, limit)?;
+    let handle = &cap.handle;
+    let stdout = spawn_reader(out_pipe, Arc::clone(&cap));
+    let stderr = spawn_reader(err_pipe, Arc::clone(&cap));
+
+    let deadline = std::time::Instant::now() + timeout;
+    let waited = handle.wait_deadline(deadline);
+    // The cap is read first: a reader's kill can end the wait on the very
+    // deadline, and that is the cap crossing, not a timeout.
+    if cap.over_limit() {
+        return Err(cap.exceeded(executable, display));
+    }
+    let output = match waited {
+        Ok(Some(output)) => output,
         Ok(None) => {
             let kill_err = handle.kill().err();
             let (wait_note, include_kill_note) = match handle.wait_timeout(REAP_GRACE) {
@@ -428,26 +1043,32 @@ pub fn run_command(
         }
     };
 
-    let stdout_raw = output.stdout;
-    let stderr_raw = output.stderr;
-    let combined_len = stdout_raw.len().saturating_add(stderr_raw.len());
-    let limit = opts.output_limit.unwrap_or(MAX_OUTPUT_BYTES);
-    if combined_len > limit {
-        return Err(CoreError::Verification {
-            path: PathBuf::from(executable),
-            kind: "output_limit".to_owned(),
+    let streams = take_stream(&stdout, deadline)
+        .and_then(|stdout| take_stream(&stderr, deadline).map(|stderr| (stdout, stderr)));
+    let streams = match streams {
+        Ok(streams) => streams,
+        Err(e) => {
+            return Err(CoreError::BinaryDetection {
+                binary: executable.to_owned(),
+                reason: format!("failed to wait for `{display}`: {e}"),
+            });
+        }
+    };
+    // A reader that crossed the cap delivers nothing, and one still reading
+    // at the deadline means a descendant holds its pipe.
+    if cap.over_limit() {
+        return Err(cap.exceeded(executable, display));
+    }
+    let (Some(stdout_raw), Some(stderr_raw)) = streams else {
+        return Err(CoreError::BinaryDetection {
+            binary: executable.to_owned(),
             reason: format!(
-                "command output limit exceeded: `{display}` (limit: {limit} bytes, observed: {combined_len} bytes)"
+                "command timed out after {}s: `{display}` (descendant still holds the pipes; abandoned)",
+                timeout.as_secs()
             ),
         });
-    }
-
-    let stdout = String::from_utf8_lossy(&stdout_raw).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_raw).into_owned();
-    let stderr_scrubbed = scrub_stderr(&stderr, opts.redact);
-    let exit_code = output.status.code();
-
-    Ok(ProcessOutput::new(stdout, stderr_scrubbed, exit_code))
+    };
+    Ok((stdout_raw, stderr_raw, output.status.code()))
 }
 
 /// Run a version probe and parse the first version-like token; `None` on
@@ -562,6 +1183,131 @@ pub fn extract_version(text: &str) -> Option<String> {
     None
 }
 
+/// Recording [`ProcessRunner`] for unit tests.
+#[cfg(test)]
+pub(crate) mod fake_runner {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::{ExecuteOpts, ProcessOutput, ProcessRunner};
+    use crate::error::CoreError;
+
+    /// One invocation recorded by a [`FakeRunner`].
+    #[derive(Debug, Clone)]
+    pub(crate) struct RecordedCall {
+        pub(crate) executable: String,
+        pub(crate) args: Vec<String>,
+        pub(crate) opts: ExecuteOpts,
+    }
+
+    #[derive(Debug)]
+    struct Expectation {
+        executable: String,
+        args: Vec<String>,
+        opts: ExecuteOpts,
+        response: Result<ProcessOutput, CoreError>,
+    }
+
+    #[derive(Debug, Default)]
+    struct State {
+        expectations: Vec<Expectation>,
+        calls: Vec<RecordedCall>,
+    }
+
+    /// Test runner returning registered responses and recording every call.
+    /// Clones share state so calls remain inspectable after handing the runner away.
+    #[derive(Debug, Default)]
+    pub(crate) struct FakeRunner {
+        state: Arc<Mutex<State>>,
+    }
+
+    impl Clone for FakeRunner {
+        fn clone(&self) -> Self {
+            Self {
+                state: Arc::clone(&self.state),
+            }
+        }
+    }
+
+    impl FakeRunner {
+        /// Empty fake runner with no registered responses.
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        /// Register one response for a matching call, consumed on first match.
+        pub(crate) fn expect(
+            &self,
+            executable: impl Into<String>,
+            args: impl IntoIterator<Item = impl Into<String>>,
+            opts: ExecuteOpts,
+            response: Result<ProcessOutput, CoreError>,
+        ) -> &Self {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.expectations.push(Expectation {
+                executable: executable.into(),
+                args: args.into_iter().map(Into::into).collect(),
+                opts,
+                response,
+            });
+            self
+        }
+
+        /// Snapshot of every call recorded so far, in order.
+        pub(crate) fn calls(&self) -> Vec<RecordedCall> {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .calls
+                .clone()
+        }
+    }
+
+    /// Match call identity while ignoring runtime policy fields (`timeout`, `output_limit`).
+    fn matches_call(
+        expected: &Expectation,
+        executable: &str,
+        args: &[String],
+        opts: &ExecuteOpts,
+    ) -> bool {
+        expected.executable == executable
+            && expected.args == args
+            && expected.opts.cwd == opts.cwd
+            && expected.opts.env == opts.env
+            && expected.opts.env_remove == opts.env_remove
+            && expected.opts.clear_env == opts.clear_env
+            && expected.opts.redact == opts.redact
+    }
+
+    impl ProcessRunner for FakeRunner {
+        fn run(
+            &self,
+            executable: &str,
+            args: &[String],
+            opts: &ExecuteOpts,
+        ) -> Result<ProcessOutput, CoreError> {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.calls.push(RecordedCall {
+                executable: executable.to_owned(),
+                args: args.to_vec(),
+                opts: opts.clone(),
+            });
+            if let Some(pos) = state
+                .expectations
+                .iter()
+                .position(|exp| matches_call(exp, executable, args, opts))
+            {
+                return state.expectations.remove(pos).response;
+            }
+            // Match `run_command`'s absent-executable error so manager probes
+            // treat unmatched calls as absent rather than fabricating hits.
+            Err(CoreError::BinaryDetection {
+                binary: executable.to_owned(),
+                reason: format!("`{executable}` not found on PATH (unmatched fake call)"),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +1406,142 @@ mod tests {
         let large = "x".repeat(100);
         let err = run_command("echo", &[large], &opts).unwrap_err();
         assert!(format!("{err}").contains("output limit exceeded"));
+    }
+
+    /// Run a child that records its pid, floods stdout from a SIGPIPE-ignoring
+    /// subshell (a plain flood dies of it once the readers stop), then sleeps a minute.
+    #[cfg(unix)]
+    fn run_flooding_child() -> (CoreError, PathBuf) {
+        let pid_file = crate::test_util::temp_dir_unique("output-cap").join("pid");
+        let script = format!(
+            "echo $$ > '{}'; (trap '' PIPE; i=0; while [ $i -lt 5000 ]; do printf {}; i=$((i+1)); done) 2>/dev/null; sleep 60",
+            pid_file.display(),
+            "x".repeat(64)
+        );
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(30)),
+            output_limit: Some(64 * 1024),
+            ..Default::default()
+        };
+        let err = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap_err();
+        (err, pid_file)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_stops_a_flooding_child_at_the_cap() {
+        let start = std::time::Instant::now();
+        let (err, _) = run_flooding_child();
+        let elapsed = start.elapsed();
+        let CoreError::Verification { kind, reason, .. } = &err else {
+            panic!("expected the output cap, got {err}")
+        };
+        assert_eq!(kind, "output_limit");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the cap, not the timeout, must end the run; took {elapsed:?}"
+        );
+        let observed = reason
+            .rsplit("observed: ")
+            .next()
+            .and_then(|tail| tail.split(' ').next())
+            .and_then(|count| count.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("no byte count in: {reason}"));
+        assert!(
+            observed <= 64 * 1024 + 2 * READ_CHUNK,
+            "the flood ran on past the cap: {reason}"
+        );
+    }
+
+    /// A killed child that was not reaped would still have a `/proc` entry.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn run_command_leaves_no_flooding_child_behind() {
+        let (err, pid_file) = run_flooding_child();
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap_or_else(|e| panic!("the child never wrote its pid: {e}"));
+        assert!(
+            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "child {} outlived the cap: {err}",
+            pid.trim()
+        );
+    }
+
+    /// Three KiB on each side stay under a 4 KiB cap alone, so only the one
+    /// tally for both can cut the child before it sleeps past the timeout.
+    #[test]
+    #[cfg(unix)]
+    fn run_command_output_cap_counts_both_streams_together() {
+        // exec makes the sleep the child itself, so the kill leaves no orphan.
+        let script = format!(
+            "printf %s {}; printf %s {} >&2; exec sleep 60",
+            "o".repeat(3 * 1024),
+            "e".repeat(3 * 1024)
+        );
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(30)),
+            output_limit: Some(4 * 1024),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let err = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap_err();
+        let elapsed = start.elapsed();
+        let CoreError::Verification { kind, .. } = &err else {
+            panic!("expected the output cap, got {err}")
+        };
+        assert_eq!(kind, "output_limit");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the cap, not the timeout, must end the run; took {elapsed:?}"
+        );
+    }
+
+    /// Output a descendant writes after the child's clean exit is still
+    /// output: the cap holds, and partial output is never a result.
+    #[test]
+    #[cfg(unix)]
+    fn run_command_caps_output_a_descendant_writes_after_the_child_exits() {
+        let script = format!("(sleep 0.3; printf {} ) & echo hi", "x".repeat(200));
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(5)),
+            output_limit: Some(10),
+            ..Default::default()
+        };
+        let err = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap_err();
+        let CoreError::Verification { kind, .. } = &err else {
+            panic!("expected the output cap, got {err}")
+        };
+        assert_eq!(kind, "output_limit");
+    }
+
+    /// A descendant that closes the pipe before the deadline is collected
+    /// rather than abandoned, and the child's own exit status stands.
+    #[test]
+    #[cfg(unix)]
+    fn run_command_collects_output_a_short_lived_descendant_writes() {
+        let script = "(sleep 0.3; echo late) & echo hi".to_owned();
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let out = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap();
+        assert!(out.success, "the child itself exited cleanly: {out:?}");
+        assert_eq!(out.stdout, "hi\nlate\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_captures_both_streams_apart() {
+        // Eight bytes in total: exactly at the cap passes, with all of it.
+        let opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(5)),
+            output_limit: Some(8),
+            ..Default::default()
+        };
+        let script = "echo out; echo err >&2".to_owned();
+        let out = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap();
+        assert_eq!(out.stdout, "out\n");
+        assert_eq!(out.stderr, "err\n");
     }
 
     #[test]
@@ -905,6 +1787,60 @@ mod tests {
         assert!(probe.exists());
     }
 
+    #[cfg(unix)]
+    fn fork_until(stop: &std::sync::atomic::AtomicBool) {
+        use std::process::{Command, Stdio};
+        while !stop.load(Ordering::Relaxed) {
+            let mut child =
+                spawn_under_pipe_lock(|| Command::new("/bin/sh").stdin(Stdio::null()).spawn())
+                    .unwrap_or_else(|e| panic!("spawn of /bin/sh: {e}"));
+            child.wait().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_and_run(script: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        std::fs::write(script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = spawn_under_pipe_lock(|| {
+            retrying_busy(|| Command::new(script).stdin(Stdio::null()).spawn())
+        })
+        .unwrap_or_else(|e| panic!("an executable just written was refused: {e}"));
+        child.wait().unwrap();
+    }
+
+    /// Stops the forker threads when the scope ends, by panic too.
+    #[cfg(unix)]
+    struct StopFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(unix)]
+    impl Drop for StopFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_executable_just_written_runs_while_other_threads_spawn() {
+        use std::sync::atomic::AtomicBool;
+        let script = crate::test_util::temp_dir_unique("spawn-busy").join("just-written");
+        let stop = Arc::new(AtomicBool::new(false));
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        std::thread::scope(|scope| {
+            let _stop_on_exit = StopFlag(Arc::clone(&stop));
+            for _ in 0..3 {
+                let stop = Arc::clone(&stop);
+                scope.spawn(move || fork_until(&stop));
+            }
+            while std::time::Instant::now() < deadline {
+                write_and_run(&script);
+            }
+        });
+    }
+
     #[test]
     fn run_command_refuses_dot_relative_executable() {
         let opts = ExecuteOpts {
@@ -929,5 +1865,538 @@ mod tests {
             format!("{err}").contains("not found on PATH"),
             "expected the PATH-resolution error, got: {err}"
         );
+    }
+
+    /// Run `echo` over `args` with redaction on; its stdout line.
+    fn redacted_echo(args: &[&str]) -> String {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let opts = ExecuteOpts {
+            redact: true,
+            ..Default::default()
+        };
+        run_command("echo", &args, &opts).unwrap().stdout
+    }
+
+    /// `sh -c` prints the value after `--token` (`$2`) on both streams.
+    #[cfg(unix)]
+    fn token_echo(redact: bool) -> ProcessOutput {
+        let args = [
+            "-c".to_owned(),
+            "echo auth failed for $2 >&2; echo issued $2".to_owned(),
+            "sh".to_owned(),
+            "--token".to_owned(),
+            "hunter2-secret".to_owned(),
+        ];
+        let opts = ExecuteOpts {
+            redact,
+            ..Default::default()
+        };
+        run_command("/bin/sh", &args, &opts).unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_redacts_sensitive_values_from_both_streams() {
+        let out = token_echo(true);
+        assert_eq!(out.stderr, "auth failed for [REDACTED]\n");
+        assert_eq!(out.stdout, "issued [REDACTED]\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_redact_off_returns_the_raw_streams() {
+        let out = token_echo(false);
+        assert_eq!(out.stderr, "auth failed for hunter2-secret\n");
+        assert_eq!(out.stdout, "issued hunter2-secret\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_redacts_secret_named_env_values_only() {
+        let opts = ExecuteOpts {
+            clear_env: true,
+            env: vec![
+                ("API_TOKEN".to_owned(), "env-secret-123".to_owned()),
+                ("HOME".to_owned(), "/home/superai-test".to_owned()),
+            ],
+            redact: true,
+            ..Default::default()
+        };
+        let script = "echo token=$API_TOKEN home=$HOME".to_owned();
+        let out = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap();
+        assert_eq!(out.stdout, "token=[REDACTED] home=/home/superai-test\n");
+    }
+
+    #[test]
+    fn run_command_leaves_short_and_blank_values_alone() {
+        let args = ["--token", "ab", "--secret", "   ", "ab cd abc"];
+        assert_eq!(redacted_echo(&args), format!("{}\n", args.join(" ")));
+    }
+
+    #[test]
+    fn run_command_scrubs_the_inline_forms() {
+        assert_eq!(
+            redacted_echo(&["--api-key=hunter3"]),
+            "--api-key=[REDACTED]\n"
+        );
+        assert_eq!(
+            redacted_echo(&["--token=", "hunter2-secret"]),
+            "--token= [REDACTED]\n"
+        );
+    }
+
+    /// `abcdef` holds `abc`: the longer value goes first, or its tail stays.
+    #[test]
+    fn run_command_scrubs_the_longest_value_first() {
+        assert_eq!(
+            redacted_echo(&["--token", "abcdef", "--secret", "abc"]),
+            "--token [REDACTED] --secret [REDACTED]\n"
+        );
+    }
+
+    /// The token flag spellings npm and the registry CLIs take, and the
+    /// one-time password, lose their value like the original list.
+    #[test]
+    fn run_command_scrubs_the_token_flag_spellings_and_the_otp() {
+        assert_eq!(
+            redacted_echo(&[
+                "--auth-token",
+                "ghp_zzz999yyy",
+                "--otp=123456",
+                "--refresh-token",
+                "rt_abcdef",
+            ]),
+            "--auth-token [REDACTED] --otp=[REDACTED] --refresh-token [REDACTED]\n"
+        );
+    }
+
+    /// A token the child reads from its own files and echoes is masked by shape, each line
+    /// kept otherwise, `author: Jo` included because `Jo` is too short to mask. With `redact`
+    /// off it comes back as is.
+    #[cfg(unix)]
+    #[test]
+    fn run_command_masks_credentials_a_child_echoes_from_its_own_config() {
+        let dir = crate::test_util::temp_dir_unique("echoed-credentials");
+        let file = dir.join("npm.log");
+        let raw = concat!(
+            "npm error //registry.npmjs.org/:_authToken=npm_axbyczd123 is invalid\n",
+            "Looking in indexes: https://user:hunter2-secret@pypi.example.com/simple\n",
+            "Authorization: Bearer abc.def.ghi\n",
+            "{\"token\": \"ghp_zzz999yyy\"}\n",
+            "missing key in keyring\n",
+            "author: Jo\n",
+            "Authorization: token ghp_zzz999yyy\n",
+            "password = hunter2-secret\n",
+            "password: \"correct horse battery staple\"\n",
+        );
+        let masked = concat!(
+            "npm error //registry.npmjs.org/:_authToken=[REDACTED] is invalid\n",
+            "Looking in indexes: https://user:[REDACTED]@pypi.example.com/simple\n",
+            "Authorization: Bearer [REDACTED]\n",
+            "{\"token\": \"[REDACTED]\"}\n",
+            "missing key in keyring\n",
+            "author: Jo\n",
+            "Authorization: token [REDACTED]\n",
+            "password = [REDACTED]\n",
+            "password: \"[REDACTED]\"\n",
+        );
+        std::fs::write(&file, raw).unwrap();
+        let run = |redact: bool| {
+            run_command(
+                "cat",
+                &[file.display().to_string()],
+                &ExecuteOpts {
+                    redact,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .stdout
+        };
+        assert_eq!(run(true), masked);
+        assert_eq!(run(false), raw);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Quoted scheme tokens, credential URLs after plain URLs and values under
+    /// a key holding `AUTH` are masked; empty quotes and `basically` stay.
+    #[test]
+    fn scrub_echoed_handles_quoted_schemes_and_later_credential_urls() {
+        let raw = concat!(
+            "Authorization: Bearer \"abc.def.ghi\"\n",
+            "Authorization: Basic 'xyz.123'\n",
+            "Authorization: Bearer \"\" keepme\n",
+            "basically fine\n",
+            "basic_auth_mode=off\n",
+            "Looking in indexes: https://pypi.org/simple https://user:hunter2-secret@extra.example.com/simple\n",
+            "mirror https://user@plain.example.com/p https://u:pass-two@priv.example.com/p\n",
+        );
+        let expected = concat!(
+            "Authorization: Bearer \"[REDACTED]\"\n",
+            "Authorization: Basic '[REDACTED]'\n",
+            "Authorization: Bearer \"\" keepme\n",
+            "basically fine\n",
+            "basic_auth_mode=[REDACTED]\n",
+            "Looking in indexes: https://pypi.org/simple https://user:[REDACTED]@extra.example.com/simple\n",
+            "mirror https://user@plain.example.com/p https://u:[REDACTED]@priv.example.com/p\n",
+        );
+        assert_eq!(scrub_echoed(raw), expected);
+    }
+
+    /// Spaces, a tab or a closing quote between a secret-named key and its
+    /// `=` or `:` do not keep the value in clear.
+    #[test]
+    fn scrub_echoed_masks_a_value_spaced_from_its_key() {
+        let cases = [
+            ("password = hunter2-secret\n", "password = [REDACTED]\n"),
+            ("API_KEY\t=\tabc123xyz\n", "API_KEY\t=\t[REDACTED]\n"),
+            ("password : hunter2-secret\n", "password : [REDACTED]\n"),
+            (
+                "\"token\" = \"ghp_ABC123xyz\"\n",
+                "\"token\" = \"[REDACTED]\"\n",
+            ),
+            (
+                concat!(
+                    "[pypi]\n",
+                    "index-url = https://user:hunter2-secret@pypi.example.com/simple\n",
+                    "password = hunter2-secret\n",
+                ),
+                concat!(
+                    "[pypi]\n",
+                    "index-url = https://user:[REDACTED]@pypi.example.com/simple\n",
+                    "password = [REDACTED]\n",
+                ),
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// A scheme word in front stays and hands over to the credential; after
+    /// `key:` a word that is no scheme is masked with the rest of the line.
+    #[test]
+    fn scrub_echoed_masks_the_credential_of_every_scheme() {
+        let cases = [
+            (
+                "Authorization: token ghp_ABC123xyz\n",
+                "Authorization: token [REDACTED]\n",
+            ),
+            (
+                "authorization: OAuth npx_1234567890abcdef\n",
+                "authorization: OAuth [REDACTED]\n",
+            ),
+            (
+                "Authorization: ApiKey abc123xyz\n",
+                "Authorization: ApiKey [REDACTED]\n",
+            ),
+            (
+                "Authorization: Negotiate a87421000492aa874209af8bc028\n",
+                "Authorization: Negotiate [REDACTED]\n",
+            ),
+            (
+                "Authorization: DPoP eyJhbGciOiJFUzI1NiJ9.c2lnbmF0dXJl\n",
+                "Authorization: DPoP [REDACTED]\n",
+            ),
+            (
+                concat!(
+                    "Authorization: Hawk id=\"dh37fgj492je\", ",
+                    "mac=\"6R4rV5iE+NPoym+WwvHzbkBYrzCp8aKAPoR5sE=\"\n",
+                ),
+                "Authorization: [REDACTED]\n",
+            ),
+            (
+                "Authorization = Zzz cred-123\n",
+                "Authorization = [REDACTED]\n",
+            ),
+            (
+                "{\"Authorization\": \"token ghp_ABC123xyz\"}\n",
+                "{\"Authorization\": \"[REDACTED]\"}\n",
+            ),
+            ("X-Auth: Zzz cred-123\n", "X-Auth: [REDACTED]\n"),
+            ("X-Auth: Bearer abc123xyz\n", "X-Auth: Bearer [REDACTED]\n"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// A quoted value is masked whole, whatever it holds, and so is the rest
+    /// of the line after `key:` unless it is too short to mask, as `ok` is; a
+    /// `token=` line keeps its tail.
+    #[test]
+    fn scrub_echoed_masks_a_quoted_value_whole_and_a_colon_line_to_its_end() {
+        let cases = [
+            (
+                "password: \"correct horse battery staple\"\n",
+                "password: \"[REDACTED]\"\n",
+            ),
+            (
+                "password: 'correct horse battery staple' rejected\n",
+                "password: '[REDACTED]' rejected\n",
+            ),
+            (
+                "password = \"correct horse battery staple\"\n",
+                "password = \"[REDACTED]\"\n",
+            ),
+            (
+                "password: correct horse battery staple\r\n",
+                "password: [REDACTED]\r\n",
+            ),
+            (
+                "{\"password\": \"pa\\\"ss word\", \"n\": 1}\n",
+                "{\"password\": \"[REDACTED]\", \"n\": 1}\n",
+            ),
+            (
+                "password: \"unterminated hunter2\n",
+                "password: \"[REDACTED]\n",
+            ),
+            (
+                "Authorization: Bearer \"abc def.ghi\"\n",
+                "Authorization: Bearer \"[REDACTED]\"\n",
+            ),
+            ("token: ghp_ABC123xyz is invalid\n", "token: [REDACTED]\n"),
+            (
+                "token=ghp_ABC123xyz is invalid\n",
+                "token=[REDACTED] is invalid\n",
+            ),
+            ("secret: ok\n", "secret: ok\n"),
+            (
+                "{\"token\": \"Bearer ghp_ABC123xyz\"}\n",
+                "{\"token\": \"[REDACTED]\"}\n",
+            ),
+            (
+                "password: \"basic instinct\"\n",
+                "password: \"[REDACTED]\"\n",
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// A key reads the same with `-` where it has `_`, or with neither.
+    #[test]
+    fn scrub_echoed_reads_hyphens_and_underscores_in_a_key_alike() {
+        let cases = [
+            ("X-Api-Key: abc123xyz\n", "X-Api-Key: [REDACTED]\n"),
+            (
+                "private-key = hunter2-secret\n",
+                "private-key = [REDACTED]\n",
+            ),
+            ("apikey: abc123xyz\n", "apikey: [REDACTED]\n"),
+            (
+                "index-url = https://pypi.org/simple\n",
+                "index-url = https://pypi.org/simple\n",
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// An AWS access key ID, a credential and a one-time password are masked
+    /// by their key alone.
+    #[test]
+    fn scrub_echoed_masks_access_keys_credentials_and_one_time_passwords() {
+        let cases = [
+            (
+                "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n",
+                "AWS_ACCESS_KEY_ID=[REDACTED]\n",
+            ),
+            ("credential = abc123xyz\n", "credential = [REDACTED]\n"),
+            ("otp = 123456\n", "otp = [REDACTED]\n"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// A 510 KiB line of separators, spaced keys or plain URLs stays linear
+    /// in `scrub_echoed` instead of stalling the parent for minutes.
+    #[test]
+    fn scrub_echoed_stays_linear_on_separator_and_url_floods() {
+        let mut sep_flood = "ab:".repeat(170_000);
+        sep_flood.push_str("token=hunter2-tail\n");
+        let mut url_flood = "http://a ".repeat(56_000);
+        url_flood.push_str("https://u:hunter2-url@ex.com/p\n");
+        let space_flood = "ab :".repeat(128_000);
+
+        let started = std::time::Instant::now();
+        let scrubbed_sep = scrub_echoed(&sep_flood);
+        let scrubbed_url = scrub_echoed(&url_flood);
+        let scrubbed_space = scrub_echoed(&space_flood);
+        let elapsed = started.elapsed();
+
+        assert_eq!(scrubbed_space, space_flood);
+        assert!(scrubbed_sep.ends_with("token=[REDACTED]\n"));
+        assert!(!scrubbed_sep.contains("hunter2-tail"));
+        assert!(scrubbed_url.ends_with("https://u:[REDACTED]@ex.com/p\n"));
+        assert!(!scrubbed_url.contains("hunter2-url"));
+        // Room for a debug build of the whole suite on a slow, shared runner.
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "510 KiB floods must stay linear, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn run_command_nul_argument_is_not_echoed_under_redaction() {
+        let args = ["--token".to_owned(), "hunter2\u{0}secret".to_owned()];
+        let opts = ExecuteOpts {
+            redact: true,
+            ..Default::default()
+        };
+        let err = run_command("echo", &args, &opts).unwrap_err();
+        let text = format!("{err}");
+        assert!(
+            text.contains("argument at index 1 must not contain NUL"),
+            "the refusal must name the position, got: {text}"
+        );
+        assert!(!text.contains("hunter2"), "{text}");
+
+        let err = run_command("echo", &args, &ExecuteOpts::default()).unwrap_err();
+        assert!(
+            format!("{err}").contains("arg must not contain NUL: `hunter2\u{0}secret`"),
+            "without redaction the argument is still named: {err}"
+        );
+    }
+
+    #[test]
+    fn fake_runner_answers_matching_call_and_records_full_opts() {
+        let fake = fake_runner::FakeRunner::new();
+        fake.expect(
+            "tool",
+            ["--version"],
+            ExecuteOpts::default(),
+            Ok(ProcessOutput::new(
+                "tool 1.2.3\n".to_owned(),
+                String::new(),
+                Some(0),
+            )),
+        );
+        let observer = fake.clone();
+        let runner: Arc<dyn ProcessRunner> = Arc::new(fake);
+
+        let call_opts = ExecuteOpts {
+            timeout: Some(Duration::from_secs(9)),
+            output_limit: Some(4096),
+            ..Default::default()
+        };
+        let out = runner
+            .run("tool", &["--version".to_owned()], &call_opts)
+            .unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout_trimmed(), "tool 1.2.3");
+
+        // The expectation was consumed on the first match.
+        let err = runner
+            .run("tool", &["--version".to_owned()], &call_opts)
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::BinaryDetection { binary, reason }
+                if binary == "tool" && reason.contains("not found on PATH")),
+            "second call must fail as absent executable: {err}"
+        );
+
+        let calls = observer.calls();
+        assert_eq!(calls.len(), 2);
+        let first = calls.first().unwrap();
+        assert_eq!(first.executable, "tool");
+        assert_eq!(first.args, ["--version"]);
+        assert_eq!(first.opts.timeout, Some(Duration::from_secs(9)));
+        assert_eq!(first.opts.output_limit, Some(4096));
+    }
+
+    #[test]
+    fn fake_runner_ignores_timeout_and_output_limit_when_matching() {
+        let fake = fake_runner::FakeRunner::new();
+        fake.expect(
+            "probe",
+            ["--check"],
+            ExecuteOpts {
+                timeout: Some(Duration::from_secs(1)),
+                output_limit: Some(64),
+                ..Default::default()
+            },
+            Ok(ProcessOutput::new(
+                "first".to_owned(),
+                String::new(),
+                Some(0),
+            )),
+        )
+        .expect(
+            "probe",
+            ["--check"],
+            ExecuteOpts {
+                timeout: Some(Duration::from_secs(90)),
+                output_limit: Some(1_000_000),
+                ..Default::default()
+            },
+            Ok(ProcessOutput::new(
+                "second".to_owned(),
+                String::new(),
+                Some(0),
+            )),
+        );
+
+        let call_opts = ExecuteOpts {
+            timeout: None,
+            output_limit: None,
+            ..Default::default()
+        };
+        let first = fake
+            .run("probe", &["--check".to_owned()], &call_opts)
+            .unwrap();
+        let second = fake
+            .run("probe", &["--check".to_owned()], &call_opts)
+            .unwrap();
+        assert_eq!(first.stdout, "first");
+        assert_eq!(second.stdout, "second");
+    }
+
+    #[test]
+    fn fake_runner_rejects_differing_env_or_args_as_not_found() {
+        let expected_opts = ExecuteOpts {
+            env: vec![("KEY".to_owned(), "v1".to_owned())],
+            clear_env: true,
+            ..Default::default()
+        };
+        let fake = fake_runner::FakeRunner::new();
+        fake.expect(
+            "mgr",
+            ["list"],
+            expected_opts.clone(),
+            Ok(ProcessOutput::new("ok".to_owned(), String::new(), Some(0))),
+        );
+
+        let wrong_args = fake
+            .run("mgr", &["status".to_owned()], &expected_opts)
+            .unwrap_err();
+        assert!(
+            matches!(&wrong_args, CoreError::BinaryDetection { reason, .. }
+                if reason.contains("not found on PATH")),
+            "differing args must not match: {wrong_args}"
+        );
+
+        let wrong_env_opts = ExecuteOpts {
+            env: vec![("KEY".to_owned(), "v2".to_owned())],
+            clear_env: true,
+            ..Default::default()
+        };
+        let wrong_env = fake
+            .run("mgr", &["list".to_owned()], &wrong_env_opts)
+            .unwrap_err();
+        assert!(
+            matches!(&wrong_env, CoreError::BinaryDetection { reason, .. }
+                if reason.contains("not found on PATH")),
+            "differing env must not match: {wrong_env}"
+        );
+
+        // Non-matching calls must not consume the registered response.
+        let matched = fake
+            .run("mgr", &["list".to_owned()], &expected_opts)
+            .unwrap();
+        assert_eq!(matched.stdout, "ok");
     }
 }

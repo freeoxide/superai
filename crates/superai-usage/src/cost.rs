@@ -32,7 +32,7 @@ pub const MAX_CACHE_FILE_BYTES: usize = 32 * 1024 * 1024;
 /// models.dev's published catalog endpoint; no API key.
 pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
 
-const CACHE_SCHEMA_VERSION: u16 = 1;
+const CACHE_SCHEMA_VERSION: u16 = 2;
 const PICOS_PER_USD: i128 = 1_000_000_000_000;
 const TOKENS_PER_MILLION: i128 = 1_000_000;
 
@@ -284,8 +284,17 @@ impl<'de> Deserialize<'de> for Usd {
     }
 }
 
+/// Context-length tier: applies to the whole request once prompt tokens exceed `above`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceTier {
+    /// Strict lower bound on prompt tokens (input + cache-read + cache-write).
+    pub above: u64,
+    /// Replacement rates for requests above this threshold; `rates.tiers` is always empty.
+    pub rates: ModelRates,
+}
+
 /// Token rates for one model, all USD per 1M tokens (models.dev units).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelRates {
     /// Input tokens.
     pub input: Usd,
@@ -295,6 +304,20 @@ pub struct ModelRates {
     pub cache_read: Option<Usd>,
     /// Cache-creation tokens, when the provider prices them.
     pub cache_write: Option<Usd>,
+    /// Context-length price tiers, sorted ascending by `above`.
+    pub tiers: Vec<PriceTier>,
+}
+
+impl ModelRates {
+    /// Rates for a request with `prompt` total prompt tokens: the highest
+    /// tier whose `above` is strictly below `prompt`, else `self`.
+    pub fn at_prompt(&self, prompt: u128) -> &Self {
+        self.tiers
+            .iter()
+            .filter(|tier| prompt > u128::from(tier.above))
+            .max_by_key(|tier| tier.above)
+            .map_or(self, |tier| &tier.rates)
+    }
 }
 
 /// Provider- and model-scoped rates: two providers' same-named model never
@@ -358,10 +381,122 @@ const BUNDLED_RATES: &[BundledRate] = &[
     },
 ];
 
+/// Canonical spelling for model-id alias matching within a provider:
+/// lowercased, vendor prefix stripped, whitespace/underscore/dash runs folded
+/// to one `-`, version `.` or `p` between digits folded to `-`, and trailing
+/// `YYYYMMDD` (2000+) or `YYMMDD` (2023..=2039) snapshot dates stripped.
+pub fn normalize_model_id(id: &str) -> String {
+    let lowered = id.trim().to_lowercase();
+    let unprefixed = match lowered.rsplit_once('/') {
+        Some((_, tail)) => tail,
+        None => lowered.as_str(),
+    };
+    let mut collapsed = String::with_capacity(unprefixed.len());
+    let mut pending_dash = false;
+    for ch in unprefixed.chars() {
+        if ch == '-' || ch == '_' || ch.is_whitespace() {
+            if !collapsed.is_empty() {
+                pending_dash = true;
+            }
+            continue;
+        }
+        if pending_dash {
+            collapsed.push('-');
+            pending_dash = false;
+        }
+        collapsed.push(ch);
+    }
+    let mut chars: Vec<char> = collapsed.chars().collect();
+    for i in 1..chars.len().saturating_sub(1) {
+        let is_sep = matches!(chars.get(i), Some('.' | 'p'));
+        let prev_digit = chars.get(i - 1).is_some_and(char::is_ascii_digit);
+        let next_digit = chars.get(i + 1).is_some_and(char::is_ascii_digit);
+        if is_sep
+            && prev_digit
+            && next_digit
+            && let Some(slot) = chars.get_mut(i)
+        {
+            *slot = '-';
+        }
+    }
+    let normalized: String = chars.into_iter().collect();
+    if let Some(pos) = normalized.rfind(['-', '@'])
+        && pos > 0
+        && let Some(tail) = normalized.get(pos + 1..)
+        && is_snapshot_date(tail)
+        && let Some(head) = normalized.get(..pos)
+    {
+        return head.to_owned();
+    }
+    normalized
+}
+
+fn two_digits(text: &str) -> Option<u8> {
+    if text.len() != 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn is_snapshot_date(tail: &str) -> bool {
+    if !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match tail.len() {
+        8 => {
+            tail.starts_with("20")
+                && tail
+                    .get(4..6)
+                    .and_then(two_digits)
+                    .is_some_and(|m| (1..=12).contains(&m))
+                && tail
+                    .get(6..8)
+                    .and_then(two_digits)
+                    .is_some_and(|d| (1..=31).contains(&d))
+        }
+        6 => {
+            tail.get(0..2)
+                .and_then(two_digits)
+                .is_some_and(|y| (23..=39).contains(&y))
+                && tail
+                    .get(2..4)
+                    .and_then(two_digits)
+                    .is_some_and(|m| (1..=12).contains(&m))
+                && tail
+                    .get(4..6)
+                    .and_then(two_digits)
+                    .is_some_and(|d| (1..=31).contains(&d))
+        }
+        _ => false,
+    }
+}
+
 impl RateTable {
-    /// Rates for one provider/model pair, when priced.
+    /// Rates for one provider/model pair, when priced. Exact model ids win
+    /// first; otherwise another spelling within the same provider matches
+    /// through [`normalize_model_id`] only when every colliding catalog entry
+    /// agrees on the exact same rates.
     pub fn lookup(&self, provider: &str, model: &str) -> Option<&ModelRates> {
-        self.providers.get(provider)?.get(model)
+        let models = self.providers.get(provider)?;
+        if let Some(rates) = models.get(model) {
+            return Some(rates);
+        }
+        let normalized = normalize_model_id(model);
+        if normalized.is_empty() {
+            return None;
+        }
+        let mut matched: Option<&ModelRates> = None;
+        for (key, rates) in models {
+            if normalize_model_id(key) != normalized {
+                continue;
+            }
+            match matched {
+                None => matched = Some(rates),
+                Some(first) if first == rates => {}
+                Some(_) => return None,
+            }
+        }
+        matched
     }
 
     /// Insert or replace one model's rates.
@@ -389,6 +524,7 @@ impl RateTable {
                     output: Usd::parse_rate_per_mtok(rate.output)?,
                     cache_read: rate.cache_read.map(Usd::parse_rate_per_mtok).transpose()?,
                     cache_write: rate.cache_write.map(Usd::parse_rate_per_mtok).transpose()?,
+                    tiers: Vec::new(),
                 },
             );
         }
@@ -452,7 +588,7 @@ fn merge_missing_provider(
 ) {
     for (model, rates) in models {
         if merged.lookup(provider, model).is_none() {
-            merged.insert(provider, model, *rates);
+            merged.insert(provider, model, rates.clone());
         }
     }
 }
@@ -485,6 +621,30 @@ struct ApiCost<'a> {
     cache_read: Option<&'a RawValue>,
     #[serde(borrow)]
     cache_write: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tiers: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ApiTierMeta<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<&'a str>,
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ApiTier<'a> {
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    output: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cache_read: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cache_write: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tier: Option<ApiTierMeta<'a>>,
+    above: Option<u64>,
 }
 
 /// Top-level provider map: flat (models.dev today) or wrapped in a
@@ -504,22 +664,75 @@ fn api_rates(cost_json: &str) -> CostResult<ModelRates> {
         serde_json::from_str(cost_json).map_err(|e| CostError::CatalogMalformed {
             reason: echo(&format!("{e}")),
         })?;
-    let field = |raw: Option<&RawValue>| -> CostResult<Option<Usd>> {
-        match raw {
-            Some(value) => Usd::parse_rate_per_mtok(value.get()).map(Some),
-            None => Ok(None),
-        }
+    let input = parse_opt_rate(cost.input)?.ok_or(CostError::CatalogMalformed {
+        reason: "model without input rate".to_owned(),
+    })?;
+    let output = parse_opt_rate(cost.output)?.ok_or(CostError::CatalogMalformed {
+        reason: "model without output rate".to_owned(),
+    })?;
+    let cache_read = parse_opt_rate(cost.cache_read)?;
+    let cache_write = parse_opt_rate(cost.cache_write)?;
+    let base = ModelRates {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        tiers: Vec::new(),
     };
-    Ok(ModelRates {
-        input: field(cost.input)?.ok_or(CostError::CatalogMalformed {
-            reason: "model without input rate".to_owned(),
-        })?,
-        output: field(cost.output)?.ok_or(CostError::CatalogMalformed {
-            reason: "model without output rate".to_owned(),
-        })?,
-        cache_read: field(cost.cache_read)?,
-        cache_write: field(cost.cache_write)?,
-    })
+    let tiers = parse_api_tiers(cost.tiers, &base)?;
+    Ok(ModelRates { tiers, ..base })
+}
+
+fn parse_opt_rate(raw: Option<&RawValue>) -> CostResult<Option<Usd>> {
+    match raw {
+        Some(value) => Usd::parse_rate_per_mtok(value.get()).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn parse_api_tiers(raw: Option<&RawValue>, base: &ModelRates) -> CostResult<Vec<PriceTier>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<&RawValue>>(raw.get()) else {
+        return Ok(Vec::new());
+    };
+    let mut tiers = Vec::new();
+    for entry in entries {
+        if !entry.get().trim_start().starts_with('{') {
+            continue;
+        }
+        let Ok(api_tier) = serde_json::from_str::<ApiTier<'_>>(entry.get()) else {
+            continue;
+        };
+        if api_tier
+            .tier
+            .as_ref()
+            .and_then(|meta| meta.kind)
+            .is_some_and(|kind| kind != "context")
+        {
+            continue;
+        }
+        let above = api_tier
+            .tier
+            .as_ref()
+            .and_then(|meta| meta.size)
+            .or(api_tier.above)
+            .unwrap_or(0);
+        if above == 0 {
+            continue;
+        }
+        let rates = ModelRates {
+            input: parse_opt_rate(api_tier.input)?.unwrap_or(base.input),
+            output: parse_opt_rate(api_tier.output)?.unwrap_or(base.output),
+            cache_read: parse_opt_rate(api_tier.cache_read)?.or(base.cache_read),
+            cache_write: parse_opt_rate(api_tier.cache_write)?.or(base.cache_write),
+            tiers: Vec::new(),
+        };
+        tiers.push(PriceTier { above, rates });
+    }
+    tiers.sort_by_key(|tier| tier.above);
+    Ok(tiers)
 }
 
 /// One cost-reporting period. A period's total is spend superai recorded,
@@ -626,6 +839,8 @@ pub struct UsageEvent {
     pub provider: String,
     /// Model id exactly as recorded.
     pub model: String,
+    /// Session id the harness recorded the event under, `None` when absent.
+    pub session_id: Option<String>,
     /// Input tokens.
     pub input_tokens: u64,
     /// Output tokens.
@@ -706,6 +921,23 @@ pub struct ModelCost {
     pub events: u64,
 }
 
+/// One session row of a period report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCost {
+    /// Session id as recorded, `None` for events with no session id.
+    pub session_id: Option<String>,
+    /// Timestamp of the latest in-period event in this session.
+    pub last_event_at: Timestamp,
+    /// Summed input tokens.
+    pub input_tokens: u64,
+    /// Summed output tokens.
+    pub output_tokens: u64,
+    /// Event count.
+    pub events: u64,
+    /// Exact recorded cost, `None` once any event in the session is unpriced.
+    pub cost: Option<Usd>,
+}
+
 /// A cost query's answer for one period.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeriodReport {
@@ -717,6 +949,8 @@ pub struct PeriodReport {
     pub total: CostTotal,
     /// Per provider/model rows, sorted by provider then model.
     pub models: Vec<ModelCost>,
+    /// Per session rows, ordered most recent first with ties by session id.
+    pub sessions: Vec<SessionCost>,
 }
 
 /// Sums recorded events into period totals using exact decimal arithmetic.
@@ -743,6 +977,7 @@ impl CostEngine {
     ) -> CostResult<PeriodReport> {
         let range = period.range(now, bucket_zone)?;
         let mut groups: BTreeMap<(&str, &str), ModelCost> = BTreeMap::new();
+        let mut session_groups: BTreeMap<Option<&str>, SessionCost> = BTreeMap::new();
         let mut missing: Vec<String> = Vec::new();
         let mut exact_total = Usd::ZERO;
         for event in &usage.events {
@@ -759,27 +994,46 @@ impl CostEngine {
                     cost: Some(Usd::ZERO),
                     events: 0,
                 });
-            entry.input_tokens = entry
-                .input_tokens
-                .checked_add(event.input_tokens)
-                .ok_or(CostError::CostOverflow)?;
-            entry.output_tokens = entry
-                .output_tokens
-                .checked_add(event.output_tokens)
-                .ok_or(CostError::CostOverflow)?;
-            entry.events = entry.events.checked_add(1).ok_or(CostError::CostOverflow)?;
-            let rates = self.rates.lookup(&event.provider, &event.model);
-            let Some(cost) = rates.and_then(|rates| event_cost(rates, event).transpose()) else {
-                entry.cost = None;
-                continue;
-            };
-            let cost = cost?;
-            if let Some(row_total) = entry.cost.as_mut() {
-                *row_total = row_total.checked_add(cost).ok_or(CostError::CostOverflow)?;
+            add_event_counts(
+                &mut entry.input_tokens,
+                &mut entry.output_tokens,
+                &mut entry.events,
+                event,
+            )?;
+
+            let session = session_groups
+                .entry(event.session_id.as_deref())
+                .or_insert_with(|| SessionCost {
+                    session_id: event.session_id.clone(),
+                    last_event_at: event.timestamp,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    events: 0,
+                    cost: Some(Usd::ZERO),
+                });
+            if event.timestamp > session.last_event_at {
+                session.last_event_at = event.timestamp;
             }
-            exact_total = exact_total
-                .checked_add(cost)
-                .ok_or(CostError::CostOverflow)?;
+            add_event_counts(
+                &mut session.input_tokens,
+                &mut session.output_tokens,
+                &mut session.events,
+                event,
+            )?;
+
+            let cost = self
+                .rates
+                .lookup(&event.provider, &event.model)
+                .map(|rates| event_cost(rates, event))
+                .transpose()?
+                .flatten();
+            fold_cost(&mut entry.cost, cost)?;
+            fold_cost(&mut session.cost, cost)?;
+            if let Some(cost) = cost {
+                exact_total = exact_total
+                    .checked_add(cost)
+                    .ok_or(CostError::CostOverflow)?;
+            }
         }
         let mut models: Vec<ModelCost> = groups.into_values().collect();
         for row in &mut models {
@@ -787,6 +1041,12 @@ impl CostEngine {
                 missing.push(format!("{}/{}", row.provider, row.model));
             }
         }
+        let mut sessions: Vec<SessionCost> = session_groups.into_values().collect();
+        sessions.sort_by(|a, b| {
+            b.last_event_at
+                .cmp(&a.last_event_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
         let spend = if models.is_empty() {
             Spend::Zero
         } else if missing.is_empty() {
@@ -808,12 +1068,44 @@ impl CostEngine {
             range,
             total: CostTotal { spend, coverage },
             models,
+            sessions,
         })
     }
 }
 
+fn add_event_counts(
+    input: &mut u64,
+    output: &mut u64,
+    events: &mut u64,
+    event: &UsageEvent,
+) -> CostResult<()> {
+    *input = input
+        .checked_add(event.input_tokens)
+        .ok_or(CostError::CostOverflow)?;
+    *output = output
+        .checked_add(event.output_tokens)
+        .ok_or(CostError::CostOverflow)?;
+    *events = events.checked_add(1).ok_or(CostError::CostOverflow)?;
+    Ok(())
+}
+
+fn fold_cost(slot: &mut Option<Usd>, cost: Option<Usd>) -> CostResult<()> {
+    match (slot.as_mut(), cost) {
+        (_, None) => *slot = None,
+        (Some(total), Some(add)) => {
+            *total = total.checked_add(add).ok_or(CostError::CostOverflow)?;
+        }
+        (None, Some(_)) => {}
+    }
+    Ok(())
+}
+
 /// Exact event cost; `None` when a consumed token class has no rate.
 fn event_cost(rates: &ModelRates, event: &UsageEvent) -> CostResult<Option<Usd>> {
+    let prompt = u128::from(event.input_tokens)
+        + u128::from(event.cache_read_tokens.unwrap_or(0))
+        + u128::from(event.cache_write_tokens.unwrap_or(0));
+    let rates = rates.at_prompt(prompt);
     let class_cost = |rate: Option<Usd>, tokens: Option<u64>| -> CostResult<Option<Usd>> {
         let Some(tokens) = tokens else {
             return Ok(Some(Usd::ZERO));

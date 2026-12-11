@@ -266,10 +266,43 @@ pub fn plan_wrapper_for_instance(instance: &Instance, plan: Option<WrapperPlan>)
     wrapper_plan
 }
 
+/// Refuse a wrapper directory other users can write to, or a missing one
+/// under a world-writable non-sticky ancestor.
+pub(crate) fn check_wrapper_dir(dir: &Path) -> Result<()> {
+    superai_config::permissions::check_dir_or_ancestors_not_world_writable(dir)
+        .map_err(CoreError::Config)
+}
+
+/// Check existing ancestors before creating missing directories with at most
+/// 0755 bits, then re-check the final directory.
+pub(crate) fn ensure_wrapper_dir(dir: &Path) -> Result<()> {
+    superai_config::permissions::check_dir_or_ancestors_not_world_writable(dir)
+        .map_err(CoreError::Config)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(dir).map_err(|e| {
+        CoreError::Config(superai_config::ConfigError::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })
+    })?;
+    superai_config::permissions::check_dir_not_world_writable(dir).map_err(CoreError::Config)
+}
+
 /// Write atomically (executable on unix). WRP-08: a file that is not a
 /// superai-owned wrapper is refused, never overwritten; owned files back up.
 pub fn write_wrapper(path: &WrapperPath, content: &str) -> Result<String> {
     let target = path.as_path();
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_wrapper_dir(parent)?;
+    }
     if target.exists() {
         let meta = std::fs::symlink_metadata(target).map_err(|e| CoreError::Validation {
             field: "wrapper.path".to_owned(),
@@ -299,16 +332,6 @@ pub fn write_wrapper(path: &WrapperPath, content: &str) -> Result<String> {
                 });
             }
         }
-    }
-    if let Some(parent) = target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            CoreError::Config(superai_config::ConfigError::Io {
-                path: parent.to_path_buf(),
-                source: e,
-            })
-        })?;
     }
     // Writes go through the config crate's mutation boundary (snapshot,
     // backup, conflict recheck, atomic replace, read-back verify).
@@ -1718,6 +1741,72 @@ mod tests {
         assert!(owned.is_ok(), "owned replacement allowed: {owned:?}");
     }
 
+    /// A wrapper directory other users can write to is refused before any
+    /// backup or byte lands in it; one created for the launcher stays closed.
+    #[cfg(unix)]
+    #[test]
+    fn write_wrapper_refuses_a_directory_others_can_write_to() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_util::also_under_loose_umask(
+            "wrapper::tests::write_wrapper_refuses_a_directory_others_can_write_to",
+        );
+        let dir = crate::test_util::temp_dir_unique("wrapper-world-writable");
+        let target = dir.join("work");
+        let wrapper_path = WrapperPath::new(&target.to_string_lossy()).unwrap();
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-open"));
+        let mut plan = WrapperPlan::new("test");
+        plan.env_vars
+            .push(("CLAUDE_CONFIG_DIR".to_owned(), inst.config_root.to_string()));
+        let (content, _) = generate_shell_wrapper(&inst, &plan).unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o777);
+        let err = write_wrapper(&wrapper_path, &content).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir {
+                    path,
+                    mode: 0o777
+                }) if *path == dir
+            ),
+            "{err:?}"
+        );
+        assert!(
+            !target.exists(),
+            "no wrapper may land in a directory others can write to"
+        );
+
+        set_mode(0o755);
+        write_wrapper(&wrapper_path, &content).unwrap();
+        assert!(is_owned_wrapper(&target, None));
+
+        // A refused repair of the owned wrapper takes no backup either.
+        set_mode(0o777);
+        let refused = write_wrapper(&wrapper_path, &content);
+        assert!(
+            matches!(
+                &refused,
+                Err(CoreError::Config(
+                    superai_config::ConfigError::WorldWritableDir { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // A directory created for the launcher is closed to other users,
+        // whatever the umask.
+        set_mode(0o755);
+        let new_dir = dir.join("new/bin");
+        let new_path = WrapperPath::new(&new_dir.join("work").to_string_lossy()).unwrap();
+        write_wrapper(&new_path, &content).unwrap();
+        let mode = std::fs::metadata(&new_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o022, 0, "launcher directory mode {mode:o}");
+    }
+
     /// WRP-08: ownership = parseable marker + digest; a forged comment
     /// containing the marker substrings is NOT owned.
     #[test]
@@ -1959,5 +2048,45 @@ mod tests {
         verify_wrapper(path_a.as_path(), &inst_a, &plan_a).unwrap();
         verify_wrapper(path_b.as_path(), &inst_b, &plan_b).unwrap();
         assert!(verify_wrapper(path_a.as_path(), &inst_b, &plan_b).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_wrapper_dir_under_world_writable_parent_is_refused_without_creating_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_util::temp_dir_unique("wrapper-open-parent");
+        let open = dir.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let new_bin = open.join("new_bin");
+
+        let check_err = check_wrapper_dir(&new_bin).unwrap_err();
+        assert!(
+            matches!(
+                &check_err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir {
+                    path,
+                    mode: 0o777,
+                }) if *path == open
+            ),
+            "{check_err:?}"
+        );
+
+        let ensure_err = ensure_wrapper_dir(&new_bin).unwrap_err();
+        assert!(
+            matches!(
+                &ensure_err,
+                CoreError::Config(superai_config::ConfigError::WorldWritableDir {
+                    path,
+                    mode: 0o777,
+                }) if *path == open
+            ),
+            "{ensure_err:?}"
+        );
+        assert!(
+            !new_bin.exists(),
+            "ensure_wrapper_dir must not create directories under a world-writable parent"
+        );
     }
 }

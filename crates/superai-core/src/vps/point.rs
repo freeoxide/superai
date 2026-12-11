@@ -99,7 +99,10 @@ fn bundled_provider(provider_id: &str) -> Result<ProviderDefinition, VpsError> {
         .ok_or_else(|| {
             crate::vps::validation(
                 "point",
-                format!("no bundled provider named `{provider_id}`"),
+                format!(
+                    "no bundled provider named `{provider_id}`; a stored definition cannot be \
+                     pointed at a deployment, since only its base URL would move"
+                ),
             )
         })
 }
@@ -110,14 +113,7 @@ mod tests {
     use crate::ids::{HarnessId, InstanceId, InstanceName};
     use crate::paths::AbsolutePath;
     use crate::state::{InstanceOrigin, Isolation, Ownership};
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("superai-vps-point-{tag}-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_util::temp_dir_unique;
 
     fn claude_instance(root: &Path) -> Instance {
         Instance {
@@ -138,7 +134,7 @@ mod tests {
 
     #[test]
     fn pointing_writes_the_base_url_through_the_render_commit() {
-        let root = temp_dir("write");
+        let root = temp_dir_unique("vps-point-write");
         let instance = claude_instance(&root);
         let adapter = crate::harness_catalog::adapter_for_id_fold("claude-code").unwrap();
 
@@ -168,7 +164,7 @@ mod tests {
 
     #[test]
     fn unknown_providers_and_instances_refuse_typed() {
-        let root = temp_dir("refuse");
+        let root = temp_dir_unique("vps-point-refuse");
         let instance = claude_instance(&root);
         let adapter = crate::harness_catalog::adapter_for_id_fold("claude-code").unwrap();
         let err = point_instance_at(&instance, adapter.as_ref(), "no-such-provider", "https://x")

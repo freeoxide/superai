@@ -55,6 +55,11 @@ pub const OWNED_SELECTORS: &[&str] = &[
     "remote_control",
 ];
 
+// The wrapper sets XDG_CONFIG_HOME to `<root>/config`, and the CLI reads its
+// files from `<XDG_CONFIG_HOME>/kilo/`, so each id carries both directories.
+const GLOBAL_SURFACE: &str = "config/kilo/kilo.jsonc";
+const TUI_SURFACE: &str = "config/kilo/tui.jsonc";
+
 /// Concrete adapter for the Kilo CLI.
 #[derive(Debug, Clone)]
 pub struct KilocodeCliAdapter {
@@ -222,7 +227,7 @@ impl Adapter for KilocodeCliAdapter {
             "~/.config/kilo/kilo.jsonc",
         );
         let mut global = ConfigSurface::new(
-            "kilo.jsonc",
+            GLOBAL_SURFACE,
             global_resolver,
             DocumentKind::Jsonc,
             ConfigScope::User,
@@ -254,7 +259,7 @@ impl Adapter for KilocodeCliAdapter {
             "~/.config/kilo/tui.jsonc",
         );
         let mut tui = ConfigSurface::new(
-            "tui.jsonc",
+            TUI_SURFACE,
             tui_resolver,
             DocumentKind::Jsonc,
             ConfigScope::User,
@@ -346,10 +351,14 @@ impl Adapter for KilocodeCliAdapter {
         super::skill_modes_link_first()
     }
 
+    fn provider_shape(&self) -> Option<crate::adapter::ProviderShape> {
+        Some(crate::adapter::ProviderShape::OpenCodeProviderMap)
+    }
+
     fn mcp_decl(&self) -> Option<crate::adapter::McpAdapterDecl> {
         Some(
             crate::adapter::McpAdapterDecl::new(
-                "kilo.jsonc",
+                GLOBAL_SURFACE,
                 "mcp",
                 DocumentKind::Jsonc,
                 ConfigScope::User,
@@ -378,7 +387,10 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
-    use super::{HARNESS_ID_STR, KilocodeCliAdapter, OWNED_SELECTORS, XDG_CONFIG_ENV_VAR};
+    use super::{
+        GLOBAL_SURFACE, HARNESS_ID_STR, KilocodeCliAdapter, OWNED_SELECTORS, TUI_SURFACE,
+        XDG_CONFIG_ENV_VAR,
+    };
     use crate::adapter::{Adapter, ConfigScope, DocumentKind, SurfaceOwnership};
     use crate::error::CoreError;
     use crate::ids::{HarnessId, InstanceId, InstanceName};
@@ -476,8 +488,8 @@ mod tests {
         assert!(surfaces.len() >= 4);
         let global = surfaces
             .iter()
-            .find(|s| s.id == "kilo.jsonc")
-            .expect("kilo.jsonc surface must exist");
+            .find(|s| s.id == GLOBAL_SURFACE)
+            .expect("the global kilo.jsonc surface must exist");
         assert_eq!(global.kind, DocumentKind::Jsonc);
         assert_eq!(global.ownership, SurfaceOwnership::UserEditable);
         assert_eq!(global.scope, ConfigScope::User);
@@ -486,7 +498,7 @@ mod tests {
             assert!(global.owned_selectors.contains(&(*sel).to_owned()));
         }
 
-        for other in ["project kilo.jsonc", "tui.jsonc", "inline config"] {
+        for other in ["project kilo.jsonc", TUI_SURFACE, "inline config"] {
             assert!(surfaces.iter().any(|s| s.id == other), "missing {other}");
         }
 
@@ -518,10 +530,50 @@ mod tests {
         let a = adapter();
         let exclusions = a.plan_mirror_exclusions();
         let is_excluded = |file: &str| crate::adapters::exclusion_matches(&exclusions, file);
-        assert!(!is_excluded("kilo.jsonc"));
-        assert!(!is_excluded("tui.jsonc"));
+        assert!(!is_excluded(GLOBAL_SURFACE));
+        assert!(!is_excluded(TUI_SURFACE));
         assert!(is_excluded("sessions/abc.json"));
         assert!(is_excluded("state.db"));
+    }
+
+    /// Each surface sits where its own resolver says under the wrapper's
+    /// `XDG_CONFIG_HOME`, and the MCP dest is the global file.
+    #[test]
+    fn wrapper_and_surfaces_agree_on_where_kilo_reads() {
+        let a = adapter();
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".kilo-work"));
+        let config_home = a
+            .plan_wrapper(&inst)
+            .unwrap()
+            .env_vars
+            .into_iter()
+            .find(|(name, _)| name == XDG_CONFIG_ENV_VAR)
+            .map(|(_, value)| PathBuf::from(value))
+            .unwrap();
+        assert_eq!(config_home, inst.config_root.as_path().join("config"));
+        let root = inst.config_root.as_path();
+        let surfaces = a.config_surfaces();
+        for surface in surfaces
+            .iter()
+            .filter(|surface| surface.path_resolver.linux.is_some())
+        {
+            let hint = surface.path_resolver.linux.as_deref().unwrap();
+            let reads = PathBuf::from(hint.replace(
+                &format!("${XDG_CONFIG_ENV_VAR}"),
+                &config_home.display().to_string(),
+            ));
+            assert_eq!(root.join(&surface.id), reads, "{}", surface.id);
+            assert!(!surface.owned_selectors.is_empty(), "{}", surface.id);
+        }
+        let reads = config_home.join("kilo").join("kilo.jsonc");
+        assert!(
+            surfaces
+                .iter()
+                .any(|surface| root.join(&surface.id) == reads),
+            "a surface addresses the file the CLI reads"
+        );
+        let decl = a.mcp_decl().unwrap();
+        assert_eq!(root.join(&decl.dest_file), reads);
     }
 
     #[test]
@@ -667,7 +719,7 @@ mod tests {
     fn mcp_decl_is_read_only_jsonc() {
         let a = adapter();
         let decl = a.mcp_decl().unwrap();
-        assert_eq!(decl.dest_file, "kilo.jsonc");
+        assert_eq!(decl.dest_file, GLOBAL_SURFACE);
         assert_eq!(decl.dest_key, "mcp");
         assert_eq!(decl.kind, DocumentKind::Jsonc);
         assert!(

@@ -1248,13 +1248,7 @@ mod tests {
     #[cfg(unix)]
     fn npm_probe_resolves_the_first_path_entry_and_never_the_working_directory() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "superai-wb-npm-{}-{:x}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis())
-        ));
+        let dir = crate::test_util::temp_dir_unique("wb-npm");
         for (sub, version) in [("a", "1.0.1"), ("b", "2.0.2")] {
             let bin_dir = dir.join(sub);
             std::fs::create_dir_all(&bin_dir).unwrap();
@@ -1274,7 +1268,6 @@ mod tests {
         );
         // Only the given PATH is consulted: no ambient fallback, no cwd.
         assert_eq!(WorkBuddyAdapter::probe_npm_version_from("".as_ref()), None);
-        drop(std::fs::remove_dir_all(&dir));
     }
 
     fn fixtures_root() -> PathBuf {

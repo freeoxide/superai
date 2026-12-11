@@ -1,11 +1,12 @@
 //! opencode v2 history reader tests (USG-03): event mapping, malformed-row
 //! counts, credential isolation, fork dedup, read-only open.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use jiff::Timestamp;
     use rusqlite::{Connection, params};
@@ -20,8 +21,6 @@ mod tests {
     use superai_usage::cost::UsageEvent;
     use superai_usage::reader::opencode::{OpenCodeError, scan_history};
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     const CANARY: &str = "CANARY-sk-oc-leak-0001";
     const BASE_MS: i64 = 1_769_989_200_000;
     const FULL_USAGE: &str = r#"{"model":{"providerID":"anthropic","id":"claude-sonnet-4-5"},"tokens":{"input":120,"output":80,"reasoning":40,"cache":{"read":500,"write":10}}}"#;
@@ -31,17 +30,7 @@ mod tests {
     const ZERO_USAGE: &str = r#"{"model":{"providerID":"custom-gw","id":"some-internal-model"},"tokens":{"input":0,"output":0,"reasoning":0}}"#;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-usage-opencode-{tag}-{}-{n}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("usage-opencode", tag)
     }
 
     fn ms(epoch_ms: i64) -> Timestamp {
@@ -53,6 +42,7 @@ mod tests {
             timestamp: ms(at_ms),
             provider: "anthropic".to_owned(),
             model: "claude-sonnet-4-5".to_owned(),
+            session_id: Some("s1".to_owned()),
             input_tokens: 120,
             output_tokens: 120,
             cache_read_tokens: Some(500),
@@ -132,6 +122,7 @@ mod tests {
             timestamp: ms(BASE_MS + 3_000),
             provider: "openai".to_owned(),
             model: "gpt-5.1".to_owned(),
+            session_id: Some("s1".to_owned()),
             input_tokens: 10,
             output_tokens: 5,
             cache_read_tokens: None,
@@ -228,6 +219,44 @@ mod tests {
             "forked copy of an ancestor message must not double-count"
         );
         assert_eq!(usage.events.len(), 2);
+        let forked = usage
+            .events
+            .iter()
+            .find(|e| e.timestamp == ms(BASE_MS + 150_000))
+            .unwrap_or_else(|| panic!("forked session message missing: {:?}", usage.events));
+        assert_eq!(forked.session_id.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn multiple_sessions_carry_their_own_session_ids() {
+        let fixture = Fixture::new("multi-session");
+        fixture.session("sess-a", None, BASE_MS);
+        fixture.session("sess-b", None, BASE_MS + 10_000);
+        fixture.message("m1", "sess-a", "assistant", BASE_MS + 1_000, FULL_USAGE);
+        fixture.message(
+            "m2",
+            "sess-b",
+            "assistant",
+            BASE_MS + 11_000,
+            NO_CACHE_USAGE,
+        );
+        let path = fixture.done();
+
+        let usage = scan_history(&path).unwrap_or_else(|e| panic!("scan: {e}"));
+
+        assert_eq!(usage.events.len(), 2);
+        let a = usage
+            .events
+            .iter()
+            .find(|e| e.model == "claude-sonnet-4-5")
+            .unwrap_or_else(|| panic!("sess-a event missing"));
+        assert_eq!(a.session_id.as_deref(), Some("sess-a"));
+        let b = usage
+            .events
+            .iter()
+            .find(|e| e.model == "gpt-5.1")
+            .unwrap_or_else(|| panic!("sess-b event missing"));
+        assert_eq!(b.session_id.as_deref(), Some("sess-b"));
     }
 
     #[test]
@@ -341,6 +370,33 @@ mod tests {
         for event in &usage.events {
             assert_eq!(event.input_tokens, 120);
         }
+    }
+
+    #[test]
+    fn session_ids_past_the_1024_byte_cap_are_dropped_without_losing_events() {
+        let fixture = Fixture::new("session-id-cap");
+        let at_cap = "s".repeat(1024);
+        let over_cap = "x".repeat(1025);
+        fixture.session(&at_cap, None, BASE_MS);
+        fixture.session(&over_cap, None, BASE_MS);
+        fixture.message("m1", &at_cap, "assistant", BASE_MS + 1_000, NO_CACHE_USAGE);
+        fixture.message(
+            "m2",
+            &over_cap,
+            "assistant",
+            BASE_MS + 2_000,
+            NO_CACHE_USAGE,
+        );
+        let path = fixture.done();
+
+        let usage = scan_history(&path).unwrap_or_else(|e| panic!("scan: {e}"));
+        assert_eq!(usage.unscanned_records, 0);
+        assert_eq!(usage.events.len(), 2);
+        assert_eq!(usage.events[0].session_id.as_deref(), Some(at_cap.as_str()));
+        assert_eq!(
+            usage.events[1].session_id, None,
+            "a 1025-byte session id must be dropped rather than truncated"
+        );
     }
 
     fn corrupt_pages_from(path: &std::path::Path, first_page: usize) {

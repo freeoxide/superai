@@ -2,6 +2,8 @@
 //! documentation links that resolve, and the data-only onboarding proof
 //! mirroring subplan 07's `data_only_adding_provider_requires_no_code_change`.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -62,31 +64,25 @@ mod tests {
         "zed",
     ];
 
-    // Subplan 15 USG-09: one id per `poll_*` function in poller.rs. A
-    // provider the crate polls must declare where its usage truth lives.
-    const POLLED_PROVIDERS: &[&str] = &[
-        "cline-pass",
-        "deepseek",
-        "factory",
-        "kilo",
-        "minimax",
-        "mistral",
-        "openrouter",
-        "warp",
-        "zed",
+    // Subplan 15 USG-09: (pub poll_* fn in src/poller.rs, registry provider id).
+    // Verified against src/poller.rs below so adding a poller without a
+    // registry endpoint fails the test.
+    const POLLED_PROVIDERS: &[(&str, &str)] = &[
+        ("poll_clinepass", "cline-pass"),
+        ("poll_codex_plan", "codex"),
+        ("poll_deepseek", "deepseek"),
+        ("poll_factory", "factory"),
+        ("poll_gemini_plan", "gemini"),
+        ("poll_kilo", "kilo"),
+        ("poll_minimax", "minimax"),
+        ("poll_mistral", "mistral"),
+        ("poll_openrouter", "openrouter"),
+        ("poll_warp", "warp"),
+        ("poll_zed", "zed"),
     ];
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "superai-usage-registry-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("usage-registry", tag)
     }
 
     fn copy_fixture_into(fixture: &str, dir: &Path) {
@@ -165,9 +161,28 @@ mod tests {
 
     #[test]
     fn every_polled_provider_declares_an_endpoint_in_the_bundled_seed() {
+        let poller_src =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/poller.rs"))
+                .unwrap_or_else(|e| panic!("read src/poller.rs: {e}"));
+        let mut discovered: Vec<&str> = poller_src
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim_start().strip_prefix("pub fn ")?;
+                let name = rest.split('(').next()?.trim();
+                name.starts_with("poll_").then_some(name)
+            })
+            .collect();
+        discovered.sort_unstable();
+        let mut mapped: Vec<&str> = POLLED_PROVIDERS.iter().map(|(name, _)| *name).collect();
+        mapped.sort_unstable();
+        assert_eq!(
+            discovered, mapped,
+            "every pub fn poll_* in src/poller.rs must map to a registry id in POLLED_PROVIDERS"
+        );
+
         let registry =
             UsageRegistry::bundled().unwrap_or_else(|e| panic!("bundled seed invalid: {e:?}"));
-        for id in POLLED_PROVIDERS {
+        for (_, id) in POLLED_PROVIDERS {
             let entry = registry
                 .entries()
                 .find(|e| e.id.as_str() == *id)

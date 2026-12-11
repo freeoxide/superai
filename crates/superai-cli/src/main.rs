@@ -1,6 +1,8 @@
 //! Layer 4: interface. Placeholder CLI until the GPUI interface exists;
 //! nothing below this crate knows an interface exists.
 
+#[cfg(test)]
+mod test_util;
 mod usage;
 mod vps;
 

@@ -4,11 +4,12 @@
 //! `cargo test -p superai-usage --test abuse_punted_leaks -- --ignored`
 //! and remove the `#[ignore]` once the owner lands the fix.
 
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use jiff as _;
     use rusqlite as _;
@@ -23,17 +24,8 @@ mod tests {
     use thiserror as _;
     use ureq as _;
 
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn temp_dir(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "superai-abuse-punted-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("temp dir {}: {e}", dir.display()));
-        dir
+        crate::common::temp_dir("abuse-punted", tag)
     }
 
     #[ignore = "PUNTED, owning slice: the registry (USG-07, src/registry.rs). RegistryError::Parse forwards serde_json's message, which echoes the offending artifact VALUE; bound or redact the reason the way bound_reason does in llmproxy.rs"]
