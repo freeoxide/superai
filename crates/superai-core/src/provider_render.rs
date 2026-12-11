@@ -19,7 +19,7 @@ use crate::adapter::{Adapter, ConfigSurface, DocumentKind, ProviderShape};
 use crate::error::{CoreError, Result};
 use crate::ids::ProviderId;
 use crate::instance::Instance;
-use crate::provider::{ApiKeySink, Modality, Protocol, ProviderDefinition};
+use crate::provider::{ApiKeySink, ApiKeySinkKind, Modality, Protocol, ProviderDefinition};
 use crate::provider_writes::{ProviderWrite, ProviderWriteBackup};
 use crate::template::Template;
 
@@ -573,6 +573,7 @@ fn render_provider_with_surfaces(
     let model_default = effective_default_model(provider, template);
     let mut operations: Vec<EngineOperation> = Vec::new();
     let mut auth_env_var_out: Option<String> = None;
+    let mut wrote_api_key = false;
 
     match strategy {
         RenderStrategy::EnvKeys => {
@@ -766,6 +767,7 @@ fn render_provider_with_surfaces(
                 Ok(entry) => entry,
                 Err(reason) => return unsupported(reason),
             };
+            wrote_api_key = entry.options.contains_key("apiKey");
             let model = match model_default {
                 Some(model) => match map_model(provider, "default model", &model) {
                     Ok(model) => Some(Value::String(model)),
@@ -844,19 +846,35 @@ fn render_provider_with_surfaces(
                 owned_keys.clone(),
             ));
             let models_path = format!("{table}.available_models");
+            let positive = |tokens: Option<u64>| tokens.filter(|tokens| *tokens > 0);
             for model in &provider.model_list {
                 if model.status == crate::provider::ModelStatus::Retired {
                     continue;
                 }
-                // Zed takes `max_tokens` as the context window of a custom
-                // model, so a model without one cannot be listed.
-                let Some(window) = model.limits.context_tokens.filter(|window| *window > 0) else {
+                // `max_tokens` is the shared prompt-plus-reply window Zed
+                // reserves the reply from, so prompt capacity plus output.
+                let prompt = positive(model.limits.input_tokens)
+                    .or_else(|| positive(model.limits.context_tokens));
+                let Some(prompt) = prompt else {
                     warnings.push(format!(
                         "model `{}` of provider `{}` declares no context window; zed requires one, so it is left out of `available_models`",
                         model.id, provider.id
                     ));
                     continue;
                 };
+                let prompt = match positive(model.limits.context_tokens) {
+                    Some(ctx) if prompt > ctx => ctx,
+                    _ => prompt,
+                };
+                let output = positive(model.limits.output_tokens);
+                let window = output.map_or(Some(prompt), |out| prompt.checked_add(out));
+                if window.is_none() {
+                    warnings.push(format!(
+                        "model `{}` of provider `{}` prompt plus output window overflows; zed requires one, so it is left out of `available_models`",
+                        model.id, provider.id
+                    ));
+                }
+                let Some(window) = window else { continue };
                 let mut item = serde_json::Map::new();
                 item.insert("name".to_owned(), Value::String(model.id.clone()));
                 item.insert(
@@ -867,6 +885,20 @@ fn render_provider_with_surfaces(
                     )),
                 );
                 item.insert("max_tokens".to_owned(), Value::from(window));
+                if let Some(out) = output {
+                    item.insert("max_output_tokens".to_owned(), Value::from(out));
+                }
+                // Written whole: Zed's capabilities fields have no per-field defaults.
+                item.insert(
+                    "capabilities".to_owned(),
+                    serde_json::json!({
+                        "tools": model.supports_tools,
+                        "images": model.input_modalities.contains(&Modality::Image),
+                        "parallel_tool_calls": false,
+                        "prompt_cache_key": false,
+                        "chat_completions": true,
+                    }),
+                );
                 // Zed offers its thinking toggle only when `reasoning_effort` is
                 // set and not `none`; models without explicit levels default to `high`.
                 if model.supports_reasoning {
@@ -924,8 +956,16 @@ fn render_provider_with_surfaces(
         }
     }
 
-    let auth_sink = crate::provider::resolve_api_key_sink_in(surfaces, &adapter.id()).ok();
-    if auth_sink.is_none() {
+    let resolved_sink = crate::provider::resolve_api_key_sink_in(surfaces, &adapter.id()).ok();
+    let auth_sink = resolved_sink.or_else(|| {
+        wrote_api_key.then(|| ApiKeySink {
+            kind: ApiKeySinkKind::ConfigField,
+            surface_id: surface.id.clone(),
+            selector: format!("provider.{}.options.apiKey", provider.id),
+            description: format!("env reference at `provider.{}.options.apiKey`", provider.id),
+        })
+    });
+    if auth_sink.is_none() && strategy != RenderStrategy::ProviderMap {
         warnings.push(format!(
             "harness `{}` declares no config/env key sink; auth placement may require external login",
             adapter.id()
@@ -1262,7 +1302,7 @@ pub fn inspect_effective_provider(
     surfaces.sort_by_key(|s| s.precedence);
 
     for surface in &surfaces {
-        let path = instance.config_root.as_path().join(&surface.id);
+        let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
         let Some(value) = load_surface_value(&path, surface.kind)? else {
             continue;
         };
@@ -1655,12 +1695,8 @@ impl EditLines {
 
     /// `changed` for a list of the harness's own words, which as an array it would
     /// hide. A list on disk shows only as strings, each shown as it stands.
-    fn changed_words(&mut self, selector: &str, old: Option<&Value>, new: &[Modality]) {
-        let new = Value::Array(
-            new.iter()
-                .map(|modality| Value::String(modality.to_string()))
-                .collect(),
-        );
+    fn changed_words(&mut self, selector: &str, old: Option<&Value>, new: &[String]) {
+        let new = Value::Array(new.iter().map(|word| Value::String(word.clone())).collect());
         if is_secret_selector(selector) {
             return self.changed(selector, old, &new);
         }
@@ -1808,7 +1844,7 @@ fn plan_change(
             .iter()
             .any(|s| s.eq_ignore_ascii_case(needle))
     };
-    let path = instance.config_root.as_path().join(&surface.id);
+    let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
     let current =
         load_surface_value(&path, surface.kind)?.unwrap_or(Value::Object(serde_json::Map::new()));
     let mut ops: Vec<EngineOperation> = Vec::new();
@@ -2082,7 +2118,7 @@ fn plan_change(
                 // only where the write record names the removed provider as their writer.
                 let (record, _) = crate::provider_writes::load(instance)?;
                 let mut take = |selector: &str| {
-                    let Some(value @ Value::String(_)) = value_at(&current, selector) else {
+                    let Some(value) = value_at(&current, selector) else {
                         return;
                     };
                     let by_removed = record.writes.iter().any(|write| {
@@ -2112,6 +2148,16 @@ fn plan_change(
                 }
                 for selector in env_model_slots(adapter, owned("model")) {
                     take(selector);
+                }
+                if ops.is_empty() {
+                    return Err(CoreError::UnsupportedOperation {
+                        harness: adapter.id().to_string(),
+                        operation: "remove_provider".to_owned(),
+                        reason: format!(
+                            "provider `{provider_id}` wrote nothing recorded on `{}` that is still there to remove",
+                            surface.id
+                        ),
+                    });
                 }
             } else if strategy == RenderStrategy::ClineOpenAiCompatible {
                 remove_cline_provider(&current, &surface.id, &owned_keys, &mut ops, &mut diff)?;
@@ -2499,6 +2545,48 @@ fn model_modalities(
     ]
 }
 
+/// Declared words merged with the base entry's, diffed per leaf.
+fn planned_modalities(
+    diff: &mut EditLines,
+    model_path: &str,
+    base: Option<&Value>,
+    modalities: [(&'static str, Option<&[Modality]>); 2],
+) -> Vec<(&'static str, Option<Vec<String>>)> {
+    let base_modalities = base.and_then(|base| base.get("modalities"));
+    let mut planned = Vec::new();
+    for (leaf, list) in modalities {
+        match list {
+            Some(declared) => {
+                let existing = base_modalities.and_then(|declared| declared.get(leaf));
+                let words = merged_words(declared, existing);
+                diff.changed_words(&format!("{model_path}.modalities.{leaf}"), existing, &words);
+                planned.push((leaf, Some(words)));
+            }
+            None => planned.push((leaf, None)),
+        }
+    }
+    planned
+}
+
+/// Declared words first, then the user's existing string words, each once.
+fn merged_words(declared: &[Modality], existing: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for modality in declared {
+        let word = modality.to_string();
+        if !out.contains(&word) {
+            out.push(word);
+        }
+    }
+    if let Some(Value::Array(words)) = existing {
+        for word in words.iter().filter_map(Value::as_str) {
+            if !out.iter().any(|seen| seen == word) {
+                out.push(word.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// The object the entry has under `key`, or an empty one to fill.
 fn leaf_object(
     current: Option<&Value>,
@@ -2519,7 +2607,7 @@ fn model_entry(
     path: &str,
     name: Value,
     limits: [(&'static str, Option<u64>); 2],
-    modalities: [(&'static str, Option<&[Modality]>); 2],
+    modalities: &[(&'static str, Option<Vec<String>>)],
     current: Option<&Value>,
     surface_id: &str,
 ) -> Result<serde_json::Map<String, Value>> {
@@ -2540,13 +2628,13 @@ fn model_entry(
     }
     if modalities.iter().any(|(_, list)| list.is_some()) {
         let mut declared = leaf_object(current, path, "modalities", surface_id)?;
-        for (leaf, list) in modalities {
-            if let Some(list) = list {
-                let words = list
+        for (leaf, words) in modalities {
+            if let Some(words) = words {
+                let words = words
                     .iter()
-                    .map(|modality| Value::String(modality.to_string()))
+                    .map(|word| Value::String(word.clone()))
                     .collect();
-                declared.insert(leaf.to_owned(), Value::Array(words));
+                declared.insert(leaf.to_string(), Value::Array(words));
             }
         }
         entry.insert("modalities".to_owned(), Value::Object(declared));
@@ -2607,23 +2695,14 @@ fn plan_model_list(
                 );
             }
         }
-        let base_modalities = base.and_then(|base| base.get("modalities"));
-        for (leaf, list) in modalities {
-            if let Some(list) = list {
-                diff.changed_words(
-                    &format!("{model_path}.modalities.{leaf}"),
-                    base_modalities.and_then(|declared| declared.get(leaf)),
-                    list,
-                );
-            }
-        }
+        let merged_modalities = planned_modalities(&mut *diff, &model_path, base, modalities);
         merged.insert(
             model.id.clone(),
             Value::Object(model_entry(
                 &model_path,
                 name,
                 limits,
-                modalities,
+                &merged_modalities,
                 base,
                 &surface.id,
             )?),
@@ -2670,7 +2749,7 @@ pub fn preview_provider_change(
     let surface_id = target_surface(&surfaces, adapter).map(|(s, _)| s.id);
     match surface_id {
         Ok(surface_id) => {
-            let path = instance.config_root.as_path().join(&surface_id);
+            let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface_id);
             match plan_change(instance, adapter, change, &surfaces) {
                 Ok(plan) => ProviderChangePreview {
                     surface_id,
@@ -3274,7 +3353,7 @@ pub fn commit_provider_change(
             reason: "change produced no operations".to_owned(),
         });
     }
-    let path = instance.config_root.as_path().join(&surface.id);
+    let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
     let new_bytes = render_surface_bytes(&path, kind, &ops, adapter.id().as_str())?;
     let mut written = write_surface(
         "provider-change",
@@ -3567,7 +3646,7 @@ fn plan_unwire(
                 first.surface
             ),
         })?;
-    let path = instance.config_root.as_path().join(&surface.id);
+    let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
     let current =
         load_surface_value(&path, surface.kind)?.unwrap_or(Value::Object(serde_json::Map::new()));
     let mut restore = Restore {
@@ -7090,7 +7169,7 @@ wire_api = "chat"
     }
 
     /// With nothing recorded as the removed provider's, a removal on an env-key
-    /// surface takes nothing: an endpoint written by hand stays, and the commit refuses.
+    /// surface is refused at preview and commit alike; hand-written values stay.
     #[test]
     fn a_removal_without_a_record_takes_nothing_the_user_wrote() {
         let dir = tmp_dir("claude-removal-unrecorded");
@@ -7111,20 +7190,127 @@ wire_api = "chat"
         };
 
         let preview = preview_provider_change(&instance, &adapter, &removal);
+        assert!(!preview.supported, "{preview:?}");
+        assert!(preview.edits.is_empty(), "{preview:?}");
+        let reason = preview.unsupported_reason.as_deref().unwrap_or_default();
         assert!(
-            preview.edits.iter().all(|line| line.contains(": keeps ")),
-            "nothing is removed or written: {preview:?}"
+            reason.contains("any-prov") && reason.contains("settings.json"),
+            "{reason}"
         );
-        assert!(
-            commit_provider_change(
+        match commit_provider_change(
+            &instance,
+            &adapter,
+            &removal,
+            &ProviderChangeOptions::default(),
+        ) {
+            Err(CoreError::UnsupportedOperation {
+                operation,
+                reason: commit_reason,
+                ..
+            }) => {
+                assert_eq!(operation, "remove_provider");
+                assert_eq!(commit_reason, reason);
+            }
+            Err(other) => panic!("expected UnsupportedOperation, got {other:?}"),
+            Ok(outcome) => panic!(
+                "a removal with nothing to take commits: {:?}",
+                outcome.applied
+            ),
+        }
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), seed);
+        assert_eq!(entries_under(&instance), ["settings.json"]);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The write record, not the JSON type, decides ownership: a recorded endpoint
+    /// goes whatever its value is, with the diff line redacted by type policy.
+    #[test]
+    fn a_removal_takes_a_recorded_endpoint_of_any_json_type() {
+        let cases: [(Value, &str, bool); 5] = [
+            (serde_json::json!(123), "123", false),
+            (serde_json::json!(true), "true", false),
+            (Value::Null, "null", false),
+            (serde_json::json!({"x": 1}), "[REDACTED]", true),
+            (serde_json::json!(["x"]), "[REDACTED]", true),
+        ];
+        for (index, (endpoint, shown, redacted)) in cases.iter().enumerate() {
+            let dir = tmp_dir(&format!("claude-removal-nonstring-{index}"));
+            let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+            let instance = instance_in(&dir, "claude-code", &format!("nonstring-{index}"));
+            let settings = instance.config_root.as_path().join("settings.json");
+            commit_add(
+                &instance,
+                &adapter,
+                &provider_with_roles("tier-prov", &[("haiku", "model-a")]),
+            );
+            let mut current: Value =
+                serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            current["env"]["ANTHROPIC_BASE_URL"] = endpoint.clone();
+            current["env"]["MY_HAND_KEY"] = Value::String("keep-me".to_owned());
+            std::fs::write(&settings, serde_json::to_string(&current).unwrap()).unwrap();
+
+            let removal = ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("tier-prov").unwrap(),
+                reassign_to: None,
+            };
+            let preview = preview_provider_change(&instance, &adapter, &removal);
+            assert!(preview.supported, "case {index}: {preview:?}");
+            let line = format!("env.ANTHROPIC_BASE_URL: {shown} -> (removed)");
+            assert!(preview.edits.contains(&line), "case {index}: {preview:?}");
+            assert_eq!(
+                preview
+                    .redacted_fields
+                    .contains(&"env.ANTHROPIC_BASE_URL".to_owned()),
+                *redacted,
+                "case {index}: {preview:?}"
+            );
+            let outcome = commit_provider_change(
                 &instance,
                 &adapter,
                 &removal,
                 &ProviderChangeOptions::default(),
             )
-            .is_err(),
-            "a removal with nothing to take commits"
-        );
+            .unwrap();
+            assert!(outcome.applied.contains(&line), "case {index}");
+            let after: Value =
+                serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            assert!(
+                after["env"].get("ANTHROPIC_BASE_URL").is_none(),
+                "case {index}: {after}"
+            );
+            assert_eq!(after["env"]["MY_HAND_KEY"], "keep-me", "case {index}");
+            let record = record_of(&instance);
+            let still_recorded = record["writes"].as_array().unwrap().iter().any(|write| {
+                write["provider"] == "tier-prov" && write["selector"] == "env.ANTHROPIC_BASE_URL"
+            });
+            assert!(!still_recorded, "case {index}: {record}");
+            drop(std::fs::remove_dir_all(&dir));
+        }
+    }
+
+    /// A hand-written non-string endpoint with no record is not the removed
+    /// provider's to take, whatever its type.
+    #[test]
+    fn a_removal_without_a_record_keeps_a_non_string_endpoint() {
+        let dir = tmp_dir("claude-removal-nonstring-unrecorded");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "nonstring-unrecorded");
+        let settings = instance.config_root.as_path().join("settings.json");
+        let seed = r#"{"env": {"ANTHROPIC_BASE_URL": 123, "MY_HAND_KEY": "keep-me"}}"#;
+        std::fs::write(&settings, seed).unwrap();
+        let removal = ProviderChange::RemoveProvider {
+            provider_id: &ProviderId::new("any-prov").unwrap(),
+            reassign_to: None,
+        };
+        let preview = preview_provider_change(&instance, &adapter, &removal);
+        assert!(!preview.supported, "{preview:?}");
+        commit_provider_change(
+            &instance,
+            &adapter,
+            &removal,
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), seed);
         assert_eq!(entries_under(&instance), ["settings.json"]);
         drop(std::fs::remove_dir_all(&dir));
@@ -7529,6 +7715,93 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// A sync unions the declared words with the user's own: a hand-added
+    /// `pdf` or custom word on a declared leaf survives, once.
+    #[test]
+    fn a_model_list_sync_keeps_a_users_modality_words() {
+        let dir = tmp_dir("model-list-modalities-keep");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "modalities-keep");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let seeded = r#"{"provider": {"list-prov": {"models": {"glm-4.5": {
+          "name": "Old",
+          "modalities": {"input": ["text", "pdf", "custom-word", "pdf"]}
+        }}}}}"#;
+        std::fs::write(&config, seeded).unwrap();
+        let mut provider = listed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].input_modalities = vec![Modality::Text, Modality::Image];
+        provider.model_list[0].output_modalities = vec![Modality::Text];
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert!(
+            preview.edits.iter().any(|line| line
+                == "provider.list-prov.models.glm-4.5.modalities.input: [\"text\",\"pdf\",\"custom-word\",\"pdf\"] -> [\"text\",\"image\",\"pdf\",\"custom-word\"]"),
+            "{:?}",
+            preview.edits
+        );
+
+        commit_sync(&instance, &adapter, &provider).unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["provider"]["list-prov"]["models"]["glm-4.5"]["modalities"],
+            serde_json::json!({"input": ["text", "image", "pdf", "custom-word"], "output": ["text"]})
+        );
+
+        let first = std::fs::read_to_string(&config).unwrap();
+        commit_sync(&instance, &adapter, &provider).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), first);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A model that declares `pdf` syncs the word onto the leaf.
+    #[test]
+    fn a_model_list_sync_writes_a_declared_pdf_modality() {
+        let dir = tmp_dir("model-list-modalities-pdf");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "modalities-pdf");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let seeded = r#"{"provider": {"list-prov": {"models": {"glm-4.5": {
+          "name": "Old",
+          "modalities": {"input": ["text"]}
+        }}}}}"#;
+        std::fs::write(&config, seeded).unwrap();
+        let mut provider = listed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].input_modalities = vec![Modality::Text, Modality::Pdf];
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert!(
+            preview.edits.iter().any(|line| line
+                == "provider.list-prov.models.glm-4.5.modalities.input: [\"text\"] -> [\"text\",\"pdf\"]"),
+            "{:?}",
+            preview.edits
+        );
+        commit_sync(&instance, &adapter, &provider).unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["provider"]["list-prov"]["models"]["glm-4.5"]["modalities"]["input"],
+            serde_json::json!(["text", "pdf"])
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// A modality value on disk goes by the redaction policy: one that is not
     /// a list is shown as it is, and a list holding a word the policy hides
     /// takes the whole line into hiding.
@@ -7576,9 +7849,10 @@ wire_api = "chat"
         commit_sync(&instance, &adapter, &provider).unwrap();
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        // The preview hides the line, but the union keeps the user's word in the file.
         assert_eq!(
             after["provider"]["list-prov"]["models"]["glm-4.5"]["modalities"],
-            serde_json::json!({"input": ["text"], "output": ["text", "image"]})
+            serde_json::json!({"input": ["text"], "output": ["text", "image", "sk-abc"]})
         );
         drop(std::fs::remove_dir_all(&dir));
     }
@@ -8134,6 +8408,26 @@ wire_api = "chat"
         config
     }
 
+    /// The warnings a render of `provider` for Zed carries.
+    fn zed_render_warnings(instance: &Instance, provider: &ProviderDefinition) -> Vec<String> {
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(provider, None, &zed(), instance)
+        else {
+            panic!("zed must render the provider")
+        };
+        render.warnings
+    }
+
+    /// The first `available_models` item a commit wrote for `provider`, if any.
+    fn zed_first_item(instance: &Instance, provider: &ProviderDefinition) -> Option<Value> {
+        let outcome = commit_add(instance, &zed(), provider);
+        let doc = load_surface_value(&outcome.path, DocumentKind::Json).ok()??;
+        doc["language_models"]["openai_compatible"][provider.id.as_str()]["available_models"]
+            .as_array()
+            .and_then(|items| items.first())
+            .cloned()
+    }
+
     /// Zed puts `<id>_API_KEY` in upper snake case (its `api_compatible.rs`),
     /// so a digit beside a letter starts a word; a capital is not traced.
     #[test]
@@ -8188,8 +8482,8 @@ wire_api = "chat"
         "agent.default_model.provider: (absent) -> list-prov",
         "agent.default_model.model: (absent) -> glm-4.5",
         "agent.default_model: keeps (none)",
-        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> name, display_name, max_tokens",
-        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps reasoning_effort, capabilities",
+        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> name, display_name, max_tokens, max_output_tokens, capabilities",
+        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps reasoning_effort",
         "language_models.openai_compatible.list-prov.available_models: keeps my-model",
     ];
 
@@ -8221,7 +8515,7 @@ wire_api = "chat"
                 "language_models": {"openai_compatible": {"list-prov": {
                     "api_url": "https://api.example.com/v1",
                     "available_models": [
-                        {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000}
+                        {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 132_096, "max_output_tokens": 4_096, "capabilities": {"tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false, "chat_completions": true}}
                     ]
                 }}},
                 "agent": {"default_model": {"provider": "list-prov", "model": "glm-4.5"}}
@@ -8236,7 +8530,7 @@ wire_api = "chat"
                 "agent.default_model.provider: (absent) -> list-prov",
                 "agent.default_model.model: (absent) -> glm-4.5",
                 "agent.default_model: keeps (none)",
-                "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (absent) -> name, display_name, max_tokens",
+                "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (absent) -> name, display_name, max_tokens, max_output_tokens, capabilities",
                 "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps (none)",
                 "language_models.openai_compatible.list-prov.available_models: keeps (none)",
             ]
@@ -8276,6 +8570,143 @@ wire_api = "chat"
                 outcome.warnings
             );
         }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// `max_tokens` holds prompt capacity plus the reply reserve, so Zed's
+    /// prompt room is the capacity the model declares.
+    #[test]
+    fn zed_window_holds_prompt_and_reply() {
+        let dir = tmp_dir("zed-window-table");
+        let cases: [(
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+        ); 6] = [
+            // (input, context, output, max_tokens, max_output_tokens)
+            (
+                Some(272_000),
+                Some(400_000),
+                Some(128_000),
+                Some(400_000),
+                Some(128_000),
+            ),
+            (
+                None,
+                Some(204_800),
+                Some(131_072),
+                Some(335_872),
+                Some(131_072),
+            ),
+            (None, Some(204_800), None, Some(204_800), None),
+            (
+                Some(500_000),
+                Some(400_000),
+                Some(128_000),
+                Some(528_000),
+                Some(128_000),
+            ),
+            (None, Some(1_000), Some(0), Some(1_000), None),
+            (None, None, Some(1_000), None, None),
+        ];
+        for (index, (input, context, output, max_tokens, max_output)) in cases.iter().enumerate() {
+            let mut provider = zed_provider("list-prov");
+            provider.model_list.truncate(1);
+            provider.model_list[0].limits = crate::provider::ModelLimits {
+                input_tokens: *input,
+                context_tokens: *context,
+                output_tokens: *output,
+            };
+            let instance = instance_in(&dir, "zed-acp", &format!("window-{index}"));
+            let item = zed_first_item(&instance, &provider);
+            if let Some(max) = max_tokens {
+                let item = item.unwrap_or_else(|| panic!("case {index} must list a model"));
+                assert_eq!(item["max_tokens"], *max, "case {index}");
+                match max_output {
+                    Some(out) => assert_eq!(item["max_output_tokens"], *out, "case {index}"),
+                    None => assert!(
+                        item.get("max_output_tokens").is_none(),
+                        "case {index}: {item}"
+                    ),
+                }
+            } else {
+                assert!(item.is_none(), "case {index}: {item:?}");
+                let warnings = zed_render_warnings(&instance, &provider);
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|warning| warning.contains("declares no context window")),
+                    "case {index}: {warnings:?}"
+                );
+            }
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A prompt capacity plus an output reserve past `u64::MAX` lists no
+    /// model and wraps nothing.
+    #[test]
+    fn zed_window_overflow_skips_the_model() {
+        let dir = tmp_dir("zed-window-overflow");
+        let mut provider = zed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].limits.context_tokens = Some(u64::MAX);
+        provider.model_list[0].limits.output_tokens = Some(1);
+        let instance = instance_in(&dir, "zed-acp", "overflow");
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(&provider, None, &zed(), &instance)
+        else {
+            panic!("an overflowing window must still render the endpoint")
+        };
+        assert!(
+            render
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("overflows")),
+            "{:?}",
+            render.warnings
+        );
+        assert!(zed_first_item(&instance, &provider).is_none());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Capabilities are written whole from the model data: tools and images
+    /// follow the model, the rest are the constants Zed defaults to.
+    #[test]
+    fn zed_capabilities_follow_the_model_data() {
+        let dir = tmp_dir("zed-capabilities");
+        let mut provider = zed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].input_modalities = vec![Modality::Text, Modality::Image];
+        provider.model_list[0].supports_tools = true;
+        let instance = instance_in(&dir, "zed-acp", "capable");
+        let item = zed_first_item(&instance, &provider).expect("the model is listed");
+        assert_eq!(
+            item["capabilities"],
+            serde_json::json!({
+                "tools": true,
+                "images": true,
+                "parallel_tool_calls": false,
+                "prompt_cache_key": false,
+                "chat_completions": true,
+            })
+        );
+
+        let provider = zed_provider("list-prov");
+        let instance = instance_in(&dir, "zed-acp", "plain");
+        let item = zed_first_item(&instance, &provider).expect("the model is listed");
+        assert_eq!(
+            item["capabilities"],
+            serde_json::json!({
+                "tools": false,
+                "images": false,
+                "parallel_tool_calls": false,
+                "prompt_cache_key": false,
+                "chat_completions": true,
+            })
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -8321,7 +8752,7 @@ wire_api = "chat"
                 "custom_headers": {"X-Trace": "on"},
                 "available_models": [
                     {"name": "my-model", "display_name": "Mine", "max_tokens": 4096},
-                    {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000, "reasoning_effort": "low", "capabilities": {"tools": false}}
+                    {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 132_096, "max_output_tokens": 4_096, "reasoning_effort": "low", "capabilities": {"tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false, "chat_completions": true}}
                 ]
             })
         );
@@ -8400,7 +8831,7 @@ wire_api = "chat"
         let mut value = with_item("low");
         superai_config::executor::apply_to_value(&config, &mut value, &item_op).unwrap();
         let item = &value_at(&value, array).unwrap()[0];
-        assert_eq!(item["max_tokens"], 128_000);
+        assert_eq!(item["max_tokens"], 132_096);
         assert_eq!(item["reasoning_effort"], "low");
         assert_eq!(item["api_key"], sentinel, "an unwritten key rides along");
 
@@ -9320,6 +9751,94 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// A provider-map render writing `options.apiKey` reports that sink, no generic
+    /// missing-sink warning; with no usable env var only its specific warning stays.
+    #[test]
+    fn provider_map_renders_report_their_api_key_sink() {
+        let dir = tmp_dir("provider-map-sink");
+        let adapters: Vec<Box<dyn Adapter>> = vec![
+            Box::new(crate::adapters::opencode::OpenCodeAdapter::new().unwrap()),
+            Box::new(crate::adapters::kilocode_cli::KilocodeCliAdapter::new().unwrap()),
+            Box::new(crate::adapters::mimo::MimoAdapter::new().unwrap()),
+        ];
+        for adapter in &adapters {
+            let harness = adapter.id().to_string();
+            let instance = instance_in(&dir, &harness, &harness);
+            let provider = universal_provider("sink-prov");
+            let RenderOutcome::Supported(render) =
+                render_provider_into_adapter(&provider, None, adapter.as_ref(), &instance)
+            else {
+                panic!("{harness} must render the universal provider")
+            };
+            assert!(
+                !render
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("declares no config/env key sink")),
+                "{harness}: {:?}",
+                render.warnings
+            );
+            let sink = render.auth_sink.as_ref().expect("the rendered sink");
+            assert_eq!(sink.kind, ApiKeySinkKind::ConfigField, "{harness}");
+            assert_eq!(sink.surface_id, render.surface_id, "{harness}");
+            assert_eq!(
+                sink.selector, "provider.sink-prov.options.apiKey",
+                "{harness}"
+            );
+            assert_eq!(
+                sink.description, "env reference at `provider.sink-prov.options.apiKey`",
+                "{harness}"
+            );
+
+            let preview = preview_provider_change(
+                &instance,
+                adapter.as_ref(),
+                &ProviderChange::AddOrUpdate {
+                    provider: &provider,
+                },
+            );
+            assert!(preview.supported, "{harness}: {preview:?}");
+            assert!(
+                preview.edits.iter().any(|line| line
+                    == "provider.sink-prov.options.apiKey: (absent) -> [REDACTED len=23]"),
+                "{harness}: {:?}",
+                preview.edits
+            );
+            assert!(
+                !preview
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("declares no config/env key sink")),
+                "{harness}: {:?}",
+                preview.warnings
+            );
+
+            let mut nameless = universal_provider("sink-prov");
+            nameless.auth.env_var_names.clear();
+            let RenderOutcome::Supported(render) =
+                render_provider_into_adapter(&nameless, None, adapter.as_ref(), &instance)
+            else {
+                panic!("{harness} must render without an env var")
+            };
+            assert!(render.auth_sink.is_none(), "{harness}");
+            assert!(
+                render.warnings.iter().any(|warning| warning
+                    == "provider `sink-prov` declares no usable auth env var name; this render writes no `options.apiKey`, so the harness must already hold the key"),
+                "{harness}: {:?}",
+                render.warnings
+            );
+            assert!(
+                !render
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("declares no config/env key sink")),
+                "{harness}: {:?}",
+                render.warnings
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// The key reaches `openAiApiKey` through the key sink alone: a provider
     /// change leaves what is there, the key commit writes that field and
     /// nothing else, and no preview tells the value.
@@ -9336,7 +9855,7 @@ wire_api = "chat"
         assert_eq!(
             (&sink.kind, sink.surface_id.as_str(), sink.selector.as_str()),
             (
-                &crate::provider::ApiKeySinkKind::ConfigField,
+                &ApiKeySinkKind::ConfigField,
                 "settings/providers.json",
                 "openAiApiKey"
             )
@@ -9371,17 +9890,14 @@ wire_api = "chat"
             assert_eq!(preview.redacted, "[REDACTED]");
             assert_eq!(preview.sink, sink);
         }
-        assert_eq!(PathBuf::from(written.destination), providers);
+        assert_eq!(written.destination, providers.display().to_string());
         let after = read_providers(&instance);
         assert_eq!(after["openAiApiKey"], sentinel);
         assert_eq!(after["openAiBaseUrl"], "https://api.example.com/v1");
         assert_eq!(after["modelId"], "mine");
         assert_eq!(after.as_object().unwrap().len(), 5, "{after}");
         let backups = superai_config::backup::list_backups(&providers).unwrap();
-        assert!(
-            !backups.is_empty(),
-            "the key commit backs up the file it overwrites"
-        );
+        assert!(!backups.is_empty(), "the key commit backs up the file");
         for backup in &backups {
             let bytes = std::fs::read(&backup.backup_path).unwrap();
             assert!(
@@ -9408,7 +9924,8 @@ wire_api = "chat"
             &fresh,
         )
         .unwrap();
-        assert_eq!(PathBuf::from(written.destination), cline_providers(&fresh));
+        let fresh_providers = cline_providers(&fresh);
+        assert_eq!(written.destination, fresh_providers.display().to_string());
         assert_eq!(
             read_providers(&fresh),
             serde_json::json!({"openAiApiKey": fresh_key})
@@ -10057,7 +10574,11 @@ wire_api = "chat"
                 })
                 .to_string(),
             };
-            std::fs::write(instance.config_root.as_path().join(&surface.id), seed).unwrap();
+            std::fs::write(
+                crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id),
+                seed,
+            )
+            .unwrap();
             let expected = CompatVerdict::Incompatible {
                 reason: format!(
                     "harness declares `configure_provider` as `{declared}`, which permits no provider change"

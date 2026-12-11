@@ -3572,7 +3572,7 @@ fn adapter_skills_dir(instance: &Instance, adapter: &dyn Adapter) -> Option<Path
         .config_surfaces()
         .iter()
         .find(|surface| surface.id.contains("skills"))
-        .map(|surface| instance.config_root.as_path().join(&surface.id))
+        .map(|surface| crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id))
 }
 
 fn mcp_dest_path(
@@ -3586,7 +3586,10 @@ fn mcp_dest_path(
             operation: "reconfigure_mcp".to_owned(),
             reason: "harness declares no MCP destination".to_owned(),
         })?;
-    Ok((instance.config_root.as_path().join(&decl.dest_file), decl))
+    Ok((
+        crate::paths::join_surface_path(instance.config_root.as_path(), &decl.dest_file),
+        decl,
+    ))
 }
 
 fn plugin_registry_root(home: &Path) -> PathBuf {
@@ -3597,9 +3600,9 @@ fn plugin_dest_path(instance: &Instance, decl: &crate::adapter::PluginAdapterDec
     if decl.kind == crate::adapter::PluginKind::DirectoryBundle
         && let Some(dir) = decl.dest_dir.as_deref()
     {
-        instance.config_root.as_path().join(dir)
+        crate::paths::join_surface_path(instance.config_root.as_path(), dir)
     } else {
-        instance.config_root.as_path().join(&decl.dest_file)
+        crate::paths::join_surface_path(instance.config_root.as_path(), &decl.dest_file)
     }
 }
 
@@ -7949,7 +7952,14 @@ mod tests {
                 saw_reasoning = true;
                 assert_eq!(
                     keys,
-                    ["name", "display_name", "max_tokens", "reasoning_effort"],
+                    [
+                        "name",
+                        "display_name",
+                        "max_tokens",
+                        "max_output_tokens",
+                        "capabilities",
+                        "reasoning_effort"
+                    ],
                     "reasoning model carries effort: {item}"
                 );
                 assert_eq!(item["reasoning_effort"], "high");
@@ -7957,7 +7967,13 @@ mod tests {
                 saw_plain = true;
                 assert_eq!(
                     keys,
-                    ["name", "display_name", "max_tokens"],
+                    [
+                        "name",
+                        "display_name",
+                        "max_tokens",
+                        "max_output_tokens",
+                        "capabilities"
+                    ],
                     "non-reasoning model omits effort: {item}"
                 );
             }
