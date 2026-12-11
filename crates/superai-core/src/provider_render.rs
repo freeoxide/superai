@@ -2707,6 +2707,10 @@ fn plan_change(
                                 }
                                 Ok(None) => {
                                     warnings.extend(build_warnings);
+                                    warnings.push(format!(
+                                        "provider `{}` lists no model; no catalog written",
+                                        next.id
+                                    ));
                                     drop_catalog = true;
                                 }
                                 Err(reason) => {
@@ -12902,6 +12906,18 @@ wire_api = "chat"
             |line| line == "superai-models.json: (written) 2 models from provider `sync-prov`"
         ));
 
+        let mut empty = provider.clone();
+        empty.model_list = Vec::new();
+        let error = commit_sync(&instance, &cx, &empty).unwrap_err();
+        assert!(error.to_string().contains("lists no model"), "{error}");
+        let mut retired_only = provider.clone();
+        retired_only
+            .model_list
+            .iter_mut()
+            .for_each(|model| model.status = crate::provider::ModelStatus::Retired);
+        let error = commit_sync(&instance, &cx, &retired_only).unwrap_err();
+        assert!(error.to_string().contains("lists no model"), "{error}");
+
         let trae = crate::adapters::trae_agent::TraeAgentAdapter::new().unwrap();
         let trae_instance = instance_in(&dir, "trae-agent", "sync");
         let trae_provider = universal_provider("sync-prov");
@@ -13046,7 +13062,7 @@ wire_api = "chat"
         commit_add(&instance, &cx, &universal_provider("a-prov"));
         let mut next = universal_provider("b-prov");
         next.model_list = Vec::new();
-        commit_provider_change(
+        let outcome = commit_provider_change(
             &instance,
             &cx,
             &ProviderChange::RemoveProvider {
@@ -13056,6 +13072,14 @@ wire_api = "chat"
             &ProviderChangeOptions::default(),
         )
         .unwrap();
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("lists no model; no catalog written")),
+            "{:?}",
+            outcome.warnings
+        );
         let config = instance.config_root.as_path().join("config.toml");
         let after = load_surface_value(&config, DocumentKind::Toml)
             .unwrap()

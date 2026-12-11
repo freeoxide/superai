@@ -843,7 +843,7 @@ fn probe_version_for_path(
     };
     // Exact path first; the basename fallback resolves the first executable
     // match among the injected dirs (ambient PATH when none) so shims that
-    // delegate to mise still answer. The child env itself stays ambient.
+    // delegate to mise still answer. Other child env vars stay ambient; PATH is pinned when injected
     let out = opts
         .runner()
         .run(path.to_string_lossy().as_ref(), &probe_args, &exec_opts)

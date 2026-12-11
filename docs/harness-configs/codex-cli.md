@@ -97,8 +97,8 @@ The shape below was checked against openai/codex at 9bf19a29d9583da1b26e3131e7e5
 | `truncation_policy` | yes | `{"mode": "tokens" or "bytes", "limit": number}`, both keys required. |
 | `experimental_supported_tools` | yes, may be `[]` | Tool name strings. |
 | `input_modalities` | no, defaults to `[text, image]` | Values are `"text"`, `"image"` and `"audio"` only. There is no `video` or `pdf` value, so write this key explicitly for text only models or Codex will claim image input they do not have. |
-| `context_window` | no | Resolved window in tokens. Falls back to `max_context_window` when absent. |
-| `max_context_window` | no | Cap for config overrides, and a fallback window. |
+| `context_window` | no | Resolved window in tokens. |
+| `max_context_window` | no | Cap for config overrides. |
 | `auto_compact_token_limit` | no | Core derives 90 percent of the resolved window when absent. |
 | `effective_context_window_percent` | no, defaults to 95 | Usable share of the window. |
 | `default_reasoning_summary` | no, defaults to `"auto"` | `"auto"`, `"concise"`, `"detailed"` or `"none"`. |

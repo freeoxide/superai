@@ -26,6 +26,7 @@ thread_local! {
 }
 
 static CLEANUP_FAILURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static CLEANUP_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Put a notice on the real stderr: libtest captures what a passing test prints.
 fn announce(message: &str) {
@@ -60,6 +61,9 @@ fn take_cleanup_failures() -> Vec<String> {
 }
 
 fn fail_if_cleanup_failed_earlier() {
+    let _gate = CLEANUP_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let failures = take_cleanup_failures();
     assert!(
         failures.is_empty(),
@@ -341,6 +345,9 @@ mod tests {
         let path_text = dir.to_string_lossy().into_owned();
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::write(&dir, b"sabotage").unwrap();
+        let _gate = CLEANUP_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         remove_fixture(&dir);
         let failures = take_cleanup_failures();
         assert!(
