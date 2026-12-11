@@ -116,10 +116,8 @@ fn rollback_logged(transaction: &mut Transaction, op_id: &str) {
 fn resolve_config_path(instance: &Instance, adapter: &dyn Adapter) -> PathBuf {
     let surfaces = adapter.config_surfaces();
     for surface in &surfaces {
-        if surface.id.contains("settings")
-            && let Some(name) = basename_if_settings_json(&surface.path_resolver.fallback)
-        {
-            return instance.config_root.as_path().join(name);
+        if surface.id.contains("settings") {
+            return crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
         }
     }
     // Harnesses whose primary document is not settings.json (codex's
@@ -135,21 +133,11 @@ fn resolve_config_path(instance: &Instance, adapter: &dyn Adapter) -> PathBuf {
             surface.ownership,
             crate::adapter::SurfaceOwnership::UserEditable
                 | crate::adapter::SurfaceOwnership::SuperaiCreated
-        ) && let Some(name) = Path::new(&surface.path_resolver.fallback)
-            .file_name()
-            .and_then(|n| n.to_str())
-        {
-            return instance.config_root.as_path().join(name);
+        ) {
+            return crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
         }
     }
     instance.config_root.as_path().join("settings.json")
-}
-
-fn basename_if_settings_json(fallback: &str) -> Option<&str> {
-    let name = Path::new(fallback).file_name().and_then(|n| n.to_str())?;
-    name.to_ascii_lowercase()
-        .contains("settings.json")
-        .then_some(name)
 }
 
 /// Load the local map for a three-way merge, or refuse honestly (DOC-05):
@@ -2118,6 +2106,52 @@ mod tests {
             config_root.join("config.toml"),
             "a TOML harness must not resolve a settings.json it never reads"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    fn instance_at(config_root: &Path, harness: &str) -> Instance {
+        Instance {
+            id: crate::ids::InstanceId::new("resolve-path-001").unwrap(),
+            name: crate::ids::InstanceName::new("resolve-path").unwrap(),
+            harness: HarnessId::new(harness).unwrap(),
+            config_root: AbsolutePath::from_path(config_root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: None,
+            created_at: "2026-08-26T00:00:00Z".to_owned(),
+            adapter_revision: "0.1.0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn resolve_config_path_uses_surface_ids_for_nested_layouts() {
+        let dir = crate::test_util::temp_dir_unique("resolve-nested-path");
+        let config_root = dir.join("instance");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let adapters: Vec<Box<dyn Adapter>> = vec![
+            Box::new(crate::adapters::mimo::MimoAdapter::new().unwrap()),
+            Box::new(crate::adapters::kilocode_cli::KilocodeCliAdapter::new().unwrap()),
+            Box::new(crate::adapters::zed_acp::ZedAcpAdapter::new().unwrap()),
+            Box::new(crate::adapters::opencode::OpenCodeAdapter::new().unwrap()),
+        ];
+        let expected = [
+            config_root.join("config").join("mimocode.jsonc"),
+            config_root.join("config").join("kilo").join("kilo.jsonc"),
+            config_root.join("zed").join("settings.json"),
+            config_root.join("opencode.json"),
+        ];
+        for (adapter, expected) in adapters.iter().zip(expected.iter()) {
+            let instance = instance_at(&config_root, adapter.id().as_str());
+            assert_eq!(
+                resolve_config_path(&instance, adapter.as_ref()),
+                *expected,
+                "{}",
+                adapter.id()
+            );
+        }
         drop(std::fs::remove_dir_all(&dir));
     }
 }

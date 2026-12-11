@@ -755,7 +755,7 @@ pub fn validate_instance_surfaces(adapter: &dyn Adapter, root: &Path) -> Result<
         if schema.is_none() {
             continue;
         }
-        let path = root.join(&surface.id);
+        let path = crate::paths::join_surface_path(root, &surface.id);
         let Ok(content) = std::fs::read(&path) else {
             continue;
         };

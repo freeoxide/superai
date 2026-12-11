@@ -53,6 +53,7 @@ const TUI_SURFACE: &str = "config/tui.json";
 const AUTH_SURFACE: &str = "data/auth.json";
 const MCP_AUTH_SURFACE: &str = "data/mcp-auth.json";
 const PLUGINS_SURFACE: &str = "config/plugins";
+const SKILLS_SURFACE: &str = "config/skills";
 
 /// Concrete adapter for `MiMo` Code.
 #[derive(Debug, Clone)]
@@ -77,12 +78,24 @@ impl MimoAdapter {
         Some(home.join(".config").join("mimocode"))
     }
 
-    fn config_path_for_root(root: &Path) -> PathBuf {
-        root.join("mimocode.jsonc")
+    fn config_dir() -> Option<PathBuf> {
+        Self::config_dir_for_env(
+            std::env::var(CONFIG_ENV_VAR).ok().as_deref(),
+            super::home_dir().as_deref(),
+        )
     }
 
-    fn config_json_path_for_root(root: &Path) -> PathBuf {
-        root.join("mimocode.json")
+    // Under `MIMOCODE_HOME` the config dir is nested; without it, the home
+    // config dir already is `~/.config/mimocode`.
+    fn config_dir_for_env(env_home: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+        match env_home {
+            Some(dir) if !dir.trim().is_empty() => Some(PathBuf::from(dir).join("config")),
+            _ => home.map(|home| home.join(".config").join("mimocode")),
+        }
+    }
+
+    fn collect_config_evidence(&self, evidence: &mut Vec<String>) {
+        self.collect_config_evidence_at(evidence, Self::default_config_root(), Self::config_dir());
     }
 
     #[expect(
@@ -90,13 +103,18 @@ impl MimoAdapter {
         reason = "detection branches are explicit for evidence"
     )]
     #[expect(clippy::unused_self, reason = "uses adapter constants via Self")]
-    fn collect_config_evidence(&self, evidence: &mut Vec<String>) {
-        match Self::default_config_root() {
-            Some(root) => {
+    fn collect_config_evidence_at(
+        &self,
+        evidence: &mut Vec<String>,
+        root: Option<PathBuf>,
+        config_dir: Option<PathBuf>,
+    ) {
+        match (root, config_dir) {
+            (Some(root), Some(config_dir)) => {
                 if root.exists() {
                     evidence.push(format!("config root exists at {}", root.display()));
-                    let cfg = Self::config_path_for_root(&root);
-                    let cfg_json = Self::config_json_path_for_root(&root);
+                    let cfg = config_dir.join("mimocode.jsonc");
+                    let cfg_json = config_dir.join("mimocode.json");
                     if cfg.exists() {
                         evidence.push(format!("mimocode.jsonc found at {}", cfg.display()));
                         match std::fs::read_to_string(&cfg) {
@@ -112,7 +130,7 @@ impl MimoAdapter {
                     } else {
                         evidence.push(format!("mimocode.jsonc missing at {}", cfg.display()));
                     }
-                    let tui = root.join("tui.json");
+                    let tui = config_dir.join("tui.json");
                     if tui.exists() {
                         evidence.push(format!("tui.json present at {}", tui.display()));
                     }
@@ -120,7 +138,7 @@ impl MimoAdapter {
                     evidence.push(format!("config root missing at {}", root.display()));
                 }
             }
-            None => {
+            _ => {
                 evidence.push("could not resolve default config root (no HOME)".to_owned());
             }
         }
@@ -349,13 +367,13 @@ impl Adapter for MimoAdapter {
         surfaces.push(inline);
 
         let skills_resolver = PathResolver::new(
-            Some("$MIMOCODE_HOME/skills/<name>/SKILL.md"),
-            Some("$MIMOCODE_HOME/skills/<name>/SKILL.md"),
-            Some("%MIMOCODE_HOME%\\skills\\<name>\\SKILL.md"),
+            Some("$MIMOCODE_HOME/config/skills/<name>/SKILL.md"),
+            Some("$MIMOCODE_HOME/config/skills/<name>/SKILL.md"),
+            Some("%MIMOCODE_HOME%\\config\\skills\\<name>\\SKILL.md"),
             "~/.config/mimocode/skills/<name>/SKILL.md",
         );
         let mut skills = ConfigSurface::new(
-            "skills",
+            SKILLS_SURFACE,
             skills_resolver,
             DocumentKind::TextFragment,
             ConfigScope::User,
@@ -482,7 +500,7 @@ mod tests {
 
     use super::{
         CONFIG_ENV_VAR, CONFIG_JSON_SURFACE, CONFIG_SURFACE, HARNESS_ID_STR, MimoAdapter,
-        OWNED_SELECTORS,
+        OWNED_SELECTORS, SKILLS_SURFACE,
     };
     use crate::adapter::{Adapter, ConfigScope, DocumentKind, SurfaceOwnership};
     use crate::error::CoreError;
@@ -699,6 +717,67 @@ mod tests {
         );
         let decl = a.mcp_decl().unwrap();
         assert_eq!(root.join(&decl.dest_file), reads);
+        let skills = surfaces
+            .iter()
+            .find(|surface| surface.id.contains("skills"))
+            .expect("a skills surface");
+        assert_eq!(skills.id, SKILLS_SURFACE);
+        assert_eq!(
+            root.join(&skills.id),
+            root.join("config").join("skills"),
+            "skills sit under the config dir the wrapper's root names"
+        );
+    }
+
+    /// With `MIMOCODE_HOME` set, detection probes the nested config dir;
+    /// a flat file at the home root is not where `MiMo` reads.
+    #[test]
+    fn detection_probes_the_nested_config_dir_under_mimocode_home() {
+        let a = adapter();
+        let profile = crate::test_util::temp_dir_unique("mimo-detect-nested");
+        let config_dir = profile.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("mimocode.jsonc"), "{\"provider\": {}}").unwrap();
+        let mut evidence = Vec::new();
+        a.collect_config_evidence_at(
+            &mut evidence,
+            Some(profile.clone()),
+            Some(config_dir.clone()),
+        );
+        let found = format!(
+            "mimocode.jsonc found at {}",
+            config_dir.join("mimocode.jsonc").display()
+        );
+        assert!(evidence.contains(&found), "{evidence:?}");
+
+        let flat = crate::test_util::temp_dir_unique("mimo-detect-flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join("mimocode.jsonc"), "{\"provider\": {}}").unwrap();
+        let mut evidence = Vec::new();
+        a.collect_config_evidence_at(&mut evidence, Some(flat.clone()), Some(flat.join("config")));
+        let missing = format!(
+            "mimocode.jsonc missing at {}",
+            flat.join("config").join("mimocode.jsonc").display()
+        );
+        assert!(evidence.contains(&missing), "{evidence:?}");
+        assert!(
+            !evidence.iter().any(|line| line.contains("found at")),
+            "{evidence:?}"
+        );
+        drop(std::fs::remove_dir_all(&profile));
+        drop(std::fs::remove_dir_all(&flat));
+    }
+
+    #[test]
+    fn config_dir_nests_under_mimocode_home_and_falls_back_to_home() {
+        let nested = MimoAdapter::config_dir_for_env(Some("/profile"), None);
+        assert_eq!(nested, Some(PathBuf::from("/profile").join("config")));
+        let home = PathBuf::from("/home/user");
+        let fallback = MimoAdapter::config_dir_for_env(None, Some(&home));
+        assert_eq!(fallback, Some(home.join(".config").join("mimocode")));
+        let blank = MimoAdapter::config_dir_for_env(Some("  "), Some(&home));
+        assert_eq!(blank, fallback);
+        assert_eq!(MimoAdapter::config_dir_for_env(None, None), None);
     }
 
     #[test]

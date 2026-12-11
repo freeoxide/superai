@@ -121,6 +121,8 @@ pub enum Modality {
     Audio,
     /// Video in/out.
     Video,
+    /// PDF documents in/out.
+    Pdf,
 }
 
 impl std::fmt::Display for Modality {
@@ -130,6 +132,7 @@ impl std::fmt::Display for Modality {
             Self::Image => "image",
             Self::Audio => "audio",
             Self::Video => "video",
+            Self::Pdf => "pdf",
         };
         f.write_str(s)
     }
@@ -1513,10 +1516,7 @@ pub fn preview_api_key_placement(
     validate_api_key_value(provider, raw)?;
     let sink = resolve_api_key_sink(adapter)?;
     // Destination: instance isolated root + surface id (best-effort)
-    let dest = instance
-        .config_root
-        .as_path()
-        .join(&sink.surface_id)
+    let dest = crate::paths::join_surface_path(instance.config_root.as_path(), &sink.surface_id)
         .display()
         .to_string();
     Ok(ApiKeyPreview {
@@ -1539,7 +1539,8 @@ pub fn commit_api_key(
     let raw = key.expose_secret();
     validate_api_key_value(provider, raw)?;
     let sink = resolve_api_key_sink(adapter)?;
-    let dest_path = instance.config_root.as_path().join(&sink.surface_id);
+    let dest_path =
+        crate::paths::join_surface_path(instance.config_root.as_path(), &sink.surface_id);
     std::fs::create_dir_all(instance.config_root.as_path()).map_err(|e| {
         CoreError::InvalidPath {
             kind: "config_root".to_owned(),
@@ -3132,6 +3133,18 @@ status: active
 
         def.model_list[0].input_modalities = vec![Modality::Text, Modality::Image];
         def.validate().unwrap();
+    }
+
+    #[test]
+    fn pdf_modality_round_trips() {
+        assert_eq!(Modality::Pdf.to_string(), "pdf");
+        assert_eq!(serde_json::to_string(&Modality::Pdf).unwrap(), "\"pdf\"");
+        let decoded: Modality = serde_json::from_str("\"pdf\"").unwrap();
+        assert_eq!(decoded, Modality::Pdf);
+        let info: ModelInfo =
+            serde_json::from_str("{\"id\": \"m\", \"input_modalities\": [\"text\", \"pdf\"]}")
+                .unwrap();
+        assert_eq!(info.input_modalities, vec![Modality::Text, Modality::Pdf]);
     }
 
     #[test]
