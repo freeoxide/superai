@@ -128,7 +128,7 @@ impl ExtensionState {
         let Some(decl) = adapter.mcp_decl() else {
             return state;
         };
-        let path = instance.config_root.as_path().join(&decl.dest_file);
+        let path = crate::paths::join_surface_path(instance.config_root.as_path(), &decl.dest_file);
         let Ok(bytes) = std::fs::read(&path) else {
             return state;
         };

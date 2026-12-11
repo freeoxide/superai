@@ -2136,12 +2136,14 @@ mod tests {
             Box::new(crate::adapters::kilocode_cli::KilocodeCliAdapter::new().unwrap()),
             Box::new(crate::adapters::zed_acp::ZedAcpAdapter::new().unwrap()),
             Box::new(crate::adapters::opencode::OpenCodeAdapter::new().unwrap()),
+            Box::new(crate::adapters::cline::ClineAdapter::new().unwrap()),
         ];
         let expected = [
             config_root.join("config").join("mimocode.jsonc"),
             config_root.join("config").join("kilo").join("kilo.jsonc"),
             config_root.join("zed").join("settings.json"),
             config_root.join("opencode.json"),
+            config_root.join("settings").join("providers.json"),
         ];
         for (adapter, expected) in adapters.iter().zip(expected.iter()) {
             let instance = instance_at(&config_root, adapter.id().as_str());
