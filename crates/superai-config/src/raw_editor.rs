@@ -2582,16 +2582,7 @@ mod tests {
 
     #[test]
     fn env_commit_preserves_duplicates_on_disk_despite_diagnostics() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "superai-raw-env-dup-{}-{}",
-            now,
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_util::temp_dir_unique("config-raw-env-dup");
         let path = dir.join(".env");
         let original: &[u8] = b"API_KEY=first\nAPI_KEY=second\n";
         let report = commit(&path, original, None).unwrap();
@@ -2601,8 +2592,6 @@ mod tests {
         if let Some(b) = report.backup {
             drop(std::fs::remove_file(b.backup_path));
         }
-        drop(std::fs::remove_file(&path));
-        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]

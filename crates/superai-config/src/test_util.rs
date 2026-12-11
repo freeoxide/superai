@@ -73,20 +73,22 @@ fn unique_dir_path(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "superai-test-{safe_prefix}-{millis}-{pid}-{count:04x}-{hash:04x}"
     ));
-    drop(std::fs::create_dir_all(&dir));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        panic!("temp dir creation failed for {}: {e}", dir.display());
+    }
     dir
 }
 
 /// Clear the Windows readonly attribute under `root`: `remove_dir_all`
 /// cannot delete readonly files, and backups can legitimately carry it.
 #[cfg(windows)]
-fn clear_readonly_recursive(root: &Path) {
-    fn clear_one(path: &Path) {
+fn clear_readonly_recursive(root: &Path) -> Option<String> {
+    fn clear_one(path: &Path) -> Option<String> {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return;
+            return None;
         };
         if !meta.is_file() {
-            return;
+            return None;
         }
         let mut perm = meta.permissions();
         if perm.readonly() {
@@ -95,29 +97,37 @@ fn clear_readonly_recursive(root: &Path) {
                 reason = "windows-only path; the readonly attribute is the only permission bit"
             )]
             perm.set_readonly(false);
-            drop(std::fs::set_permissions(path, perm));
+            if let Err(e) = std::fs::set_permissions(path, perm) {
+                return Some(format!(
+                    "clearing readonly failed for {}: {e}",
+                    path.display()
+                ));
+            }
         }
+        None
     }
-    fn visit_dir(dir: &Path) {
+    fn visit_dir(dir: &Path) -> Option<String> {
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+            return None;
         };
         for entry in entries.filter_map(Result::ok) {
-            visit(&entry.path());
+            if let Some(error) = visit(&entry.path()) {
+                return Some(error);
+            }
         }
+        None
     }
 
-    fn visit(path: &Path) {
+    fn visit(path: &Path) -> Option<String> {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return;
+            return None;
         };
         if meta.is_dir() {
-            visit_dir(path);
-            return;
+            return visit_dir(path);
         }
-        clear_one(path);
+        clear_one(path)
     }
-    visit(root);
+    visit(root)
 }
 
 /// RAII temp dir honoring the retain-on-failure policy from [`KEEP_ENV`].
@@ -153,22 +163,24 @@ impl TempDir {
     }
 
     /// Apply the policy to a fixture dir; the drop path and nothing else.
-    pub(crate) fn teardown(path: &Path, mode: KeepMode, panicked: bool) {
+    pub(crate) fn teardown(path: &Path, mode: KeepMode, panicked: bool) -> Result<(), String> {
         if Self::should_keep(mode, panicked) {
             announce_keep(path);
-            return;
+            return Ok(());
         }
         #[cfg(windows)]
-        clear_readonly_recursive(path);
+        let chmod_error = clear_readonly_recursive(path);
         #[cfg(unix)]
-        restore_owner_bits(path);
-        if let Err(e) = std::fs::remove_dir_all(path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            announce(&format!(
-                "superai-config: cleanup failed for {}: {e}\n",
-                path.display()
-            ));
+        let chmod_error = restore_owner_bits(path);
+        #[cfg(not(any(unix, windows)))]
+        let chmod_error: Option<String> = None;
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(match chmod_error {
+                Some(chmod) => format!("{e}; {chmod}"),
+                None => e.to_string(),
+            }),
         }
     }
 }
@@ -176,21 +188,19 @@ impl TempDir {
 /// Put the owner's bits back on a fixture a test left unreadable, as the
 /// checks of private files do: `remove_dir_all` cannot empty one it cannot read.
 #[cfg(unix)]
-fn restore_owner_bits(path: &Path) {
+fn restore_owner_bits(path: &Path) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
+        return None;
     };
     if !meta.is_dir() {
-        return;
+        return None;
     }
     let mut permissions = meta.permissions();
     permissions.set_mode(permissions.mode() | 0o700);
-    if let Err(e) = std::fs::set_permissions(path, permissions) {
-        eprintln!(
-            "superai-config: chmod back failed for {}: {e}",
-            path.display()
-        );
+    match std::fs::set_permissions(path, permissions) {
+        Ok(()) => None,
+        Err(e) => Some(format!("chmod back failed for {}: {e}", path.display())),
     }
 }
 
@@ -220,7 +230,19 @@ fn announce_keep(path: &Path) {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let panicked = PANICKED.with(std::cell::Cell::get);
-        Self::teardown(&self.path, keep_mode_from_env(), panicked);
+        if let Err(e) = Self::teardown(&self.path, keep_mode_from_env(), panicked) {
+            if std::thread::panicking() {
+                announce(&format!(
+                    "superai-config: cleanup failed for {}: {e}\n",
+                    self.path.display()
+                ));
+            } else {
+                panic!(
+                    "superai-config: cleanup failed for {}: {e}",
+                    self.path.display()
+                );
+            }
+        }
     }
 }
 
@@ -313,12 +335,12 @@ mod tests {
     fn teardown_deletes_unless_policy_and_panic_both_agree() {
         let gone = temp_dir_unique("config-keep-probe");
         let path = gone.path().to_path_buf();
-        TempDir::teardown(&path, KeepMode::Failed, false);
+        TempDir::teardown(&path, KeepMode::Failed, false).unwrap();
         assert!(
             !path.exists(),
             "the failed policy must delete a non-panicked test's dir"
         );
-        TempDir::teardown(&path, KeepMode::No, true);
+        TempDir::teardown(&path, KeepMode::No, true).unwrap();
         assert!(
             !path.exists(),
             "the default policy deletes even after a panic"
@@ -334,8 +356,48 @@ mod tests {
         let path = unreadable.path().to_path_buf();
         std::fs::write(path.join("left.txt"), b"left").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o333)).unwrap();
-        TempDir::teardown(&path, KeepMode::No, false);
+        TempDir::teardown(&path, KeepMode::No, false).unwrap();
         assert!(!path.exists(), "an unreadable fixture stayed behind");
+    }
+
+    #[test]
+    fn cleanup_failure_fails_a_clean_drop() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let dir = temp_dir_unique("config-sabotage-clean");
+            let path = dir.path().to_path_buf();
+            tx.send(path.clone()).unwrap();
+            std::fs::remove_dir_all(&path).unwrap();
+            std::fs::write(&path, b"sabotage").unwrap();
+            drop(dir);
+        });
+        let path = rx.recv().unwrap();
+        assert!(
+            handle.join().is_err(),
+            "a clean drop must fail when cleanup fails"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cleanup_failure_after_a_panic_only_announces() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let dir = temp_dir_unique("config-sabotage-panic");
+            let path = dir.path().to_path_buf();
+            tx.send(path.clone()).unwrap();
+            std::fs::remove_dir_all(&path).unwrap();
+            std::fs::write(&path, b"sabotage").unwrap();
+            panic!("the body failed");
+        });
+        let path = rx.recv().unwrap();
+        assert!(
+            handle.join().is_err(),
+            "the body panic must be the thread failure, with no abort"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
