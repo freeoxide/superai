@@ -1101,30 +1101,30 @@ fn render_provider_with_surfaces(
                 if model.status == crate::provider::ModelStatus::Retired {
                     continue;
                 }
-                // `max_tokens` is the shared prompt-plus-reply window Zed
-                // reserves the reply from, so prompt capacity plus output.
-                let prompt = positive(model.limits.input_tokens)
-                    .or_else(|| positive(model.limits.context_tokens));
-                let Some(prompt) = prompt else {
-                    warnings.push(format!(
-                        "model `{}` of provider `{}` declares no context window; zed requires one, so it is left out of `available_models`",
-                        model.id, provider.id
-                    ));
-                    continue;
-                };
-                let prompt = match positive(model.limits.context_tokens) {
-                    Some(ctx) if prompt > ctx => ctx,
-                    _ => prompt,
-                };
+                // Zed reads `max_tokens` as the context window. Without a
+                // declared context, input plus output stands in for it.
                 let output = positive(model.limits.output_tokens);
-                let window = output.map_or(Some(prompt), |out| prompt.checked_add(out));
-                if window.is_none() {
-                    warnings.push(format!(
-                        "model `{}` of provider `{}` prompt plus output window overflows; zed requires one, so it is left out of `available_models`",
-                        model.id, provider.id
-                    ));
-                }
-                let Some(window) = window else { continue };
+                let window = match positive(model.limits.context_tokens) {
+                    Some(context) => context,
+                    None => {
+                        let Some(input) = positive(model.limits.input_tokens) else {
+                            warnings.push(format!(
+                                "model `{}` of provider `{}` declares no context window; zed requires one, so it is left out of `available_models`",
+                                model.id, provider.id
+                            ));
+                            continue;
+                        };
+                        let Some(window) = output.map_or(Some(input), |out| input.checked_add(out))
+                        else {
+                            warnings.push(format!(
+                                "model `{}` of provider `{}` prompt plus output window overflows; zed requires one, so it is left out of `available_models`",
+                                model.id, provider.id
+                            ));
+                            continue;
+                        };
+                        window
+                    }
+                };
                 let mut item = serde_json::Map::new();
                 item.insert("name".to_owned(), Value::String(model.id.clone()));
                 item.insert(
@@ -1138,7 +1138,7 @@ fn render_provider_with_surfaces(
                 if let Some(out) = output {
                     item.insert("max_output_tokens".to_owned(), Value::from(out));
                 }
-                // Written whole: Zed's capabilities fields have no per-field defaults.
+                // Written keys merge into any capabilities object already on disk.
                 item.insert(
                     "capabilities".to_owned(),
                     serde_json::json!({
@@ -2036,9 +2036,27 @@ impl EditLines {
             "{slot}: {was} -> {}",
             kept_keys(Some(written), |_| true)
         ));
+        let mut kept: Vec<String> = Vec::new();
+        if let Some(existing_map) = existing {
+            for (key, existing_value) in existing_map {
+                match written.get(key) {
+                    None => kept.push(key.clone()),
+                    Some(Value::Object(written_leaf)) => {
+                        if let Value::Object(existing_leaf) = existing_value {
+                            for subkey in existing_leaf.keys() {
+                                if !written_leaf.contains_key(subkey) {
+                                    kept.push(format!("{key}.{subkey}"));
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
         self.lines.push(format!(
             "{slot}: keeps {}",
-            kept_keys(existing, |key| !written.contains_key(key))
+            kept_names(kept.iter().map(String::as_str), |_| true)
         ));
     }
 
@@ -2895,11 +2913,17 @@ fn merged_items(
             effective.shift_remove("reasoning_effort");
         }
         let mut merged = existing_obj.cloned().unwrap_or_default();
-        merged.extend(
-            effective
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+        // Nested objects merge key by key, so unmodelled subkeys stay.
+        for (key, value) in effective.iter() {
+            match (merged.get_mut(key), value) {
+                (Some(Value::Object(existing_leaf)), Value::Object(written_leaf)) => {
+                    existing_leaf.extend(written_leaf.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                _ => {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+        }
         diff.upserted(target, &effective, identity_key, existing_obj);
         if !arrays.iter().any(|(seen, _)| *seen == target) {
             arrays.push((target, identity_key));
@@ -9210,7 +9234,7 @@ wire_api = "chat"
         "custom_headers": {"X-Trace": "on"},
         "available_models": [
           {"name": "my-model", "display_name": "Mine", "max_tokens": 4096},
-          {"name": "glm-4.5", "display_name": "Old name", "max_tokens": 1000, "reasoning_effort": "low", "capabilities": {"tools": false}}
+          {"name": "glm-4.5", "display_name": "Old name", "max_tokens": 1000, "reasoning_effort": "low", "capabilities": {"interleaved_reasoning": true, "max_tokens_parameter": true, "tools": false}}
         ]
       }
     }
@@ -9227,7 +9251,7 @@ wire_api = "chat"
         "agent.default_model.model: (absent) -> glm-4.5",
         "agent.default_model: keeps (none)",
         "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> name, display_name, max_tokens, max_output_tokens, capabilities",
-        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps reasoning_effort",
+        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps reasoning_effort, capabilities.interleaved_reasoning, capabilities.max_tokens_parameter",
         "language_models.openai_compatible.list-prov.available_models: keeps my-model",
     ];
 
@@ -9259,7 +9283,7 @@ wire_api = "chat"
                 "language_models": {"openai_compatible": {"list-prov": {
                     "api_url": "https://api.example.com/v1",
                     "available_models": [
-                        {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 132_096, "max_output_tokens": 4_096, "capabilities": {"tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false, "chat_completions": true}}
+                        {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000, "max_output_tokens": 4_096, "capabilities": {"tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false, "chat_completions": true}}
                     ]
                 }}},
                 "agent": {"default_model": {"provider": "list-prov", "model": "glm-4.5"}}
@@ -9317,8 +9341,8 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// `max_tokens` holds prompt capacity plus the reply reserve, so Zed's
-    /// prompt room is the capacity the model declares.
+    /// `max_tokens` is the declared context window; without one, input
+    /// plus output stands in, and output is written on its own either way.
     #[test]
     fn zed_window_holds_prompt_and_reply() {
         let dir = tmp_dir("zed-window-table");
@@ -9328,7 +9352,7 @@ wire_api = "chat"
             Option<u64>,
             Option<u64>,
             Option<u64>,
-        ); 6] = [
+        ); 8] = [
             // (input, context, output, max_tokens, max_output_tokens)
             (
                 Some(272_000),
@@ -9341,7 +9365,7 @@ wire_api = "chat"
                 None,
                 Some(204_800),
                 Some(131_072),
-                Some(335_872),
+                Some(204_800),
                 Some(131_072),
             ),
             (None, Some(204_800), None, Some(204_800), None),
@@ -9349,10 +9373,18 @@ wire_api = "chat"
                 Some(500_000),
                 Some(400_000),
                 Some(128_000),
-                Some(528_000),
+                Some(400_000),
                 Some(128_000),
             ),
             (None, Some(1_000), Some(0), Some(1_000), None),
+            (
+                Some(10_000),
+                Some(0),
+                Some(1_000),
+                Some(11_000),
+                Some(1_000),
+            ),
+            (Some(10_000), None, None, Some(10_000), None),
             (None, None, Some(1_000), None, None),
         ];
         for (index, (input, context, output, max_tokens, max_output)) in cases.iter().enumerate() {
@@ -9389,14 +9421,15 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// A prompt capacity plus an output reserve past `u64::MAX` lists no
-    /// model and wraps nothing.
+    /// An input plus output fallback past `u64::MAX` lists no model and
+    /// wraps nothing; a declared context is used as it stands.
     #[test]
     fn zed_window_overflow_skips_the_model() {
         let dir = tmp_dir("zed-window-overflow");
         let mut provider = zed_provider("list-prov");
         provider.model_list.truncate(1);
-        provider.model_list[0].limits.context_tokens = Some(u64::MAX);
+        provider.model_list[0].limits.context_tokens = None;
+        provider.model_list[0].limits.input_tokens = Some(u64::MAX);
         provider.model_list[0].limits.output_tokens = Some(1);
         let instance = instance_in(&dir, "zed-acp", "overflow");
         let RenderOutcome::Supported(render) =
@@ -9416,7 +9449,7 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// Capabilities are written whole from the model data: tools and images
+    /// The written capabilities follow the model data: tools and images
     /// follow the model, the rest are the constants Zed defaults to.
     #[test]
     fn zed_capabilities_follow_the_model_data() {
@@ -9496,7 +9529,7 @@ wire_api = "chat"
                 "custom_headers": {"X-Trace": "on"},
                 "available_models": [
                     {"name": "my-model", "display_name": "Mine", "max_tokens": 4096},
-                    {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 132_096, "max_output_tokens": 4_096, "reasoning_effort": "low", "capabilities": {"tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false, "chat_completions": true}}
+                    {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000, "max_output_tokens": 4_096, "reasoning_effort": "low", "capabilities": {"interleaved_reasoning": true, "max_tokens_parameter": true, "tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false, "chat_completions": true}}
                 ]
             })
         );
@@ -9575,7 +9608,7 @@ wire_api = "chat"
         let mut value = with_item("low");
         superai_config::executor::apply_to_value(&config, &mut value, &item_op).unwrap();
         let item = &value_at(&value, array).unwrap()[0];
-        assert_eq!(item["max_tokens"], 132_096);
+        assert_eq!(item["max_tokens"], 128_000);
         assert_eq!(item["reasoning_effort"], "low");
         assert_eq!(item["api_key"], sentinel, "an unwritten key rides along");
 
