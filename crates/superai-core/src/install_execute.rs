@@ -3588,6 +3588,8 @@ mod tests {
             )
         }
         let home = make_temp_dir("home-receipt-world-writable");
+        // macOS temp dirs sit behind a symlink.
+        let home = fs::canonicalize(&home).unwrap();
         let receipts = receipts_root(&home);
         fs::create_dir_all(&receipts).unwrap();
         let harness = HarnessId::new("codex-cli").unwrap();
@@ -3638,6 +3640,8 @@ mod tests {
     #[test]
     fn missing_receipts_dir_under_world_writable_home_creates_nothing() {
         let home = make_temp_dir("home-receipt-open-parent");
+        // macOS temp dirs sit behind a symlink.
+        let home = fs::canonicalize(&home).unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
 
         let err = ensure_receipts_dir(&home).unwrap_err();
@@ -3668,6 +3672,8 @@ mod tests {
         let opts_for = |tmp: &Path, home: &Path| path_only_opts(tmp, home);
         let tmp = make_temp_dir("receipt-refuse-early");
         let home = make_temp_dir("home-receipt-refuse-early");
+        // macOS temp dirs sit behind a symlink.
+        let home = fs::canonicalize(&home).unwrap();
         let receipts = receipts_root(&home);
         fs::create_dir_all(&receipts).unwrap();
         fs::set_permissions(&receipts, fs::Permissions::from_mode(0o777)).unwrap();

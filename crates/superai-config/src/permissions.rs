@@ -311,6 +311,8 @@ mod tests {
             let dir = crate::test_util::temp_dir_unique("config-permissions");
             let open = dir.join("open");
             std::fs::create_dir(&open).unwrap();
+            // macOS temp dirs sit behind a symlink.
+            let open = std::fs::canonicalize(&open).unwrap();
             for mode in [0o777, 0o1777] {
                 std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
                 let err = check_dir_not_world_writable(&open).unwrap_err();

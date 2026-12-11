@@ -1584,6 +1584,8 @@ mod tests {
         let config_path = config_root.join("settings.json");
         let bin = tmp.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
+        // macOS temp dirs sit behind a symlink.
+        let bin = std::fs::canonicalize(&bin).unwrap();
         let launcher = bin.join("work");
         std::fs::write(&launcher, "#!/bin/sh\n# earlier launcher\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777)).unwrap();
