@@ -1057,7 +1057,9 @@ fn is_secret_key_name(key_lower: &str) -> bool {
         || trimmed.contains("token")
         || trimmed.contains("password")
         || trimmed.contains("passwd")
-        || trimmed.contains("auth")
+        || trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "auth" | "authorization" | "oauth"))
         || trimmed.contains("bearer")
         || trimmed.contains("cookie")
         || trimmed.contains("credential")
@@ -2501,6 +2503,30 @@ mod tests {
             let json_content = format!("{{\"{key}\":\"value123\"}}");
             let spans_j = find_redaction_spans(json_content.as_bytes(), DocumentKind::StrictJson);
             assert!(!spans_j.is_empty(), "json key {key} should be redacted");
+        }
+    }
+
+    #[test]
+    fn redaction_leaves_an_author_key_unredacted() {
+        for content in [
+            "author: Jane Doe\n",
+            "author = \"Jane Doe\"\n",
+            "{\"author\":\"Jane Doe\"}",
+        ] {
+            let kind = if content.starts_with('{') {
+                DocumentKind::StrictJson
+            } else if content.contains('=') {
+                DocumentKind::Toml
+            } else {
+                DocumentKind::Yaml
+            };
+            let spans = find_redaction_spans(content.as_bytes(), kind);
+            assert!(spans.is_empty(), "{content:?} must stand: {spans:?}");
+        }
+        for key in ["auth", "authorization", "x-auth", "auth_token", "oauth"] {
+            let content = format!("{key}: super-secret-value\n");
+            let spans = find_redaction_spans(content.as_bytes(), DocumentKind::Yaml);
+            assert!(!spans.is_empty(), "key {key} should be redacted");
         }
     }
 
