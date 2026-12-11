@@ -49,6 +49,19 @@ pub(crate) struct ProviderWrite {
     /// The keys the write put into the table at `selector`; empty for a leaf.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) keys: Vec<String>,
+    /// A whole file written beside the surface, when the write made one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<WrittenFile>,
+}
+
+/// A whole file a write produced: its path under the instance root, the
+/// digest of the bytes written, and the backup taken before it was overwritten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WrittenFile {
+    pub(crate) path: String,
+    pub(crate) digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backup: Option<ProviderWriteBackup>,
 }
 
 impl ProviderWrite {
@@ -71,6 +84,13 @@ impl ProviderWrite {
 
     fn half_named(&self) -> bool {
         self.identity_key.is_some() != self.identity_value.is_some()
+    }
+
+    fn half_named_file(&self) -> bool {
+        self.file.as_ref().is_some_and(|file| {
+            file.path.trim().is_empty() != file.digest.trim().is_empty()
+                || file.path.trim().is_empty()
+        })
     }
 }
 
@@ -195,16 +215,25 @@ pub(crate) fn load(instance: &Instance) -> Result<(WriteRecord, Snapshot)> {
     if record.instance != instance.id.as_str() {
         return Ok((empty(instance), seen));
     }
-    match record.writes.iter().find(|write| write.half_named()) {
-        Some(write) => Err(CoreError::Validation {
+    if let Some(write) = record.writes.iter().find(|write| write.half_named()) {
+        return Err(CoreError::Validation {
             field: "provider_writes".to_owned(),
             reason: format!(
                 "the entry for `{}` names an identity key or a value alone",
                 write.selector
             ),
-        }),
-        None => Ok((record, seen)),
+        });
     }
+    if let Some(write) = record.writes.iter().find(|write| write.half_named_file()) {
+        return Err(CoreError::Validation {
+            field: "provider_writes".to_owned(),
+            reason: format!(
+                "the entry for `{}` names a written file path or digest alone",
+                write.selector
+            ),
+        });
+    }
+    Ok((record, seen))
 }
 
 /// Write the record back over the state `load` saw, so a record another
@@ -235,6 +264,34 @@ pub(crate) fn record(
     ops: &[EngineOperation],
     gone: impl Fn(&ProviderWrite) -> bool,
 ) -> Result<()> {
+    record_inner(instance, provider, surface, backup, ops, gone, &[])
+}
+
+/// [`record`] plus the whole files the write made, each attached to the
+/// entry at its selector; the first file backup taken stays.
+#[expect(clippy::too_many_arguments, reason = "one record write")]
+pub(crate) fn record_with_files(
+    instance: &Instance,
+    provider: &ProviderId,
+    surface: &str,
+    backup: Option<&BackupEntry>,
+    ops: &[EngineOperation],
+    gone: impl Fn(&ProviderWrite) -> bool,
+    files: &[(String, WrittenFile)],
+) -> Result<()> {
+    record_inner(instance, provider, surface, backup, ops, gone, files)
+}
+
+#[expect(clippy::too_many_arguments, reason = "one record write")]
+fn record_inner(
+    instance: &Instance,
+    provider: &ProviderId,
+    surface: &str,
+    backup: Option<&BackupEntry>,
+    ops: &[EngineOperation],
+    gone: impl Fn(&ProviderWrite) -> bool,
+    files: &[(String, WrittenFile)],
+) -> Result<()> {
     let (mut record, seen) = load(instance)?;
     let backup = backup.map(|entry| ProviderWriteBackup {
         id: entry.id.as_str().to_owned(),
@@ -255,6 +312,7 @@ pub(crate) fn record(
                 identity_key: leaf.identity_key,
                 identity_value: leaf.identity_value,
                 keys: leaf.keys,
+                file: None,
             });
             changed = true;
             continue;
@@ -268,6 +326,43 @@ pub(crate) fn record(
                 write.keys.push(key.clone());
                 changed = true;
             }
+        }
+    }
+    for (selector, fact) in files {
+        let existing = record
+            .writes
+            .iter_mut()
+            .find(|write| write.surface == surface && write.selector == *selector);
+        if let Some(write) = existing {
+            if write.provider != provider.as_str() {
+                provider.as_str().clone_into(&mut write.provider);
+                changed = true;
+            }
+            let kept_backup = match &write.file {
+                Some(old) => old.backup.clone(),
+                None => fact.backup.clone(),
+            };
+            let updated = WrittenFile {
+                path: fact.path.clone(),
+                digest: fact.digest.clone(),
+                backup: kept_backup,
+            };
+            if write.file.as_ref() != Some(&updated) {
+                write.file = Some(updated);
+                changed = true;
+            }
+        } else {
+            record.writes.push(ProviderWrite {
+                provider: provider.as_str().to_owned(),
+                surface: surface.to_owned(),
+                selector: selector.clone(),
+                backup: backup.clone(),
+                identity_key: None,
+                identity_value: None,
+                keys: Vec::new(),
+                file: Some(fact.clone()),
+            });
+            changed = true;
         }
     }
     // The drop runs after the entries, so a default handed to the next
@@ -753,6 +848,142 @@ mod tests {
             ["model"]
         );
         assert_eq!(record_backups(&instance), 1, "the drop was written once");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+    /// A written-file fact round-trips on its selector's entry, and a
+    /// later write updates the digest while keeping the first backup.
+    #[test]
+    fn a_written_file_fact_round_trips_and_keeps_its_first_backup() {
+        let dir = temp_dir_unique("provider-writes-file-fact");
+        let instance = instance_in(&dir, "file-fact");
+        let pointer = set_op(
+            "model_catalog_json",
+            Value::String("superai-models.json".to_owned()),
+        );
+        let first_backup = ProviderWriteBackup {
+            id: "0-first".to_owned(),
+            digest: "digest-first".to_owned(),
+        };
+        record_with_files(
+            &instance,
+            &glm(),
+            "config.toml",
+            None,
+            std::slice::from_ref(&pointer),
+            |_| false,
+            &[(
+                "model_catalog_json".to_owned(),
+                WrittenFile {
+                    path: "superai-models.json".to_owned(),
+                    digest: "digest-one".to_owned(),
+                    backup: Some(first_backup.clone()),
+                },
+            )],
+        )
+        .unwrap();
+        let record = loaded(&instance);
+        assert_eq!(record.writes.len(), 1, "{:?}", record.writes);
+        assert_eq!(
+            record.writes[0].file,
+            Some(WrittenFile {
+                path: "superai-models.json".to_owned(),
+                digest: "digest-one".to_owned(),
+                backup: Some(first_backup.clone()),
+            })
+        );
+        assert_eq!(
+            read_record(&instance)["writes"][0]["file"]["path"],
+            "superai-models.json"
+        );
+
+        record_with_files(
+            &instance,
+            &glm(),
+            "config.toml",
+            None,
+            std::slice::from_ref(&pointer),
+            |_| false,
+            &[(
+                "model_catalog_json".to_owned(),
+                WrittenFile {
+                    path: "superai-models.json".to_owned(),
+                    digest: "digest-two".to_owned(),
+                    backup: Some(ProviderWriteBackup {
+                        id: "0-second".to_owned(),
+                        digest: "digest-second".to_owned(),
+                    }),
+                },
+            )],
+        )
+        .unwrap();
+        let record = loaded(&instance);
+        let file = record.writes[0].file.as_ref().expect("the fact stays");
+        assert_eq!(file.digest, "digest-two");
+        assert_eq!(file.backup, Some(first_backup));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An old record with no file field loads with `file: None`, and an
+    /// entry naming one half of a written file is refused cleanly.
+    #[test]
+    fn a_record_without_a_file_field_loads_and_a_half_named_one_is_refused() {
+        let dir = temp_dir_unique("provider-writes-file-malformed");
+        let instance = instance_in(&dir, "file-malformed");
+        enter(
+            &instance,
+            &[set_op("model", Value::String("glm/glm-4.5".to_owned()))],
+            None,
+        );
+        let record = loaded(&instance);
+        assert_eq!(record.writes.len(), 1);
+        assert_eq!(record.writes[0].file, None);
+        assert!(
+            !read_record(&instance)["writes"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("file"),
+            "an absent fact writes no key"
+        );
+
+        let path = record_path(&instance);
+        for file in [
+            r#"{"path": "superai-models.json", "digest": ""}"#,
+            r#"{"path": "", "digest": "abc123"}"#,
+        ] {
+            let text = format!(
+                r#"{{"schema_version": 1, "instance": "id-file-malformed", "writes": [
+                    {{"provider": "glm", "surface": "config.toml", "selector": "model_catalog_json",
+                     "backup": null, "identity_key": null, "identity_value": null,
+                     "file": {file}}}
+                ]}}"#
+            );
+            std::fs::write(&path, &text).unwrap();
+            match load(&instance) {
+                Err(CoreError::Validation { field, reason }) => {
+                    assert_eq!(field, "provider_writes");
+                    assert!(
+                        reason.contains(
+                            "the entry for `model_catalog_json` names a written file path or digest alone"
+                        ),
+                        "{reason}"
+                    );
+                }
+                other => panic!("expected the typed refusal, got {other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+
+        let missing = r#"{"schema_version": 1, "instance": "id-file-malformed", "writes": [
+            {"provider": "glm", "surface": "config.toml", "selector": "model_catalog_json",
+             "backup": null, "identity_key": null, "identity_value": null,
+             "file": {"path": "superai-models.json"}}
+        ]}"#;
+        std::fs::write(&path, missing).unwrap();
+        assert!(
+            matches!(load(&instance), Err(CoreError::SchemaValidation { .. })),
+            "a file fact with no digest field is a schema error"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), missing);
         drop(std::fs::remove_dir_all(&dir));
     }
 }
