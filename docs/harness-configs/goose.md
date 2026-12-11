@@ -244,7 +244,7 @@ Upstream Goose (`aaif-goose/goose`) loads custom providers from JSON files in th
 }
 ```
 
-`name` must start with a lowercase letter, a digit or an underscore, and continue with lowercase letters, digits, underscores or hyphens. Dots are not allowed. Other `DeclarativeProviderConfig` fields exist with defaults (`timeout_seconds`, `supports_streaming`, `base_path`, `env_vars`, `setup_steps`, `reasoning_format` and similar) and can be omitted.
+`name` must start with a lowercase letter, a digit or an underscore, and continue with lowercase letters, digits, underscores or hyphens. Dots are not allowed. Other `DeclarativeProviderConfig` fields (`timeout_seconds`, `supports_streaming`, `base_path`, `env_vars`, `setup_steps`, `reasoning_format`) have defaults and can be omitted.
 
 | Key | Type | Required | Notes |
 |---|---|---|---|
