@@ -1440,10 +1440,33 @@ fn expected_uninstall_preview(
             &plan.preflight.method,
             HostPlatform::current(),
         ),
-        InstallMethodKind::Mise => Ok(CommandTokens {
-            executable: "mise".to_owned(),
-            args: vec!["uninstall".to_owned(), plan.preflight.package_id.clone()],
-        }),
+        InstallMethodKind::Mise => {
+            let package = entry
+                .methods
+                .iter()
+                .find(|m| m.kind == plan.preflight.method)
+                .map(|m| m.package_name.clone())
+                .ok_or_else(|| CoreError::Validation {
+                    field: "method".to_owned(),
+                    reason: format!(
+                        "method `{}` not in catalog for `{}`",
+                        plan.preflight.method, plan.preflight.harness
+                    ),
+                })?;
+            if package != plan.preflight.package_id {
+                return Err(CoreError::Validation {
+                    field: "package_id".to_owned(),
+                    reason: format!(
+                        "plan package_id `{}` does not match the catalog package `{package}` for `{}`",
+                        plan.preflight.package_id, plan.preflight.harness
+                    ),
+                });
+            }
+            Ok(CommandTokens {
+                executable: "mise".to_owned(),
+                args: vec!["uninstall".to_owned(), package],
+            })
+        }
         InstallMethodKind::Direct | InstallMethodKind::External => Ok(CommandTokens {
             executable: "open".to_owned(),
             args: vec![entry.docs.clone()],
@@ -3431,6 +3454,40 @@ mod tests {
             } else {
                 run_command(executable, args, opts)
             }
+        }
+    }
+
+    /// Runs commands for real and records each call, so a test can prove
+    /// no uninstall dispatch happened while detection probes still run.
+    #[cfg(unix)]
+    #[derive(Debug, Default, Clone)]
+    struct RecordingRealRunner {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>,
+    }
+
+    #[cfg(unix)]
+    impl RecordingRealRunner {
+        fn recorded(&self) -> Vec<(String, Vec<String>)> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    #[cfg(unix)]
+    impl ProcessRunner for RecordingRealRunner {
+        fn run(
+            &self,
+            executable: &str,
+            args: &[String],
+            opts: &ExecuteOpts,
+        ) -> Result<ProcessOutput, CoreError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((executable.to_owned(), args.to_vec()));
+            run_command(executable, args, opts)
         }
     }
 
@@ -6081,6 +6138,65 @@ mod tests {
         nothing_ran(&spy);
 
         drop(fs::remove_dir_all(tmp));
+        drop(fs::remove_dir_all(home));
+    }
+
+    /// A forged mise package and preview refuse against the catalog
+    /// package before any uninstall dispatch.
+    #[cfg(unix)]
+    #[test]
+    fn a_forged_mise_uninstall_dispatches_nothing() {
+        let home = make_temp_dir("home-mise-uninstall-forged");
+        let shim_dir = home.join(".local/share/mise/shims");
+        fs::create_dir_all(&shim_dir).unwrap();
+        write_version_exe(&shim_dir, "codex", "1.2.3");
+        // A mise that is present but manages nothing, so the shim is all it
+        // reports; a fake, so no real one is asked.
+        write_manager(
+            &home,
+            "mise",
+            "if [ \"$1\" = \"--version\" ]; then echo \"2024.1.0\"; else exit 1; fi",
+        );
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let opts = DetectOptions {
+            path_dirs: Some(vec![shim_dir.clone(), home.clone()]),
+            probe_mise: true,
+            ..path_only_opts(&shim_dir, &home)
+        };
+        let plan = plan_uninstall(&harness, &opts, None, &home)
+            .unwrap()
+            .confirm();
+        assert_eq!(plan.preflight.method, InstallMethodKind::Mise);
+        assert_eq!(plan.preflight.package_id, "codex");
+        assert_eq!(plan.command_preview.args, ["uninstall", "codex"]);
+
+        let mut forged = plan;
+        forged.preflight.package_id = "--all".to_owned();
+        forged.command_preview.args = vec!["uninstall".to_owned(), "--all".to_owned()];
+
+        let runner = RecordingRealRunner::default();
+        let mut exec_opts = opts;
+        exec_opts.runner = Some(std::sync::Arc::new(runner.clone()));
+        let spy = crate::toride_bridge::test_support::SpyRunner::default();
+        let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
+        let err =
+            execute_uninstall_with_bridge(&forged, &exec_opts, false, &home, &bridge).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Validation { field, .. } if field == "package_id"),
+            "a forged package must refuse against the catalog: {err}"
+        );
+        assert!(
+            spy.recorded().is_empty(),
+            "a refused plan must dispatch nothing through the bridge"
+        );
+        let recorded = runner.recorded();
+        assert!(
+            recorded
+                .iter()
+                .all(|(_, args)| args.first().map(String::as_str) != Some("uninstall")),
+            "a refused plan must dispatch no uninstall: {recorded:?}"
+        );
+
         drop(fs::remove_dir_all(home));
     }
 
