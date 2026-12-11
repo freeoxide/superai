@@ -32,7 +32,7 @@ User-level config lives in `~/.codex/config.toml`. Project-scoped overrides live
 | `model_supports_reasoning_summaries` | boolean | Force send/not-send reasoning metadata. |
 | `model_verbosity` | `low \| medium \| high` | GPT-5 Responses API verbosity override (ignored by Chat Completions providers). |
 | `model_instructions_file` | string (path) | Replace built-in instructions (instead of `AGENTS.md`). |
-| `model_catalog_json` | string (path) | Optional JSON model catalog loaded at startup; overridable per-profile. |
+| `model_catalog_json` | string (path) | JSON model catalog file, loaded at startup only. Replaces the bundled catalog. See the `model_catalog_json` subsection below. |
 | `review_model` | string | Model override for `/review`. |
 | `oss_provider` | `lmstudio \| ollama` | Default local provider used with `--oss`. |
 | `openai_base_url` | string | Base URL override for the **built-in** `openai` provider — use this instead of redefining `[model_providers.openai]` (built-in ids are reserved). |
@@ -70,6 +70,78 @@ profile = "default"        # omit → standard AWS credential chain
 region  = "eu-central-1"
 ```
 [config-advanced § Amazon Bedrock provider]
+
+### `model_catalog_json`
+
+`model_catalog_json` names a JSON file holding `{"models": [...]}`. Codex reads it at startup only, so editing it has no effect on a running session. Per-thread config overrides are accepted but do not reapply it.
+
+The file replaces the bundled catalog for the process. There is no merge with the bundled entries, so a model that is not in the file gets only synthetic fallback metadata and does not appear in the picker. If any entry in the file is invalid, loading the whole catalog fails and Codex does not start. An empty `models` list is also an error. A relative path resolves against the directory of the config file that names it, so `model_catalog_json = "superai-models.json"` in `~/.codex/config.toml` means `~/.codex/superai-models.json`.
+
+The shape below was checked against openai/codex at 9bf19a29d9583da1b26e3131e7e5a6334785a21a: `codex-rs/protocol/src/openai_models.rs` for `ModelInfo`, `codex-rs/core/src/config/mod.rs` for the loader, and `codex-rs/models-manager/models.json` for a full bundled example with 14 entries. Unknown keys on an entry or at the top level are ignored by current builds.
+
+| Key | Required | Notes |
+|---|---|---|
+| `slug` | yes | Model id as sent to the provider. Must match what `model =` names. |
+| `display_name` | yes | Picker label. |
+| `description` | no | Nullable picker subtitle. |
+| `base_instructions` | see below | Model instructions. See the next paragraph. |
+| `supported_reasoning_levels` | yes, may be `[]` | Items are `{"effort": ..., "description": ...}` and both keys are required on each item. |
+| `default_reasoning_level` | no | Reasoning effort value. Defaults to `None` when absent. |
+| `shell_type` | yes | `"unified_exec"` or `"disabled"`. `"default"`, `"local"` and `"shell_command"` also read as `unified_exec`. |
+| `visibility` | yes | `"list"`, `"hide"` or `"none"`. Only `"list"` appears in the picker, and the first `"list"` entry is the default. |
+| `supported_in_api` | yes | Must be `true` or API key mode filters the model out of the picker. |
+| `priority` | yes | Picker ordering, ascending. |
+| `support_verbosity` | yes | Boolean. |
+| `default_verbosity` | no | Nullable. `"low"`, `"medium"` or `"high"`. |
+| `apply_patch_tool_type` | no | Nullable. The only value is `"freeform"`. |
+| `truncation_policy` | yes | `{"mode": "tokens" or "bytes", "limit": number}`, both keys required. |
+| `experimental_supported_tools` | yes, may be `[]` | Tool name strings. |
+| `input_modalities` | no, defaults to `[text, image]` | Values are `"text"`, `"image"` and `"audio"` only. There is no `video` or `pdf` value, so write this key explicitly for text only models or Codex will claim image input they do not have. |
+| `context_window` | no | Resolved window in tokens. Falls back to `max_context_window` when absent. |
+| `max_context_window` | no | Cap for config overrides, and a fallback window. |
+| `auto_compact_token_limit` | no | Core derives 90 percent of the resolved window when absent. |
+| `effective_context_window_percent` | no, defaults to 95 | Usable share of the window. |
+| `default_reasoning_summary` | no, defaults to `"auto"` | `"auto"`, `"concise"`, `"detailed"` or `"none"`. |
+| `model_messages` | no | Object that may carry `instructions_template`. See below. |
+| `upgrade`, `availability_nux` | no | Nullable objects for a migration notice and an availability notice. |
+| `additional_speed_tiers`, `service_tiers` | no, default `[]` | Speed tiers. A service tier item needs `id`, `name` and `description`. |
+| `default_service_tier` and other optional fields | no | Default `None`. Current builds also accept fields such as `guardian`, `tool_mode` and `multi_agent_version` and ignore unknown strings in some of them. |
+| Boolean instruction and tool flags | no, mostly default `false` | Includes `supports_search_tool` and `use_responses_lite`. `include_apps_usage_instructions` and `supports_reasoning_summary_parameter` default `true`. |
+
+Reasoning effort wire values are `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, `"ultra"` and `"persistent"`. Any other non-empty string reads as a custom effort.
+
+Every entry must carry instructions. An entry loads only if it has `base_instructions`, or `model_messages.instructions_template`, and one bad entry fails the whole catalog at startup. An empty `base_instructions` string passes that check but replaces the model system prompt with nothing, so never write an empty value. Superai writes `base_instructions` on every entry. The text is the generic prompt from upstream `codex-rs/models-manager/prompt.md` at the commit above, copied word for word. That file is Apache-2.0 and is the prompt Codex itself sends for models it does not know. Superai embeds it at `crates/superai-core/assets/codex_base_instructions.md`. It is 20,903 bytes, and each entry carries a copy, so a catalog with 100 models is about 2.1 MB. That duplication is expected.
+
+Two extra keys are ignored by current builds and required by some older ones. The bundled upstream catalog carries both on every entry. `supports_parallel_tool_calls` is required from Codex 0.147 or the catalog fails to load. `supports_reasoning_summaries` is required before 0.145. Superai writes both on every entry.
+
+A minimal valid entry looks like this, with the prompt text elided:
+
+```json
+{
+  "slug": "model-a",
+  "display_name": "Model A",
+  "description": null,
+  "base_instructions": "<verbatim text of codex-rs/models-manager/prompt.md>",
+  "supported_reasoning_levels": [],
+  "shell_type": "unified_exec",
+  "visibility": "list",
+  "supported_in_api": true,
+  "priority": 1,
+  "support_verbosity": false,
+  "default_verbosity": null,
+  "apply_patch_tool_type": "freeform",
+  "truncation_policy": { "mode": "tokens", "limit": 10000 },
+  "experimental_supported_tools": [],
+  "input_modalities": ["text"],
+  "effective_context_window_percent": 95,
+  "supports_parallel_tool_calls": true,
+  "supports_reasoning_summaries": false
+}
+```
+
+Superai writes a file named `superai-models.json` beside `config.toml` and sets `model_catalog_json = "superai-models.json"`. The pointer holds only the basename, which resolves against the config file directory and keeps working if the whole home tree moves. The file holds the models of the provider Codex currently selects. Adding or updating a Codex provider rewrites it, syncing a provider model list rewrites it, and removing the selected provider with a reassignment regenerates it for the next provider. Retired models are left out. The rest are written in the order the provider declares them, with `priority` counting from 1 in that order. `slug` is the model id, `display_name` is the declared display name or the id, `description` is the declared display name or `null`, `context_window` is the declared context limit when it fits in a signed 64 bit integer, and `input_modalities` keeps `text`, `image` and `audio` in declared order, with `["text"]` when nothing survives. Declared `video` or `pdf` input has no Codex equivalent and is dropped with a warning. `supports_parallel_tool_calls` comes from the model tool flag. The other fixed values are the ones in the sample above.
+
+If a provider lists no model that is not retired, superai writes no catalog file and sets no pointer, and warns that no catalog was written. It never points `model_catalog_json` at a missing or empty file. Removing a provider that did not write the catalog leaves the catalog and the pointer alone.
 
 ### Profiles
 

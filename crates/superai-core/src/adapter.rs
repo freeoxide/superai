@@ -1023,7 +1023,7 @@ pub enum ProviderShape {
     /// The v2 `providers.<id>` layout (`package`, `settings`) needs a version gate: 1.x drops it.
     OpenCodeProviderMap,
     /// Codex CLI: a `model_providers.<id>` table holding `name`, `base_url`, `env_key`,
-    /// `wire_api` and static headers. No `model_catalog_json` file is written: undocumented shape.
+    /// `wire_api` and static headers, plus a `model_catalog_json` file and pointer.
     CodexModelProviders,
     /// Zed: a `language_models.openai_compatible.<id>` object of `api_url` and
     /// `available_models`, plus `agent.default_model`.

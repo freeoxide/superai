@@ -44,6 +44,7 @@ pub const OWNED_SELECTORS: &[&str] = &[
     "model",
     "model_provider",
     "model_providers",
+    "model_catalog_json",
     "openai_base_url",
     "model_reasoning_effort",
     "model_verbosity",
@@ -410,6 +411,7 @@ impl Adapter for CodexCliAdapter {
                     .with_owned_key("approval_policy", ValueType::String)
                     .with_owned_key("sandbox_mode", ValueType::String)
                     .with_owned_key("model_providers", ValueType::Object)
+                    .with_owned_key("model_catalog_json", ValueType::String)
                     .with_owned_key("mcp_servers", ValueType::Object)
                     // Legacy inline selector; unsupported since 0.134.
                     .with_deprecated(
