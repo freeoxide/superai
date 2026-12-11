@@ -97,9 +97,9 @@ Each is a small change or a judgement call. All are in superai unless marked tor
 
 ## The test suite and the temp directory
 
-- Tests that probe the ambient PATH run whatever `opencode` and `npm` the machine has. `opencode --version` leaves an `opencode` directory in the temp directory, and npm leaves `node-compile-cache`. Nothing removes either.
+- Tests that probe the ambient PATH run whatever `opencode` and `npm` the machine has. One `opencode --version` leaves an `opencode` directory and a `.bun-<uid>-<hash>.so` file of about 9 MB in the temp directory, and `npm` leaves `node-compile-cache`. Nothing removes them.
 - A fixture whose removal fails is printed on stderr, and no test fails on it.
-- A CI step that runs the tests against an empty temp directory and fails on anything left would catch every leftover. It needs the two above fixed first, or named as allowed.
+- A CI step that runs the tests against an empty temp directory and fails on anything left would catch every leftover. The item above has to be fixed first, or named as allowed.
 
 ## The interface layer
 
