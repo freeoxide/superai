@@ -668,6 +668,35 @@ fn zed_api_key_var(id: &str) -> Option<String> {
     Some(format!("{name}_API_KEY"))
 }
 
+/// The `max_tokens` window for one model, with the warning owed when it
+/// is left out: the declared context, or input plus output without one.
+fn zed_max_tokens(
+    model: &crate::provider::ModelInfo,
+    provider_id: &str,
+    warnings: &mut Vec<String>,
+) -> Option<u64> {
+    let positive = |tokens: Option<u64>| tokens.filter(|tokens| *tokens > 0);
+    if let Some(context) = positive(model.limits.context_tokens) {
+        return Some(context);
+    }
+    let Some(input) = positive(model.limits.input_tokens) else {
+        warnings.push(format!(
+            "model `{}` of provider `{}` declares no context window; zed requires one, so it is left out of `available_models`",
+            model.id, provider_id
+        ));
+        return None;
+    };
+    let window =
+        positive(model.limits.output_tokens).map_or(Some(input), |out| input.checked_add(out));
+    if window.is_none() {
+        warnings.push(format!(
+            "model `{}` of provider `{}` prompt plus output window overflows; zed requires one, so it is left out of `available_models`",
+            model.id, provider_id
+        ));
+    }
+    window
+}
+
 /// Why no surface takes the provider: the harness owns no writable
 /// selectors, or none that a declared shape renders.
 fn no_strategy_reason(surfaces: &[ConfigSurface]) -> String {
@@ -1104,26 +1133,9 @@ fn render_provider_with_surfaces(
                 // Zed reads `max_tokens` as the context window. Without a
                 // declared context, input plus output stands in for it.
                 let output = positive(model.limits.output_tokens);
-                let window = match positive(model.limits.context_tokens) {
-                    Some(context) => context,
-                    None => {
-                        let Some(input) = positive(model.limits.input_tokens) else {
-                            warnings.push(format!(
-                                "model `{}` of provider `{}` declares no context window; zed requires one, so it is left out of `available_models`",
-                                model.id, provider.id
-                            ));
-                            continue;
-                        };
-                        let Some(window) = output.map_or(Some(input), |out| input.checked_add(out))
-                        else {
-                            warnings.push(format!(
-                                "model `{}` of provider `{}` prompt plus output window overflows; zed requires one, so it is left out of `available_models`",
-                                model.id, provider.id
-                            ));
-                            continue;
-                        };
-                        window
-                    }
+                let Some(window) = zed_max_tokens(model, provider.id.as_str(), &mut warnings)
+                else {
+                    continue;
                 };
                 let mut item = serde_json::Map::new();
                 item.insert("name".to_owned(), Value::String(model.id.clone()));
@@ -1909,6 +1921,29 @@ fn kept_keys(map: Option<&serde_json::Map<String, Value>>, kept: impl Fn(&str) -
     )
 }
 
+/// Existing item keys a written item keeps: unwritten top-level keys, and
+/// unwritten subkeys of objects on both sides, named `key.subkey`.
+fn kept_item_keys(
+    written: &serde_json::Map<String, Value>,
+    existing: &serde_json::Map<String, Value>,
+) -> Vec<String> {
+    existing
+        .iter()
+        .flat_map(|(key, existing_value)| {
+            let kept_object = match (written.get(key), existing_value) {
+                (None, _) => return vec![key.clone()],
+                (Some(Value::Object(written_leaf)), Value::Object(existing_leaf)) => existing_leaf
+                    .keys()
+                    .filter(move |subkey| !written_leaf.contains_key(*subkey)),
+                _ => return Vec::new(),
+            };
+            kept_object
+                .map(|subkey| format!("{key}.{subkey}"))
+                .collect()
+        })
+        .collect()
+}
+
 /// `names` that `kept` accepts, joined for a `keeps` line; `(none)` without one.
 fn kept_names<'a>(names: impl IntoIterator<Item = &'a str>, kept: impl Fn(&str) -> bool) -> String {
     let names: Vec<&str> = names.into_iter().filter(|name| kept(name)).collect();
@@ -2036,24 +2071,9 @@ impl EditLines {
             "{slot}: {was} -> {}",
             kept_keys(Some(written), |_| true)
         ));
-        let mut kept: Vec<String> = Vec::new();
-        if let Some(existing_map) = existing {
-            for (key, existing_value) in existing_map {
-                match written.get(key) {
-                    None => kept.push(key.clone()),
-                    Some(Value::Object(written_leaf)) => {
-                        if let Value::Object(existing_leaf) = existing_value {
-                            for subkey in existing_leaf.keys() {
-                                if !written_leaf.contains_key(subkey) {
-                                    kept.push(format!("{key}.{subkey}"));
-                                }
-                            }
-                        }
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
+        let kept: Vec<String> = existing.map_or_else(Vec::new, |existing_map| {
+            kept_item_keys(written, existing_map)
+        });
         self.lines.push(format!(
             "{slot}: keeps {}",
             kept_names(kept.iter().map(String::as_str), |_| true)
@@ -2914,7 +2934,7 @@ fn merged_items(
         }
         let mut merged = existing_obj.cloned().unwrap_or_default();
         // Nested objects merge key by key, so unmodelled subkeys stay.
-        for (key, value) in effective.iter() {
+        for (key, value) in &effective {
             match (merged.get_mut(key), value) {
                 (Some(Value::Object(existing_leaf)), Value::Object(written_leaf)) => {
                     existing_leaf.extend(written_leaf.iter().map(|(k, v)| (k.clone(), v.clone())));
