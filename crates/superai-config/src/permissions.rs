@@ -206,8 +206,11 @@ fn check_existing_ancestor(dir: &Path) -> Result<()> {
             std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
         ));
     }
-    check_ancestor_dir(dir)?;
-    check_ancestors_and_canonical(dir)
+    // Name the canonical directory, so a refusal reached through a relative
+    // link does not carry the link's as-written `..` segments.
+    let canonical = std::fs::canonicalize(dir).map_err(|e| ConfigError::io(dir, e))?;
+    check_ancestor_dir(&canonical)?;
+    check_ancestors_and_canonical(&canonical)
 }
 
 /// Like [`check_dir_not_world_writable`], but a missing `dir` is checked
@@ -602,6 +605,9 @@ mod tests {
             let open = dir.join("open");
             std::fs::create_dir(&open).unwrap();
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            // Refusals name the canonical directory; some platforms reach the
+            // temp directory through a symlink of their own.
+            let open = std::fs::canonicalize(&open).unwrap();
 
             let leaf = safe.join("bin");
             std::os::unix::fs::symlink(open.join("new_bin"), &leaf).unwrap();
@@ -626,14 +632,30 @@ mod tests {
                     ConfigError::WorldWritableDir {
                         path,
                         mode: 0o777
-                    } if path.file_name().is_some_and(|name| name == "open")
+                    } if *path == open
                 ),
                 "a link above the leaf must be followed to its target: {err:?}"
+            );
+
+            let dotted = safe.join("dotted");
+            std::os::unix::fs::symlink(Path::new("./../open/new_bin"), &dotted).unwrap();
+            let err =
+                check_dir_or_ancestors_not_world_writable(&dotted.join("nested")).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777
+                    } if *path == open
+                ),
+                "a dotted relative link must be followed to its target: {err:?}"
             );
 
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
             check_dir_or_ancestors_not_world_writable(&leaf).unwrap();
             check_dir_or_ancestors_not_world_writable(&above.join("nested")).unwrap();
+            check_dir_or_ancestors_not_world_writable(&dotted.join("nested")).unwrap();
         }
 
         /// A link planted where other users can write is refused before its
