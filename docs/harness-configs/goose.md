@@ -226,6 +226,94 @@ export DATABRICKS_MAX_RETRIES=5
 export GOOSE_OAUTH_CALLBACK_PORT=8080    # if IdP requires fixed redirect URI [EV]
 ```
 
+### Custom declarative providers
+
+Upstream Goose (`aaif-goose/goose`) loads custom providers from JSON files in the `custom_providers` directory inside its config directory. With `GOOSE_PATH_ROOT` set, that directory is `$GOOSE_PATH_ROOT/config/custom_providers/`; otherwise it is inside the default config directory (see §1). Each `*.json` file holds one `DeclarativeProviderConfig`. A parse error in any one file fails the whole custom provider load. Upstream's writer names each file `<name>.json`, where `<name>` is the config's `name` field.
+
+```json
+{
+  "name": "my-gateway",
+  "engine": "openai",
+  "display_name": "My Gateway",
+  "api_key_env": "MY_GATEWAY_API_KEY",
+  "base_url": "https://gateway.example.com/v1",
+  "requires_auth": true,
+  "models": [
+    { "name": "model-a", "context_limit": 200000, "reasoning": true }
+  ]
+}
+```
+
+`name` must start with a lowercase letter, a digit or an underscore, and continue with lowercase letters, digits, underscores or hyphens. Dots are not allowed. Other `DeclarativeProviderConfig` fields exist with defaults (`timeout_seconds`, `supports_streaming`, `base_path`, `env_vars`, `setup_steps`, `reasoning_format` and similar) and can be omitted.
+
+| Key | Type | Required | Notes |
+|---|---|---|---|
+| `name` | string | yes | Provider id. Lowercase only, no dots (see above). |
+| `engine` | `ProviderEngine` | yes | See engine values below. |
+| `display_name` | string | yes | Picker label. |
+| `description` | string or null | nullable | Free text. |
+| `api_key_env` | string | default `""` | Name of the secret to read, not the secret itself. Empty means no key is looked up. |
+| `base_url` | string | yes | Endpoint base. For the OpenAI engine a trailing `/v1` is stripped when deriving the default `v1/chat/completions` base path. |
+| `models` | array | yes, may be empty | Goose `ModelInfo` entries, see below. |
+| `headers` | object or null | default null | Static request headers, as a string to string map. |
+| `requires_auth` | bool | default `true` | See the `api_key_env` rules below. |
+| `dynamic_models` | bool or null | default null | `false` with a non-empty `models` list uses the static list only. `false` with an empty list is a construction error. `true` or null tries the API and falls back to the static list on a 404. |
+| `skip_canonical_filtering` | bool | default `false` | When `true`, the declared model order is kept and models unknown to Goose's registry are kept. |
+| `auth` | object or null | default null | Command-backed credential with `command`, `args`, `refresh_interval`, `timeout_seconds` and `cwd`. It cannot be combined with `api_key_env`. |
+
+`ProviderEngine` values (lowercase):
+
+| Value | Alias |
+|---|---|
+| `"openai"` | `"openai_compatible"` |
+| `"anthropic"` | `"anthropic_compatible"` |
+| `"ollama"` | `"ollama_compatible"` |
+
+No other engine values exist. For the OpenAI engine, routing to a responses path is a model-name heuristic rather than a field in this config: it applies when the model name matches upstream's responses-model pattern with the standard base path, or when `base_path` itself ends in `responses`.
+
+Goose `ModelInfo` (the `models` entries) fields:
+
+| Key | Type | Required | Notes |
+|---|---|---|---|
+| `name` | string | yes | Model id sent to the provider. |
+| `context_limit` | integer or null | nullable | Context window in tokens. |
+| `reasoning` | bool | default `false` | Gates the thinking level for the model. |
+| `supports_vision` | bool or null | default null | When set, overrides canonical vision detection. |
+
+Other `ModelInfo` fields are defaulted and can be omitted (`resolved_model`, `input_token_cost`, `output_token_cost`, `cache_read_token_cost`, `cache_write_token_cost`, `currency`, `supports_cache_control`, `thinking_preservation_format`, `request_params`).
+
+#### `config.yaml`: active provider layout and legacy flat keys
+
+The current layout names the active provider once and carries one entry per provider:
+
+```yaml
+active_provider: my-gateway
+providers:
+  my-gateway:
+    enabled: true
+    model: model-a
+    configured: true
+```
+
+`providers.<id>` is a `ProviderEntry` with all fields defaulted: `enabled` (bool, default `false`), `model` (string, default `""`) and `configured` (bool, default `false`). Setting the active provider writes `active_provider` and merges `providers.<name>` with `enabled: true`, the chosen `model` and `configured: true`. Clearing it deletes `active_provider`, `GOOSE_PROVIDER` and `GOOSE_MODEL`, and preserves the `providers` entries.
+
+Read precedence is the same for both layouts, with environment variables first:
+
+| Selection | Order |
+|---|---|
+| Provider | env `GOOSE_PROVIDER`, then `active_provider`, then the `GOOSE_PROVIDER` key in the file |
+| Model | env `GOOSE_MODEL`, then `providers.<active>.model` when non-empty, then the `GOOSE_MODEL` key in the file |
+
+The flat `GOOSE_PROVIDER` and `GOOSE_MODEL` keys in `config.yaml` are the legacy layout. Migration converts them, plus any `<name>_configured` markers, into the `providers` map and `active_provider`, and deletes the flat keys. When a `providers` map already exists, migration backfills `active_provider` from `GOOSE_PROVIDER` and deletes `GOOSE_PROVIDER`, `GOOSE_MODEL` and the `*_configured` keys. After migration the flat keys are gone and the `providers` map carries the selection.
+
+#### `api_key_env` and `requires_auth`
+
+`api_key_env` holds the name of a secret. Goose resolves that name against the environment variable of the same name (uppercased) first, then against keyring and `secrets.yaml` storage. An empty `api_key_env` means no key is looked up. `auth` (command-backed credential, above) and `api_key_env` are mutually exclusive.
+
+`requires_auth` defaults to `true`. With `true`, a missing secret fails provider construction with a configure-me error. With `false`, a missing secret proceeds unauthenticated.
+
+Upstream sources in `aaif-goose/goose` at `69c60d3`: `crates/oi-kit-providers/src/declarative.rs` (`DeclarativeProviderConfig`, `ProviderEngine`), `crates/goose/src/config/declarative_providers.rs`, `crates/goose/src/config/providers.rs` and `crates/goose/src/config/migrations.rs` (the `config.yaml` layouts), and `crates/oi-kit-provider-types/src/base.rs` (Goose `ModelInfo`).
+
 ---
 
 ## 4. Multi-instance wrappers (isolated parallel configurations)
