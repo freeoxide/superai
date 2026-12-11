@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn detection_notes_the_dual_line_drift_risk() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(
             result
                 .evidence

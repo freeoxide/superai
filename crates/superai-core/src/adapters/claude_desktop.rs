@@ -515,7 +515,7 @@ mod tests {
     #[test]
     fn detection_returns_evidence_and_honesty_lines() {
         let a = adapter();
-        let r = a.detection();
+        let r = crate::test_util::with_empty_ambient_path(|| a.detection());
         assert!(!r.evidence.is_empty());
         // The verified-absent relocation note is part of the evidence so
         // callers never guess a CLAUDE_DESKTOP_CONFIG_DIR.

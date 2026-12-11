@@ -103,11 +103,38 @@ pub mod zcode;
 pub mod zed_acp;
 pub mod zulu_cli;
 
+thread_local! {
+    /// Test-only PATH override; production never sets it.
+    static PATH_OVERRIDE: std::cell::RefCell<Option<std::ffi::OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The PATH adapters resolve against: the test override when set, else ambient.
+pub(crate) fn path_var() -> Option<std::ffi::OsString> {
+    let overridden = PATH_OVERRIDE
+        .try_with(|slot| slot.borrow().clone())
+        .unwrap_or(None);
+    match overridden {
+        Some(value) => Some(value),
+        None => std::env::var_os("PATH"),
+    }
+}
+
+/// Set the test PATH override, returning the previous value for restore.
+#[cfg(test)]
+pub(crate) fn set_path_override_for_test(
+    value: Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    PATH_OVERRIDE
+        .try_with(|slot| std::mem::replace(&mut *slot.borrow_mut(), value))
+        .unwrap_or(None)
+}
+
 /// First PATH hit for `names`, name-major: an earlier name wins over an
 /// earlier directory.
 pub(crate) fn find_in_path(names: &[&str]) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    find_in_path_within(&path_var, names)
+    let resolved = path_var()?;
+    find_in_path_within(&resolved, names)
 }
 
 /// [`find_in_path`] against an explicit PATH value, for callers that must
@@ -129,8 +156,8 @@ pub(crate) fn find_in_path_within(path_var: &std::ffi::OsStr, names: &[&str]) ->
 /// any name wins; a non-UTF8 `PATH` yields `None`, unlike lossy
 /// [`find_in_path`] — per-adapter contract, not duplication.
 pub(crate) fn find_in_path_dir_first(names: &[&str]) -> Option<PathBuf> {
-    let path_var = std::env::var("PATH").ok()?;
-    find_in_path_dir_first_within(&path_var, names)
+    let resolved = path_var()?.into_string().ok()?;
+    find_in_path_dir_first_within(&resolved, names)
 }
 
 /// [`find_in_path_dir_first`] against an explicit PATH value; the caller owns
@@ -851,8 +878,8 @@ mod decl_tests {
     fn detection_is_deterministic_per_adapter() {
         for adapter in harness_catalog::all_adapters() {
             let id = adapter.id().as_str().to_owned();
-            let first = adapter.detection();
-            let second = adapter.detection();
+            let first = crate::test_util::with_empty_ambient_path(|| adapter.detection());
+            let second = crate::test_util::with_empty_ambient_path(|| adapter.detection());
             // A probe under a wall-clock budget can flap under load, flipping
             // present between Present and UnknownVersion with the version;
             // absence never depends on a probe and must always agree.

@@ -2449,7 +2449,6 @@ mod tests {
 
     /// Detection over one fake PATH dir and a fake HOME, with every manager
     /// probe off. The budget is wide: the full suite loads the machine.
-    #[cfg(unix)]
     fn path_only_opts(path_dir: &Path, home: &Path) -> DetectOptions {
         DetectOptions {
             path_dirs: Some(vec![path_dir.to_path_buf()]),
@@ -2637,16 +2636,7 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(tmp.join("claude"), perms).unwrap();
 
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = path_only_opts(&tmp, &home);
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get(&harness).unwrap();
         let pre = detect_all_for_entry(entry, &opts);
@@ -2697,16 +2687,7 @@ mod tests {
         let tmp = make_temp_dir("unknown-ver");
         let home = make_temp_dir("home-unknown-ver");
         let harness = HarnessId::new("claude-code").unwrap();
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = path_only_opts(&tmp, &home);
 
         // Post-detection cannot parse a version (probe failed), while the
         // caller's pre snapshot recorded 1.2.3 for the same physical binary.
@@ -2794,16 +2775,7 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(tmp.join("claude"), perms).unwrap();
 
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = path_only_opts(&tmp, &home);
         let empty: Vec<Detection> = Vec::new();
         let err = verify_install(
             &harness,
@@ -3206,7 +3178,7 @@ mod tests {
         };
         let err = execute_uninstall(
             &plan,
-            &DetectOptions::default(),
+            &path_only_opts(Path::new("/nowhere"), Path::new("/nowhere")),
             false,
             Path::new("/nowhere"),
         )
@@ -3355,16 +3327,7 @@ mod tests {
         let home = make_temp_dir("home-receipt-new");
         let marker = tmp.join("ran-marker");
         let prog = write_marker_prog(&tmp);
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = path_only_opts(&tmp, &home);
         // No pre-existing binary: the command runs, verify claims a fresh
         // receipt, persisted under <home>/.superai/install_receipts.
         let plan = marker_plan(&tmp, &prog);
@@ -3413,16 +3376,7 @@ mod tests {
             perms.set_mode(0o755);
             fs::set_permissions(&failing, perms).unwrap();
         }
-        let opts = DetectOptions {
-            path_dirs: Some(vec![make_temp_dir("receipt-fail-path")]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = path_only_opts(&make_temp_dir("receipt-fail-path"), &home);
         let mut plan = marker_plan(&tmp, &failing);
         plan.command_preview.args = vec![tmp.display().to_string()];
         let err = execute_and_verify(&plan, &opts, false, &home).unwrap_err();
@@ -3517,15 +3471,9 @@ mod tests {
             runner: Some(std::sync::Arc::new(FailingMiseRunner {
                 script: command.executable.clone(),
             })),
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
+            ..path_only_opts(&tmp, &home)
         };
+
         let scrubbed = "registry unreachable for [REDACTED]";
         let keeps_text_and_loses_token = |err: CoreError, kind: &str| {
             let reason = exit_reason(err, kind);
@@ -3660,16 +3608,7 @@ mod tests {
         crate::test_util::also_under_loose_umask(
             "install_execute::tests::world_writable_receipts_dir_refuses_before_the_install_runs",
         );
-        let opts_for = |tmp: &Path, home: &Path| DetectOptions {
-            path_dirs: Some(vec![tmp.to_path_buf()]),
-            home_dir: Some(home.to_path_buf()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts_for = |tmp: &Path, home: &Path| path_only_opts(tmp, home);
         let tmp = make_temp_dir("receipt-refuse-early");
         let home = make_temp_dir("home-receipt-refuse-early");
         let receipts = receipts_root(&home);
@@ -3758,14 +3697,7 @@ mod tests {
             reason: "external install".to_owned(),
         });
         let home = crate::test_util::tmp_abs("superai-external-home-test");
-        let opts = DetectOptions {
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = path_only_opts(&tmp, &home);
         let err = execute_and_verify(&plan, &opts, false, &home).unwrap_err();
         match err {
             CoreError::ExternalInstallRequired {
@@ -3801,14 +3733,7 @@ mod tests {
             docs: "https://example.com".to_owned(),
             state: PlanState::Confirmed,
         };
-        let opts = DetectOptions {
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = path_only_opts(Path::new("/nowhere"), Path::new("/nowhere"));
         let err = execute_update(&plan, &opts, true, false, Path::new("/nowhere")).unwrap_err();
         match err {
             CoreError::ExternalInstallRequired { instructions, .. } => {
@@ -4150,13 +4075,7 @@ mod tests {
         }
         let opts = DetectOptions {
             path_dirs: Some(vec![tmp1.clone(), tmp2.clone()]),
-            home_dir: Some(make_temp_dir("pin-home")),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
+            ..path_only_opts(&tmp1, &make_temp_dir("pin-home"))
         };
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("codex-cli").unwrap().clone();
@@ -4247,17 +4166,7 @@ mod tests {
             &receipt_of(InstallMethodKind::Npm, "@openai/codex", &tmp.join("codex")),
         )
         .unwrap();
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            probe_timeout: Duration::from_secs(30),
-            ..Default::default()
-        };
+        let opts = path_only_opts(&tmp, &home);
         let plan = UpdatePlan {
             harness: "codex-cli".to_owned(),
             route: UpdateRoute::Method,
@@ -4394,16 +4303,7 @@ mod tests {
             perms.set_mode(0o755);
             fs::set_permissions(tmp.join("codex"), perms).unwrap();
         }
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = path_only_opts(&tmp, &home);
         persist_receipt(
             &home,
             &HarnessId::new("codex-cli").unwrap(),
@@ -5319,16 +5219,7 @@ mod tests {
     fn routed_install_runs_the_toride_backend_and_persists_a_receipt() {
         let tmp = make_temp_dir("install-routed");
         let home = make_temp_dir("home-install-routed");
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = path_only_opts(&tmp, &home);
         let plan = InstallPlan {
             harness: "claude-code".to_owned(),
             method: InstallMethodKind::Npm,
@@ -5419,7 +5310,7 @@ mod tests {
         };
         let err = execute_uninstall(
             &plan,
-            &DetectOptions::default(),
+            &path_only_opts(Path::new("/nowhere"), Path::new("/nowhere")),
             false,
             Path::new("/nowhere"),
         )
@@ -5622,7 +5513,7 @@ mod tests {
     #[test]
     fn elevation_is_refused_before_every_other_guard() {
         let nowhere = Path::new("/opt/nowhere");
-        let opts = DetectOptions::default();
+        let opts = path_only_opts(nowhere, nowhere);
 
         // Install: also an external plan, which refuses typed on its own.
         let mut install = marker_plan(nowhere, nowhere);
@@ -5676,7 +5567,7 @@ mod tests {
     #[test]
     fn an_entry_needing_elevation_refuses_a_plan_that_says_otherwise() {
         let nowhere = Path::new("/opt/nowhere");
-        let opts = DetectOptions::default();
+        let opts = path_only_opts(nowhere, nowhere);
         let mut entry = entry_for("codex-cli").clone();
         entry.requires_admin = true;
         let request = crate::install_plan::InstallRequest::new(

@@ -1938,8 +1938,8 @@ mod tests {
             let _ = adapter.adapter_revision();
             let _ = adapter.research_doc_link();
             let _ = adapter.last_verified_date();
-            let _ = adapter.detection();
-            let _ = adapter.version_resolution();
+            let _ = crate::test_util::with_empty_ambient_path(|| adapter.detection());
+            let _ = crate::test_util::with_empty_ambient_path(|| adapter.version_resolution());
             let _ = adapter.config_surfaces();
             let _ = adapter.supported_operations();
             let _ = adapter.plan_mirror_exclusions();

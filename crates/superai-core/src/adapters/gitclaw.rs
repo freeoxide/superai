@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn detection_explains_the_agent_dir_model() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(
             result
                 .evidence

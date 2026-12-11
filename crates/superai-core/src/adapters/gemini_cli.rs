@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn detection_returns_evidence_with_migration_tip() {
         let a = adapter();
-        let result = a.detection();
+        let result = crate::test_util::with_empty_ambient_path(|| a.detection());
         assert!(!result.evidence.is_empty());
         assert!(result.evidence.iter().any(|e| e.contains("retired")));
         assert!(result.evidence.iter().any(|e| e.contains(SUCCESSOR_ID)));
@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn version_resolution_includes_tip() {
         let a = adapter();
-        let res = a.version_resolution();
+        let res = crate::test_util::with_empty_ambient_path(|| a.version_resolution());
         assert!(!res.notes.is_empty());
         assert!(
             res.notes

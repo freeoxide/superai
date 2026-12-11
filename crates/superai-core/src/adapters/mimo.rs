@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn detection_returns_evidence_and_confidence() {
         let a = adapter();
-        let result = a.detection();
+        let result = crate::test_util::with_empty_ambient_path(|| a.detection());
         assert!(!result.evidence.is_empty());
         match result.present {
             InstallPresence::Absent => {
@@ -574,7 +574,7 @@ mod tests {
     #[test]
     fn version_resolution_maps_detected() {
         let a = adapter();
-        let res = a.version_resolution();
+        let res = crate::test_util::with_empty_ambient_path(|| a.version_resolution());
         if res.detected_version.is_some() {
             assert_eq!(
                 res.schema_version.as_deref(),

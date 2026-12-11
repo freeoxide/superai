@@ -25,6 +25,27 @@ thread_local! {
     static FIXTURES: RefCell<Fixtures> = const { RefCell::new(Fixtures(Vec::new())) };
 }
 
+/// Restores the previous PATH override on drop, including during unwinding.
+struct AmbientPathGuard(Option<std::ffi::OsString>);
+
+impl Drop for AmbientPathGuard {
+    fn drop(&mut self) {
+        drop(crate::adapters::set_path_override_for_test(self.0.take()));
+    }
+}
+
+/// Run `f` resolving adapter PATH lookups against `path_var` on this thread.
+pub(crate) fn with_ambient_path<R>(path_var: &std::ffi::OsStr, f: impl FnOnce() -> R) -> R {
+    let previous = crate::adapters::set_path_override_for_test(Some(path_var.to_os_string()));
+    let _guard = AmbientPathGuard(previous);
+    f()
+}
+
+/// Run `f` with adapter PATH lookups resolving nothing.
+pub(crate) fn with_empty_ambient_path<R>(f: impl FnOnce() -> R) -> R {
+    with_ambient_path(std::ffi::OsStr::new(""), f)
+}
+
 /// Remove one fixture. A test may have left it unreadable, as the checks of
 /// private files do, so the owner's bits go back on first.
 fn remove_fixture(dir: &Path) {
@@ -256,6 +277,21 @@ mod tests {
             assert!(seen.insert(dir.clone()), "duplicate dir {dir:?}");
         }
         assert_eq!(seen.len(), threads);
+    }
+
+    #[test]
+    fn ambient_path_override_restores_after_panic() {
+        with_ambient_path(std::ffi::OsStr::new("outer"), || {
+            let caught = std::panic::catch_unwind(|| {
+                with_empty_ambient_path(|| panic!("inner fails"));
+            });
+            assert!(caught.is_err());
+            assert_eq!(
+                crate::adapters::path_var(),
+                Some(std::ffi::OsString::from("outer"))
+            );
+        });
+        assert_eq!(crate::adapters::path_var(), std::env::var_os("PATH"));
     }
 
     #[test]

@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn detection_never_claims_a_version() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(result.version.is_none(), "no version command is documented");
     }
 

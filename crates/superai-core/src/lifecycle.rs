@@ -5556,12 +5556,29 @@ pub fn preview_repair(
 
 /// Commit repair, ownership-aware: `MissingBinary` RE-DETECTS (found re-pins,
 /// absent clears the stale pin); `IncompleteJournal` runs production recovery.
-#[expect(clippy::too_many_lines, reason = "commit covers every repair kind")]
 pub fn repair(
     registry_path: &Path,
     name: &str,
     adapter: &dyn Adapter,
     force_adopt: bool,
+) -> Result<OperationResult> {
+    repair_with_detect_opts(
+        registry_path,
+        name,
+        adapter,
+        force_adopt,
+        &crate::detect::DetectOptions::default(),
+    )
+}
+
+/// Commit repair with explicit detection options for the `MissingBinary` arm.
+#[expect(clippy::too_many_lines, reason = "commit covers every repair kind")]
+pub fn repair_with_detect_opts(
+    registry_path: &Path,
+    name: &str,
+    adapter: &dyn Adapter,
+    force_adopt: bool,
+    detect_opts: &crate::detect::DetectOptions,
 ) -> Result<OperationResult> {
     let preview_id = new_operation_id()?;
     let mut registry = Registry::load(registry_path)?;
@@ -5654,7 +5671,8 @@ pub fn repair(
             RepairKind::MissingBinary => {
                 // Re-detect the binary: found re-pins the record, absent clears the
                 // stale pin (binary-missing is marked honestly).
-                let detections = crate::detect::detect_all(&instance.harness);
+                let detections =
+                    crate::detect::detect_all_with_options(&instance.harness, detect_opts);
                 let mut updated = instance.clone();
                 if let Some(detection) = detections.first() {
                     if let Ok(abs) = AbsolutePath::from_path(&detection.path) {
@@ -10521,9 +10539,24 @@ mod tests {
             "dead binary pin detected"
         );
 
-        // repair re-detects: with no claude binary found the stale pin is
-        // CLEARED (marked binary-missing), never left pointing at a dead path.
-        let result = repair(&registry_path, "work", &adapter, false).unwrap();
+        // Repair re-detects against empty injected dirs: no binary is found,
+        // so the stale pin is CLEARED, never left pointing at a dead path.
+        let detect_opts = crate::detect::DetectOptions {
+            path_dirs: Some(Vec::new()),
+            home_dir: Some(tmp.clone()),
+            configured_binary: None,
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            ..Default::default()
+        };
+        let result =
+            repair_with_detect_opts(&registry_path, "work", &adapter, false, &detect_opts).unwrap();
         assert!(result.success, "{:?}", result.diagnostics_redacted);
         let after = Registry::load(&registry_path).unwrap();
         let record = after.get("work").unwrap();
@@ -10531,10 +10564,7 @@ mod tests {
             .binary
             .as_ref()
             .and_then(|b| b.as_absolute_path().map(|p| p.as_path().to_path_buf()));
-        assert!(
-            pin.clone().is_none_or(|p| p.exists()),
-            "the pin must point at a live binary or be cleared: {pin:?}"
-        );
+        assert!(pin.is_none(), "empty detection must clear the pin: {pin:?}");
         drop(std::fs::remove_dir_all(&tmp));
     }
 

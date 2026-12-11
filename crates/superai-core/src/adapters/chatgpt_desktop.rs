@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn detection_is_honest_about_the_shared_store() {
         let a = adapter();
-        let r = a.detection();
+        let r = crate::test_util::with_empty_ambient_path(|| a.detection());
         assert!(!r.evidence.is_empty());
         assert!(
             r.evidence.iter().any(|e| e.contains(SHARED_STATE_WARNING)),

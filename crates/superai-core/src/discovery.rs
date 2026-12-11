@@ -2517,7 +2517,7 @@ mod tests {
             Ownership::SuperaiCreated,
         ))
         .unwrap();
-        let report = drift_report(&reg, &home);
+        let report = crate::test_util::with_empty_ambient_path(|| drift_report(&reg, &home));
         let found = report
             .findings
             .iter()
@@ -3057,7 +3057,7 @@ mod tests {
         );
         // The full report attaches the same subject, not the first record's
         // own root.
-        let report = drift_report(&registry, &home);
+        let report = crate::test_util::with_empty_ambient_path(|| drift_report(&registry, &home));
         let finding = report
             .findings
             .iter()
@@ -3091,7 +3091,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.insert(inst).unwrap();
 
-        let report = drift_report(&registry, &home);
+        let report = crate::test_util::with_empty_ambient_path(|| drift_report(&registry, &home));
         let group = report
             .groups
             .iter()

@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn detection_reports_all_three_roots() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(
             result.evidence.iter().any(|e| e.contains("config root")),
             "{:?}",

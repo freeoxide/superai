@@ -1570,6 +1570,22 @@ mod tests {
         crate::test_util::temp_dir_unique(prefix)
     }
 
+    fn isolated_opts(path_dirs: Vec<PathBuf>, home: PathBuf) -> DetectOptions {
+        DetectOptions {
+            path_dirs: Some(path_dirs),
+            home_dir: Some(home),
+            probe_mise: false,
+            probe_brew: false,
+            probe_npm: false,
+            probe_cargo: false,
+            probe_pipx: false,
+            probe_uv: false,
+            probe_system: false,
+            probe_apps: false,
+            ..Default::default()
+        }
+    }
+
     /// Write a fake harness executable answering `--version`. The script is a
     /// `#!/bin/sh` file, so this (and the tests that probe it) run on unix only.
     #[cfg(unix)]
@@ -1594,16 +1610,7 @@ mod tests {
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("claude-code").unwrap().clone();
 
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp1.clone(), tmp2.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = isolated_opts(vec![tmp1.clone(), tmp2.clone()], home.clone());
         let hits = detect_all_for_entry(&entry, &opts);
         let path_hits: Vec<_> = hits
             .iter()
@@ -1641,14 +1648,8 @@ mod tests {
         let entry = catalog.get_str("claude-code").unwrap().clone();
 
         let opts = DetectOptions {
-            path_dirs: Some(vec![tmp_path.clone()]),
-            home_dir: Some(home.clone()),
             probe_mise: true,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![tmp_path.clone()], home.clone())
         };
         let hits = detect_all_for_entry(&entry, &opts);
         let shim_hit = hits.iter().find(|d| d.source == DetectionSource::MiseShim);
@@ -1680,14 +1681,8 @@ mod tests {
         let entry = catalog.get_str("claude-code").unwrap().clone();
 
         let opts = DetectOptions {
-            path_dirs: Some(vec![tmp_path.clone()]),
-            home_dir: Some(home.clone()),
             probe_mise: true,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![tmp_path.clone()], home.clone())
         };
         let hits = detect_all_for_entry(&entry, &opts);
         let shim_hit = hits.iter().find(|d| d.source == DetectionSource::MiseShim);
@@ -1707,19 +1702,7 @@ mod tests {
         let tmp = make_temp_dir("platform-gate");
         let home = make_temp_dir("home-platform-gate");
         write_fake_exe(&tmp, "my-exe", "my-exe 1.1.1");
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = isolated_opts(vec![tmp.clone()], home.clone());
         let here = crate::install_plan::current_os();
         let elsewhere = if here == "linux" { "macos" } else { "linux" };
         for (os, found) in [(here.as_str(), true), (elsewhere, false)] {
@@ -1743,16 +1726,7 @@ mod tests {
 
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("codex-cli").unwrap().clone();
-        let opts = DetectOptions {
-            path_dirs: Some(vec![tmp1.clone(), tmp2.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = isolated_opts(vec![tmp1.clone(), tmp2.clone()], home.clone());
         let hits = detect_all_for_entry(&entry, &opts);
         let path_hits: Vec<_> = hits
             .iter()
@@ -1886,10 +1860,7 @@ mod tests {
         let unspawnable = late.join("my-exe");
         fs::write(&unspawnable, "#!/bin/sh\necho \"my-exe 9.9.9\"\n").unwrap();
         fs::set_permissions(&unspawnable, fs::Permissions::from_mode(0o644)).unwrap();
-        let opts = DetectOptions {
-            path_dirs: Some(vec![early]),
-            ..Default::default()
-        };
+        let opts = isolated_opts(vec![early], PathBuf::new());
         let entry = pythonish_entry();
         let version = probe_version_for_path(&unspawnable, &entry, &opts);
         assert_eq!(
@@ -1914,10 +1885,7 @@ mod tests {
         let unspawnable = probe_dir.join("my-exe");
         fs::write(&unspawnable, "#!/bin/sh\necho nothing\n").unwrap();
         fs::set_permissions(&unspawnable, fs::Permissions::from_mode(0o644)).unwrap();
-        let opts = DetectOptions {
-            path_dirs: Some(vec![decoy_dir, real_dir]),
-            ..Default::default()
-        };
+        let opts = isolated_opts(vec![decoy_dir, real_dir], PathBuf::new());
         let entry = pythonish_entry();
         let version = probe_version_for_path(&unspawnable, &entry, &opts);
         assert_eq!(
@@ -1945,17 +1913,10 @@ mod tests {
         );
         let entry = pythonish_entry();
         let opts = DetectOptions {
-            path_dirs: Some(vec![bin_dir.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
             probe_pipx: true,
             probe_uv: true,
             probe_system: true,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![bin_dir.clone()], home.clone())
         };
         let hits = detect_all_for_entry(&entry, &opts);
         let pipx_hit = hits
@@ -2000,17 +1961,10 @@ mod tests {
         let home = make_temp_dir("pkg03-home-empty");
         let entry = pythonish_entry();
         let opts = DetectOptions {
-            path_dirs: Some(vec![bin_dir.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
             probe_pipx: true,
             probe_uv: true,
             probe_system: true,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![bin_dir.clone()], home.clone())
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert!(
@@ -2042,17 +1996,8 @@ mod tests {
         let entry = catalog.get_str("claude-code").unwrap().clone();
 
         let opts = DetectOptions {
-            path_dirs: Some(vec![shim_dir.clone(), mgr.clone()]),
-            home_dir: Some(home.clone()),
             probe_mise: true,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![shim_dir.clone(), mgr.clone()], home.clone())
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(
@@ -2099,17 +2044,8 @@ mod tests {
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("codex-cli").unwrap().clone();
         let opts = DetectOptions {
-            path_dirs: Some(vec![bin_dir.clone(), tmp.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
             probe_npm: true,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![bin_dir.clone(), tmp.clone()], home.clone())
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(hits.len(), 1, "{hits:?}");
@@ -2155,17 +2091,8 @@ mod tests {
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("codex-cli").unwrap().clone();
         let opts = DetectOptions {
-            path_dirs: Some(vec![bin_dir, decoy_dir, real_dir]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
             probe_npm: true,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![bin_dir, decoy_dir, real_dir], home.clone())
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(hits.len(), 1, "{hits:?}");
@@ -2192,17 +2119,8 @@ mod tests {
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("codex-cli").unwrap().clone();
         let opts = DetectOptions {
-            path_dirs: Some(vec![shim_dir.clone(), mgr.clone()]),
-            home_dir: Some(home.clone()),
             probe_mise: true,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![shim_dir.clone(), mgr.clone()], home.clone())
         };
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(hits.len(), 1, "{hits:?}");
@@ -2250,19 +2168,7 @@ mod tests {
         fs::set_permissions(&real, perms).unwrap();
 
         let entry = pythonish_entry();
-        let opts = DetectOptions {
-            path_dirs: Some(vec![dir1.clone(), dir2.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = isolated_opts(vec![dir1.clone(), dir2.clone()], home.clone());
         let hits = detect_all_for_entry(&entry, &opts);
         let path_hit = hits
             .iter()
@@ -2299,19 +2205,7 @@ mod tests {
         write_fake_exe(&dir2, "my-exe", "8.8.8");
 
         let entry = pythonish_entry();
-        let opts = DetectOptions {
-            path_dirs: Some(vec![dir0.clone(), dir1.clone(), dir2.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = isolated_opts(vec![dir0.clone(), dir1.clone(), dir2.clone()], home.clone());
         let hits = detect_all_for_entry(&entry, &opts);
         let path_hit = hits
             .iter()
@@ -2343,17 +2237,8 @@ mod tests {
 
         let entry = pythonish_entry();
         let opts = DetectOptions {
-            path_dirs: Some(vec![bin_dir.clone()]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
             probe_system: true,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![bin_dir.clone()], home.clone())
         };
         let hits = detect_all_for_entry(&entry, &opts);
         let last_path = hits
@@ -2416,17 +2301,8 @@ mod tests {
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("claude-code").unwrap().clone();
         let opts = DetectOptions {
-            path_dirs: Some(vec![path_dir, mgr_dir]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
             probe_brew: true,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![path_dir, mgr_dir], home.clone())
         };
 
         let hits = detect_all_for_entry(&entry, &opts);
@@ -2478,17 +2354,8 @@ mod tests {
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("codex-cli").unwrap().clone();
         let opts = DetectOptions {
-            path_dirs: Some(vec![bin_dir, mgr_dir]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
             probe_npm: true,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![bin_dir, mgr_dir], home.clone())
         };
 
         let hits = detect_all_for_entry(&entry, &opts);
@@ -2561,17 +2428,8 @@ mod tests {
             last_verified: "2026-12-02".to_owned(),
         };
         let opts = DetectOptions {
-            path_dirs: Some(vec![path_dir, mgr_dir]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
             probe_brew: true,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![path_dir, mgr_dir], home.clone())
         };
 
         let hits = detect_all_for_entry(&entry, &opts);
@@ -2600,18 +2458,8 @@ mod tests {
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("claude-code").unwrap().clone();
         let opts = DetectOptions {
-            path_dirs: Some(vec![root.clone()]),
-            home_dir: Some(home.clone()),
             configured_binary: Some(binary.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
+            ..isolated_opts(vec![root.clone()], home.clone())
         };
 
         let hits = detect_all_for_entry(&entry, &opts);
@@ -2646,19 +2494,7 @@ mod tests {
 
         let catalog = InstallCatalog::embedded().unwrap();
         let entry = catalog.get_str("claude-code").unwrap().clone();
-        let opts = DetectOptions {
-            path_dirs: Some(vec![dir0, dir1]),
-            home_dir: Some(home.clone()),
-            probe_mise: false,
-            probe_brew: false,
-            probe_npm: false,
-            probe_cargo: false,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
-            ..Default::default()
-        };
+        let opts = isolated_opts(vec![dir0, dir1], home.clone());
 
         let hits = detect_all_for_entry(&entry, &opts);
         assert_eq!(hits.len(), 1, "expected one merged detection: {hits:?}");
@@ -2880,18 +2716,11 @@ mod tests {
         // Brew and cargo probes stay enabled to prove unmatched fake calls
         // return not-found and never fabricate manager hits.
         let opts = DetectOptions {
-            path_dirs: Some(Vec::new()),
-            home_dir: Some(PathBuf::from("/fake/home")),
-            probe_mise: false,
             probe_brew: true,
             probe_npm: true,
             probe_cargo: true,
-            probe_pipx: false,
-            probe_uv: false,
-            probe_system: false,
-            probe_apps: false,
             runner: Some(Arc::new(fake.clone())),
-            ..Default::default()
+            ..isolated_opts(Vec::new(), PathBuf::from("/fake/home"))
         };
 
         let hits = detect_all_for_entry(&entry, &opts);

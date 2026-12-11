@@ -513,7 +513,7 @@ mod tests {
     #[test]
     fn detection_has_evidence() {
         let a = adapter();
-        let r = a.detection();
+        let r = crate::test_util::with_empty_ambient_path(|| a.detection());
         assert!(!r.evidence.is_empty());
         match r.present {
             InstallPresence::Absent => assert!(r.version.is_none()),

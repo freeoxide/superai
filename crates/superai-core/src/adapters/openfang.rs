@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn detection_notes_the_secrets_by_name_rule() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(
             result
                 .evidence
