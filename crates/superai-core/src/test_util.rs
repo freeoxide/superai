@@ -120,8 +120,9 @@ pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
     pid.hash(&mut hasher);
     prefix.hash(&mut hasher);
     let hash = hasher.finish() & 0xffff;
+    let safe_prefix = prefix.replace(&['/', '\\'][..], "-");
     let dir = std::env::temp_dir().join(format!(
-        "superai-test-{prefix}-{millis}-{pid}-{count:04x}-{hash:04x}"
+        "superai-test-{safe_prefix}-{millis}-{pid}-{count:04x}-{hash:04x}"
     ));
     // A test fixture that silently skips creation would fail far away at
     // the first write, so creation errors abort the calling test here.
@@ -255,6 +256,12 @@ mod tests {
             assert!(seen.insert(dir.clone()), "duplicate dir {dir:?}");
         }
         assert_eq!(seen.len(), threads);
+    }
+
+    #[test]
+    fn slash_prefix_stays_under_temp_dir() {
+        let dir = temp_dir_unique("user/.claude-work");
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
     }
 
     #[test]

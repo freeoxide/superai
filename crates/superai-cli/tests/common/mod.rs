@@ -28,8 +28,10 @@ thread_local! {
 /// that the calling thread removes when it ends.
 pub(crate) fn temp_dir(family: &str, tag: &str) -> PathBuf {
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let safe_family = family.replace(&['/', '\\'][..], "-");
+    let safe_tag = tag.replace(&['/', '\\'][..], "-");
     let dir = std::env::temp_dir().join(format!(
-        "superai-{family}-{tag}-{}-{count}",
+        "superai-{safe_family}-{safe_tag}-{}-{count}",
         std::process::id()
     ));
     // A dead process may have left this name behind: the pid and the counter can both come round.

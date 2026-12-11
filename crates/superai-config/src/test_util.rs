@@ -69,8 +69,9 @@ fn unique_dir_path(prefix: &str) -> PathBuf {
     pid.hash(&mut hasher);
     prefix.hash(&mut hasher);
     let hash = hasher.finish() & 0xffff;
+    let safe_prefix = prefix.replace(&['/', '\\'][..], "-");
     let dir = std::env::temp_dir().join(format!(
-        "superai-test-{prefix}-{millis}-{pid}-{count:04x}-{hash:04x}"
+        "superai-test-{safe_prefix}-{millis}-{pid}-{count:04x}-{hash:04x}"
     ));
     drop(std::fs::create_dir_all(&dir));
     dir
