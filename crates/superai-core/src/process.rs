@@ -78,7 +78,7 @@ pub const REDACT_FLAGS: &[&str] = &[
 ];
 
 // Fragments matched against the upper-cased name of an env var whose value
-// is then scrubbed like a flag value; `auth` is a whole `_` segment instead.
+// is then scrubbed like a flag value; `auth` is matched separately.
 const REDACT_ENV_KEYS: &[&str] = &[
     "TOKEN",
     "SECRET",
@@ -245,8 +245,9 @@ pub(crate) fn sensitive_values(args: &[String], env: &[(String, String)]) -> Vec
     }
     for (name, value) in env {
         let upper = name.to_uppercase();
-        let auth_segment = upper.split('_').any(|segment| segment == "AUTH");
-        if auth_segment || REDACT_ENV_KEYS.iter().any(|key| upper.contains(key)) {
+        if has_auth_fragment(upper.as_bytes())
+            || REDACT_ENV_KEYS.iter().any(|key| upper.contains(key))
+        {
             found.push(value);
         }
     }
@@ -268,7 +269,7 @@ pub(crate) fn scrub(mut text: String, values: &[String]) -> String {
 }
 
 /// Key fragments whose `=` or `:` value in child output is masked under
-/// `redact`, with `-` and `_` gone; `auth` matches as a whole segment.
+/// `redact`, with `-` and `_` gone; `auth` is matched separately.
 const ECHOED_KEY_FRAGMENTS: &[&str] = &[
     "PASSWORD",
     "PASSWD",
@@ -419,6 +420,16 @@ fn key_holds(key: &[u8], fragment: &[u8]) -> bool {
             .any(|window| window.eq_ignore_ascii_case(fragment))
 }
 
+/// Whether the key carries an `auth` fragment: an `auth` not followed
+/// by `o`, or an `authorization` or `oauth` substring, in any case.
+fn has_auth_fragment(key: &[u8]) -> bool {
+    key_holds(key, b"authorization")
+        || key_holds(key, b"oauth")
+        || key.windows(4).enumerate().any(|(at, window)| {
+            window.eq_ignore_ascii_case(b"auth") && !matches!(key.get(at + 4), Some(b'o' | b'O'))
+        })
+}
+
 /// The key before the `=` or `:` at `sep`, past a closing quote and
 /// horizontal whitespace; `None` when no key precedes.
 fn key_before(bytes: &[u8], sep: usize) -> Option<&[u8]> {
@@ -452,11 +463,9 @@ fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
             return None;
         };
         let raw_key = key_before(bytes, sep)?;
-        let auth_segment = raw_key
-            .split(|&b| !b.is_ascii_alphanumeric())
-            .any(|segment| segment.eq_ignore_ascii_case(b"auth"));
+        let auth = has_auth_fragment(raw_key);
         let key = bare_key(raw_key);
-        if !auth_segment
+        if !auth
             && !ECHOED_KEY_FRAGMENTS
                 .iter()
                 .any(|fragment| key_holds(&key, fragment.as_bytes()))
@@ -1921,7 +1930,7 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_values_treats_auth_as_a_whole_env_segment() {
+    fn sensitive_values_masks_an_auth_fragment_and_spares_author() {
         let values = sensitive_values(
             &[],
             &[
@@ -1936,6 +1945,9 @@ mod tests {
                     "authorization-secret".to_owned(),
                 ),
                 ("OAUTH_TOKEN".to_owned(), "oauth-token-secret".to_owned()),
+                ("AUTHKEY".to_owned(), "authkey-secret".to_owned()),
+                ("AUTHCODE".to_owned(), "authcode-secret".to_owned()),
+                ("OAUTH2".to_owned(), "oauth2-secret".to_owned()),
             ],
         );
         assert!(
@@ -1947,6 +1959,9 @@ mod tests {
             "x-auth-secret",
             "authorization-secret",
             "oauth-token-secret",
+            "authkey-secret",
+            "authcode-secret",
+            "oauth2-secret",
         ] {
             assert!(values.contains(&secret.to_owned()), "{secret}: {values:?}");
         }
@@ -2201,13 +2216,20 @@ mod tests {
         }
     }
 
-    /// `auth` masks only as a whole key segment, so `author` stands;
-    /// `authorization` and `oauth` keys mask, after either separator.
+    /// An `auth` fragment masks unless an `o` follows it, so `author` stands
+    /// and `authkey`, `oauth2` and `myauth` mask after either separator.
     #[test]
-    fn scrub_echoed_matches_auth_only_as_a_whole_segment() {
+    fn scrub_echoed_matches_an_auth_fragment_and_spares_author() {
         let cases = [
             ("Author: Jane Doe\n", "Author: Jane Doe\n"),
             ("author=Jane Doe\n", "author=Jane Doe\n"),
+            ("authority: example.com\n", "authority: example.com\n"),
+            ("GIT_AUTHOR_NAME=Jane Doe\n", "GIT_AUTHOR_NAME=Jane Doe\n"),
+            ("auth=abc123xyz\n", "auth=[REDACTED]\n"),
+            ("authkey=abc123xyz\n", "authkey=[REDACTED]\n"),
+            ("AuthKey: abc123xyz\n", "AuthKey: [REDACTED]\n"),
+            ("authcode=abc123xyz\n", "authcode=[REDACTED]\n"),
+            ("oauth2=abc123xyz\n", "oauth2=[REDACTED]\n"),
             ("Authorization: Jane Doe\n", "Authorization: [REDACTED]\n"),
             (
                 "AUTHORIZATION=Bearer abc def\n",
@@ -2219,7 +2241,7 @@ mod tests {
                 "auth_token = Bearer [REDACTED]\n",
             ),
             ("oauth=abc123xyz\n", "oauth=[REDACTED]\n"),
-            ("myauth=abc123xyz\n", "myauth=abc123xyz\n"),
+            ("myauth=abc123xyz\n", "myauth=[REDACTED]\n"),
             ("basic_auth_mode=off\n", "basic_auth_mode=[REDACTED]\n"),
             (
                 "ANTHROPIC_AUTH_TOKEN=abc123xyz\n",

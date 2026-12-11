@@ -1048,6 +1048,23 @@ fn has_sk_prefix(lower: &str) -> bool {
     false
 }
 
+/// Whether the key carries an `auth` fragment: an `auth` not followed
+/// by `o`, or an `authorization` or `oauth` substring, in any case.
+fn has_auth_fragment(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    let contains = |fragment: &[u8]| {
+        fragment.len() <= bytes.len()
+            && bytes
+                .windows(fragment.len())
+                .any(|window| window.eq_ignore_ascii_case(fragment))
+    };
+    contains(b"authorization")
+        || contains(b"oauth")
+        || bytes.windows(4).enumerate().any(|(at, window)| {
+            window.eq_ignore_ascii_case(b"auth") && !matches!(bytes.get(at + 4), Some(b'o' | b'O'))
+        })
+}
+
 fn is_secret_key_name(key_lower: &str) -> bool {
     let trimmed = key_lower.trim().trim_matches('"').trim_matches('\'').trim();
     trimmed.contains("apikey")
@@ -1057,9 +1074,7 @@ fn is_secret_key_name(key_lower: &str) -> bool {
         || trimmed.contains("token")
         || trimmed.contains("password")
         || trimmed.contains("passwd")
-        || trimmed
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| matches!(word, "auth" | "authorization" | "oauth"))
+        || has_auth_fragment(trimmed)
         || trimmed.contains("bearer")
         || trimmed.contains("cookie")
         || trimmed.contains("credential")
@@ -2510,7 +2525,10 @@ mod tests {
     fn redaction_leaves_an_author_key_unredacted() {
         for content in [
             "author: Jane Doe\n",
+            "Author: Jane Doe\n",
             "author = \"Jane Doe\"\n",
+            "authority: example.com\n",
+            "GIT_AUTHOR_NAME=Jane Doe\n",
             "{\"author\":\"Jane Doe\"}",
         ] {
             let kind = if content.starts_with('{') {
@@ -2523,7 +2541,19 @@ mod tests {
             let spans = find_redaction_spans(content.as_bytes(), kind);
             assert!(spans.is_empty(), "{content:?} must stand: {spans:?}");
         }
-        for key in ["auth", "authorization", "x-auth", "auth_token", "oauth"] {
+        for key in [
+            "auth",
+            "authorization",
+            "x-auth",
+            "basic_auth_mode",
+            "auth_token",
+            "authkey",
+            "AuthKey",
+            "authcode",
+            "oauth",
+            "oauth2",
+            "myauth",
+        ] {
             let content = format!("{key}: super-secret-value\n");
             let spans = find_redaction_spans(content.as_bytes(), DocumentKind::Yaml);
             assert!(!spans.is_empty(), "key {key} should be redacted");
