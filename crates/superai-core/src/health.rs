@@ -1,7 +1,7 @@
 //! Health probe: bounded, redacted, protocol-aware, and opt-in (PRV-06/07).
 //! Never persisted, never carries a secret; redirects are manual, cross-host auth stripping is real.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::time::{Duration, Instant};
 
@@ -285,10 +285,39 @@ const SECRET_QUERY_KEYS: &[&str] = &[
     "api_key", "apikey", "api-key", "key", "token", "secret", "password", "auth", "bearer", "sk-",
 ];
 
+fn redact_url_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_owned();
+    };
+    let auth_start = scheme_end + 3;
+    let Some(rest) = url.get(auth_start..) else {
+        return url.to_owned();
+    };
+    let auth_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let Some(authority) = rest.get(..auth_len) else {
+        return url.to_owned();
+    };
+    let Some(at) = authority.rfind('@') else {
+        return url.to_owned();
+    };
+    let Some(prefix) = url.get(..auth_start) else {
+        return url.to_owned();
+    };
+    let Some(host) = authority.get(at + 1..) else {
+        return url.to_owned();
+    };
+    let Some(tail) = rest.get(auth_len..) else {
+        return url.to_owned();
+    };
+    format!("{prefix}{}@{host}{tail}", RedactedString::placeholder())
+}
+
 /// Redact query string secrets in a URL: any parameter whose key carries a
 /// secret pattern has its value replaced with `[REDACTED]`.
 #[expect(clippy::manual_let_else, reason = "explicit match clearer")]
 pub fn redact_url(url: &str) -> String {
+    let userinfo_redacted = redact_url_userinfo(url);
+    let url = userinfo_redacted.as_str();
     let Some(qmark) = url.find('?') else {
         return url.to_owned();
     };
@@ -726,14 +755,23 @@ pub fn execute_probe(
         .unwrap_or_else(|| "GET".to_owned())
         .to_ascii_uppercase();
 
-    let agent = build_probe_agent(timeout, provider.local_gateway);
+    let agent = build_probe_agent(
+        timeout,
+        provider.local_gateway || url.starts_with("http://"),
+    );
+    let auth_bearing_headers: BTreeSet<String> = probe
+        .headers
+        .iter()
+        .filter(|(_, template)| template.contains(AUTH_PLACEHOLDER))
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
     let mut current_url = url;
     let mut send_auth = probe.uses_auth;
     let mut stripped_auth_on_redirect = false;
     let mut redirects_followed = 0usize;
     loop {
         let body_bytes: Option<Vec<u8>> = probe.body_template.as_deref().map(|body| {
-            match auth.filter(|_| probe.uses_auth) {
+            match auth.filter(|_| probe.uses_auth && send_auth) {
                 Some(secret) => body.replace(AUTH_PLACEHOLDER, secret.expose_secret()),
                 None => body.to_owned(),
             }
@@ -745,6 +783,7 @@ pub fn execute_probe(
             &current_url,
             &headers,
             send_auth,
+            &auth_bearing_headers,
             body_bytes.as_deref(),
         ) {
             Ok(r) => r,
@@ -803,11 +842,36 @@ pub fn execute_probe(
                     rate_cost_warning: probe.rate_cost_warning.clone(),
                 };
             }
-            let location = response
+            let Some(location_raw) = response
                 .headers()
                 .get("Location")
                 .and_then(|v| v.to_str().ok())
-                .map_or_else(|| current_url.clone(), ToOwned::to_owned);
+            else {
+                return RealProbeResult {
+                    base: observation(
+                        provider,
+                        config,
+                        &current_url,
+                        false,
+                        HealthStatus::RedirectLoop,
+                        format!(
+                            "redirect without Location header at {}",
+                            redact_url(&current_url)
+                        ),
+                        start,
+                        timeout,
+                        effective_allow_private(provider, probe, config),
+                        stripped_auth_on_redirect,
+                    ),
+                    probe_id: probe.id.clone(),
+                    method,
+                    url_redacted: redact_url(&current_url),
+                    headers_redacted: redact_headers(&headers),
+                    failure_class: Some(HealthFailureClass::Redirect),
+                    rate_cost_warning: probe.rate_cost_warning.clone(),
+                };
+            };
+            let location = resolve_redirect_location(&current_url, location_raw);
             if should_strip_auth_for_redirect(&current_url, &location) {
                 send_auth = false;
                 stripped_auth_on_redirect = true;
@@ -1047,16 +1111,72 @@ fn validate_execution_url(
     validate_base_url_for_probe(url, allow_private)
 }
 
+fn resolve_redirect_location(current_url: &str, location: &str) -> String {
+    let loc = location.trim();
+    let lower = loc.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return loc.to_owned();
+    }
+    let Some((scheme, rest)) = current_url.split_once("://") else {
+        return loc.to_owned();
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let Some(authority) = rest.get(..auth_end) else {
+        return loc.to_owned();
+    };
+    let origin = format!("{scheme}://{authority}");
+    if let Some(stripped) = loc.strip_prefix("//") {
+        return format!("{scheme}://{stripped}");
+    }
+    if loc.starts_with('/') {
+        return format!("{origin}{loc}");
+    }
+    let after_authority = rest.get(auth_end..).unwrap_or_default();
+    let path_end = after_authority
+        .find(['?', '#'])
+        .unwrap_or(after_authority.len());
+    let path_only = after_authority.get(..path_end).unwrap_or_default();
+    if loc.starts_with('?') {
+        return format!("{origin}{path_only}{loc}");
+    }
+    let mut dir: String = match path_only.rfind('/') {
+        Some(idx) => path_only.get(..=idx).unwrap_or("/").to_owned(),
+        None => "/".to_owned(),
+    };
+    let mut rel = loc;
+    while let Some(stripped) = rel.strip_prefix("../") {
+        rel = stripped;
+        let trimmed = dir.trim_end_matches('/');
+        if let Some(idx) = trimmed.rfind('/') {
+            dir.truncate(idx + 1);
+        } else {
+            dir.clear();
+            dir.push('/');
+        }
+    }
+    if let Some(stripped) = rel.strip_prefix("./") {
+        rel = stripped;
+    }
+    format!("{origin}{dir}{rel}")
+}
+
+#[expect(clippy::too_many_arguments, reason = "dispatch carries probe context")]
 fn dispatch_request(
     agent: &ureq::Agent,
     method: &str,
     url: &str,
     headers: &BTreeMap<String, String>,
     send_auth: bool,
+    auth_bearing_headers: &BTreeSet<String>,
     body: Option<&[u8]>,
 ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    let is_auth_header =
-        |name: &str| name == "Authorization" || name == "x-api-key" || name == "api-key";
+    let is_auth_header = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "authorization" | "x-api-key" | "api-key" | "cookie" | "proxy-authorization"
+        ) || auth_bearing_headers.contains(&lower)
+    };
     match method {
         "HEAD" => {
             let mut request = agent.head(url);
@@ -1091,12 +1211,14 @@ fn dispatch_request(
     }
 }
 
-fn build_probe_agent(timeout: Duration, local_gateway: bool) -> ureq::Agent {
+fn build_probe_agent(timeout: Duration, disable_proxy: bool) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
         .user_agent("superai-health-probe");
-    if local_gateway {
+    if disable_proxy {
         builder = builder.proxy(None);
     }
     ureq::Agent::new_with_config(builder.build())
@@ -1373,6 +1495,223 @@ mod tests {
             redact_url("https://api.example.com?foo=bar"),
             "https://api.example.com?foo=bar"
         );
+    }
+
+    fn http_request_complete(buf: &[u8]) -> bool {
+        let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") else {
+            return false;
+        };
+        let header_text =
+            String::from_utf8_lossy(buf.get(..header_end).unwrap_or(&[])).into_owned();
+        let content_len = header_text
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        buf.len() >= header_end + 4 + content_len
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read as _;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap_or(());
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n: usize = stream.read(&mut chunk).unwrap_or_default();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+            if http_request_complete(&buf) {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn serve_http_responses(
+        listener: &std::net::TcpListener,
+        responses: Vec<String>,
+        tx: &std::sync::mpsc::Sender<String>,
+    ) {
+        use std::io::Write as _;
+        for response in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let request = read_http_request(&mut stream);
+            drop(tx.send(request));
+            if stream.write_all(response.as_bytes()).is_err() {
+                break;
+            }
+            drop(stream.flush());
+        }
+    }
+
+    fn start_http_server(
+        responses: Vec<String>,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let handle = std::thread::spawn(move || serve_http_responses(&listener, responses, &tx));
+        (origin, rx, handle)
+    }
+
+    fn http_response(status_line: &str, headers: &[String], body: &str) -> String {
+        let mut out = format!("HTTP/1.1 {status_line}\r\n");
+        for header in headers {
+            out.push_str(header);
+            out.push_str("\r\n");
+        }
+        out.push_str("Content-Length: ");
+        out.push_str(&body.len().to_string());
+        out.push_str("\r\nConnection: close\r\n\r\n");
+        out.push_str(body);
+        out
+    }
+    fn loopback_config() -> HealthConfig {
+        HealthConfig {
+            allow_private_network: true,
+            ..HealthConfig::default()
+        }
+    }
+
+    #[test]
+    fn redact_url_strips_userinfo() {
+        let redacted = redact_url("https://user:hunter2secret@api.example.com/v1?model=foo");
+        assert!(!redacted.contains("hunter2secret"), "{redacted}");
+        assert!(!redacted.contains("user:"), "{redacted}");
+        assert!(redacted.contains("@api.example.com"), "{redacted}");
+        assert!(redacted.contains("model=foo"), "{redacted}");
+        let token_only = redact_url("https://toksecret123@api.example.com/v1");
+        assert!(!token_only.contains("toksecret123"), "{token_only}");
+        assert!(token_only.contains("@api.example.com"), "{token_only}");
+    }
+
+    #[test]
+    fn resolve_redirect_location_handles_relative_forms() {
+        assert_eq!(
+            resolve_redirect_location("http://127.0.0.1:8080/old/path?x=1", "/v1/models"),
+            "http://127.0.0.1:8080/v1/models"
+        );
+        assert_eq!(
+            resolve_redirect_location("http://127.0.0.1:8080/old", "//127.0.0.1:9090/v1/models"),
+            "http://127.0.0.1:9090/v1/models"
+        );
+        assert_eq!(
+            resolve_redirect_location("https://api.example.com/a/b", "next"),
+            "https://api.example.com/a/next"
+        );
+        assert_eq!(
+            resolve_redirect_location("https://api.example.com/a/b", "https://other.example.com/x"),
+            "https://other.example.com/x"
+        );
+    }
+
+    #[test]
+    fn cross_port_redirect_strips_auth_from_body_and_custom_headers() {
+        let sentinel = "sk-superai-test-sentinel-12345-fake";
+        let (origin2, rx2, handle2) =
+            start_http_server(vec![http_response("200 OK", &[], "{\"data\":[]}")]);
+        let (origin1, rx1, handle1) = start_http_server(vec![http_response(
+            "302 Found",
+            &[format!("Location: {origin2}/v1/models")],
+            "",
+        )]);
+        let provider = test_provider(&origin1, AuthStyle::Bearer);
+        let mut probe = model_list_probe();
+        probe.method = Some("POST".to_owned());
+        probe.path_suffix = "/submit".to_owned();
+        probe
+            .headers
+            .insert("X-Custom-Auth".to_owned(), "${AUTH}".to_owned());
+        probe
+            .headers
+            .insert("X-Api-Key".to_owned(), "${AUTH}".to_owned());
+        probe.body_template = Some("{\"k\":\"${AUTH}\"}".to_owned());
+        let secret = RedactedString::new(sentinel);
+        let result = execute_probe(&provider, &probe, &loopback_config(), Some(&secret));
+        assert!(result.base.valid, "{}", result.base.reason);
+        assert!(result.base.stripped_auth_on_redirect);
+        let request1 = rx1.recv().unwrap();
+        let request2 = rx2.recv().unwrap();
+        assert!(
+            request1.contains(sentinel),
+            "first hop carries auth: {request1}"
+        );
+        assert!(
+            !request2.contains(sentinel),
+            "second hop must not carry the secret: {request2}"
+        );
+        let lower2 = request2.to_ascii_lowercase();
+        assert!(!lower2.contains("x-custom-auth"), "{request2}");
+        assert!(!lower2.contains("x-api-key"), "{request2}");
+        assert!(!lower2.contains("authorization"), "{request2}");
+        assert!(request2.contains("/v1/models"), "{request2}");
+        handle1.join().unwrap();
+        handle2.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_404_model_list_classifies_model_not_found() {
+        let body = "{\"error\":{\"message\":\"model glm-9 not found\"}}";
+        let (origin, _rx, handle) =
+            start_http_server(vec![http_response("404 Not Found", &[], body)]);
+        let provider = test_provider(&origin, AuthStyle::Bearer);
+        let probe = model_list_probe();
+        let result = execute_probe(&provider, &probe, &loopback_config(), None);
+        assert!(!result.base.valid);
+        assert_eq!(
+            result.failure_class,
+            Some(HealthFailureClass::ModelNotFound)
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_relative_redirect_reaches_target() {
+        let (origin, rx, handle) = start_http_server(vec![
+            http_response("302 Found", &["Location: /v1/models".to_owned()], ""),
+            http_response("200 OK", &[], "{\"data\":[]}"),
+        ]);
+        let provider = test_provider(&origin, AuthStyle::Bearer);
+        let mut probe = model_list_probe();
+        probe.path_suffix = "/old".to_owned();
+        let result = execute_probe(&provider, &probe, &loopback_config(), None);
+        assert!(result.base.valid, "{}", result.base.reason);
+        let _first = rx.recv().unwrap();
+        let second = rx.recv().unwrap();
+        assert!(second.contains("/v1/models"), "{second}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_redirect_without_location_fails_cleanly() {
+        let (origin, rx, handle) = start_http_server(vec![http_response("302 Found", &[], "")]);
+        let provider = test_provider(&origin, AuthStyle::Bearer);
+        let probe = model_list_probe();
+        let result = execute_probe(&provider, &probe, &loopback_config(), None);
+        assert!(!result.base.valid);
+        assert_eq!(result.failure_class, Some(HealthFailureClass::Redirect));
+        assert!(
+            result.base.reason.contains("Location"),
+            "{}",
+            result.base.reason
+        );
+        handle.join().unwrap();
+        let requests: Vec<String> = rx.into_iter().collect();
+        assert_eq!(requests.len(), 1, "{requests:?}");
     }
 
     #[test]

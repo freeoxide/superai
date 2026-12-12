@@ -1232,9 +1232,13 @@ fn is_valid_base_url(url: &str) -> (bool, String) {
     if scheme_rest.is_empty() {
         return (false, "missing host".to_owned());
     }
-    // Host is up to first '/' or ':' or end.
-    let host_end = scheme_rest.find('/').unwrap_or(scheme_rest.len());
+    let host_end = scheme_rest
+        .find(['/', '?', '#'])
+        .unwrap_or(scheme_rest.len());
     let host_with_port = scheme_rest.get(0..host_end).unwrap_or_default();
+    if host_with_port.contains('@') {
+        return (false, "must not contain userinfo".to_owned());
+    }
     let host = host_with_port.split(':').next().unwrap_or_default();
     if host.is_empty() {
         return (false, "missing host".to_owned());
@@ -1885,6 +1889,14 @@ mod tests {
     use crate::paths::AbsolutePath;
     use crate::state::{InstanceOrigin, Isolation, Ownership};
     use std::time::Duration;
+
+    #[test]
+    fn base_url_refuses_userinfo() {
+        assert!(!is_valid_base_url("https://user.name:hunter2@api.example.com").0);
+        assert!(!is_valid_base_url("https://token@api.example.com/v1").0);
+        assert!(is_valid_base_url("https://api.example.com/v1").0);
+        assert!(is_valid_base_url("https://api.example.com/v1?next=a@b").0);
+    }
 
     fn def(id: &str, base_url: &str) -> ProviderDefinition {
         ProviderDefinition::new(ProviderId::new(id).unwrap(), base_url)

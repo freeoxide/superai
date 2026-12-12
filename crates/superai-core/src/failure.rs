@@ -792,20 +792,65 @@ pub fn classify_health(status: u16, body_or_error: &str) -> HealthStatus {
 
 /// Whether a redirect should strip auth headers (cross-host).
 pub fn should_strip_auth_for_redirect(original_url: &str, redirect_url: &str) -> bool {
-    let orig_host = url_host(original_url);
-    let redir_host = url_host(redirect_url);
-    match (orig_host, redir_host) {
+    match (url_origin(original_url), url_origin(redirect_url)) {
         (Some(o), Some(r)) => o != r,
         _ => false,
     }
 }
 
-fn url_host(url: &str) -> Option<String> {
-    // Cheap host extraction without extra crate; parse after "://"
-    let after_scheme = url.split("://").nth(1)?;
-    let host_port = after_scheme.split('/').next()?;
-    let host = host_port.split(':').next()?.to_ascii_lowercase();
-    Some(host)
+fn url_origin(url: &str) -> Option<(String, String, Option<u16>)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme.is_empty()
+        || scheme
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+    {
+        return None;
+    }
+    let scheme = scheme.to_ascii_lowercase();
+    let auth_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = rest.get(..auth_end)?;
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    if host_port.is_empty() {
+        return None;
+    }
+    let (host, port_str) = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let close = bracketed.find(']')?;
+        let host = bracketed.get(..close)?;
+        let after = bracketed.get(close + 1..)?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (host.to_owned(), port)
+    } else {
+        match host_port.split_once(':') {
+            Some((h, p)) => (h.to_owned(), Some(p)),
+            None => (host_port.to_owned(), None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let explicit_port = match port_str {
+        Some(s) => {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(s.parse::<u16>().ok()?)
+        }
+        None => None,
+    };
+    let effective_port = explicit_port.or(match scheme.as_str() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    });
+    Some((scheme, host.to_ascii_lowercase(), effective_port))
 }
 
 /// Fake HTTP response for the network harness.
@@ -1706,9 +1751,25 @@ mod tests {
             "https://GITHUB.com:443/other/path"
         ));
         // Scheme downgrade to the same host still strips.
-        assert!(!should_strip_auth_for_redirect(
+        assert!(should_strip_auth_for_redirect(
             original,
             "http://github.com/other/path"
+        ));
+        assert!(should_strip_auth_for_redirect(
+            "https://[::1]:8080/a",
+            "https://[::2]:8080/b"
+        ));
+        assert!(!should_strip_auth_for_redirect(
+            "https://[::1]/a",
+            "https://[::1]:443/b"
+        ));
+        assert!(should_strip_auth_for_redirect(
+            "http://127.0.0.1:8080/a",
+            "http://127.0.0.1:9090/b"
+        ));
+        assert!(!should_strip_auth_for_redirect(
+            "HTTPS://GITHUB.COM/a",
+            "https://github.com:443/b"
         ));
         // Unparseable URLs must not trigger stripping (fail conservative).
         assert!(!should_strip_auth_for_redirect(
