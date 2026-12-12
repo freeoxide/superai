@@ -2,6 +2,7 @@
 //! identity, bounded readiness, and stop only after the pid's start identity is re-verified.
 
 use std::collections::HashSet;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -149,98 +150,134 @@ struct StartLockFile {
     pid: u32,
     harness: String,
     acquired_at: String,
+    // Ours set this; files without it are legacy plants judged by live pid.
+    #[serde(default)]
+    os_locked: bool,
 }
 
+#[derive(Debug)]
 struct DaemonStartLock {
     path: PathBuf,
+    file: std::fs::File,
+}
+
+const MAX_LOCK_BYTES: u64 = 64 * 1024;
+
+fn read_lock_bytes(file: &mut std::fs::File) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return bytes;
+    }
+    match std::io::Read::by_ref(file)
+        .take(MAX_LOCK_BYTES + 1)
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) => bytes,
+        Err(_) => Vec::new(),
+    }
 }
 
 impl DaemonStartLock {
     fn acquire(root: &Path, harness: &str, instance: &str) -> Result<Self> {
         let path = root.join(format!("{harness}-{instance}.start.lock"));
-        if Self::try_create(&path, harness)? {
-            return Ok(Self { path });
-        }
-        if lock_is_stale(&path) {
-            // NotFound means another acquirer cleared the stale file first.
-            if let Err(e) = std::fs::remove_file(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(CoreError::Validation {
-                    field: "daemon_start_lock".to_owned(),
-                    reason: format!("cannot remove stale start lock {}: {e}", path.display()),
-                });
-            }
-            if Self::try_create(&path, harness)? {
-                return Ok(Self { path });
-            }
-        }
-        let holder_pid = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<StartLockFile>(&b).ok())
-            .map(|l| l.pid);
-        Err(CoreError::Validation {
+        let held_err = |holder_pid: Option<u32>| CoreError::Validation {
             field: "daemon".to_owned(),
             reason: format!(
                 "daemon start already in progress for {harness}/{instance} (start lock held by \
                  pid {})",
                 holder_pid.map_or_else(|| "unknown".to_owned(), |p| p.to_string())
             ),
-        })
-    }
-
-    fn try_create(path: &Path, harness: &str) -> Result<bool> {
-        use std::io::Write;
-        let mut file = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_file()
         {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            return Err(CoreError::Validation {
+                field: "daemon_start_lock".to_owned(),
+                reason: format!("start lock {} is not a regular file", path.display()),
+            });
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(|e| CoreError::Validation {
+            field: "daemon_start_lock".to_owned(),
+            reason: format!("cannot open start lock {}: {e}", path.display()),
+        })?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Windows mandatory locking denies other handles read access, so no pid is reported there.
+                #[cfg(not(windows))]
+                let holder_pid =
+                    serde_json::from_slice::<StartLockFile>(&read_lock_bytes(&mut file))
+                        .ok()
+                        .map(|lock| lock.pid);
+                #[cfg(windows)]
+                let holder_pid: Option<u32> = None;
+                return Err(held_err(holder_pid));
+            }
             Err(e) => {
                 return Err(CoreError::Validation {
                     field: "daemon_start_lock".to_owned(),
-                    reason: format!("cannot open start lock {}: {e}", path.display()),
+                    reason: format!("cannot lock start lock {}: {e:?}", path.display()),
                 });
             }
-        };
+        }
+        if let Ok(existing) = serde_json::from_slice::<StartLockFile>(&read_lock_bytes(&mut file))
+            && !existing.os_locked
+            && (existing.pid == std::process::id()
+                || (cfg!(target_os = "linux") && pid_is_alive(existing.pid)))
+        {
+            if let Err(e) = file.unlock() {
+                eprintln!(
+                    "superai-core: start-lock unlock failed for {}: {e}",
+                    path.display()
+                );
+            }
+            return Err(held_err(Some(existing.pid)));
+        }
         let body = serde_json::to_vec(&StartLockFile {
             pid: std::process::id(),
             harness: harness.to_owned(),
             acquired_at: now_iso8601(),
+            os_locked: true,
         })
         .map_err(|e| CoreError::Validation {
             field: "daemon_start_lock".to_owned(),
             reason: format!("cannot serialize start lock: {e}"),
         })?;
-        file.write_all(&body).map_err(|e| CoreError::Validation {
+        let write_err = |e: std::io::Error| CoreError::Validation {
             field: "daemon_start_lock".to_owned(),
             reason: format!("cannot write start lock {}: {e}", path.display()),
-        })?;
-        Ok(true)
+        };
+        file.set_len(0).map_err(&write_err)?;
+        file.seek(SeekFrom::Start(0)).map_err(&write_err)?;
+        file.write_all(&body).map_err(&write_err)?;
+        file.flush().map_err(&write_err)?;
+        file.sync_all().map_err(write_err)?;
+        Ok(Self { path, file })
     }
 }
 
 impl Drop for DaemonStartLock {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_file(&self.path) {
+        // Truncate while held and keep the path: unlinking splits inodes.
+        if let Err(e) = self.file.set_len(0) {
             eprintln!(
                 "superai-core: start-lock cleanup failed for {}: {e}",
                 self.path.display()
             );
         }
-    }
-}
-
-fn lock_is_stale(path: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
-        return true;
-    };
-    match serde_json::from_slice::<StartLockFile>(&bytes) {
-        Ok(lock) => lock.pid != std::process::id() && !pid_is_alive(lock.pid),
-        Err(_) => true,
+        if let Err(e) = self.file.unlock() {
+            eprintln!(
+                "superai-core: start-lock unlock failed for {}: {e}",
+                self.path.display()
+            );
+        }
     }
 }
 
@@ -269,13 +306,54 @@ pub struct DaemonIdentity {
     pub identity_token: String,
 }
 
+const MAX_IDENTITY_BYTES: u64 = 64 * 1024;
+
+fn read_regular_bounded(path: &Path) -> Result<Vec<u8>> {
+    let read_err = |e: std::io::Error| CoreError::Validation {
+        field: "daemon_identity".to_owned(),
+        reason: format!("cannot read daemon identity at {}: {e}", path.display()),
+    };
+    let meta = std::fs::symlink_metadata(path).map_err(read_err)?;
+    if !meta.file_type().is_file() {
+        return Err(CoreError::Validation {
+            field: "daemon_identity".to_owned(),
+            reason: format!(
+                "daemon identity at {} is not a regular file",
+                path.display()
+            ),
+        });
+    }
+    if meta.len() > MAX_IDENTITY_BYTES {
+        return Err(CoreError::Validation {
+            field: "daemon_identity".to_owned(),
+            reason: format!(
+                "daemon identity at {} exceeds {MAX_IDENTITY_BYTES} byte limit",
+                path.display()
+            ),
+        });
+    }
+    let mut file = std::fs::File::open(path).map_err(read_err)?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_IDENTITY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_err)?;
+    if bytes.len() as u64 > MAX_IDENTITY_BYTES {
+        return Err(CoreError::Validation {
+            field: "daemon_identity".to_owned(),
+            reason: format!(
+                "daemon identity at {} exceeds {MAX_IDENTITY_BYTES} byte limit",
+                path.display()
+            ),
+        });
+    }
+    Ok(bytes)
+}
+
 /// Fresh-read one identity file.
 /// Missing files and unparsable content are typed errors, never guessed past.
 pub fn load_identity(path: &Path) -> Result<DaemonIdentity> {
-    let bytes = std::fs::read(path).map_err(|e| CoreError::Validation {
-        field: "daemon_identity".to_owned(),
-        reason: format!("cannot read daemon identity at {}: {e}", path.display()),
-    })?;
+    let bytes = read_regular_bounded(path)?;
     serde_json::from_slice(&bytes).map_err(|e| CoreError::Validation {
         field: "daemon_identity".to_owned(),
         reason: format!("daemon identity at {} is malformed: {e}", path.display()),
@@ -1240,6 +1318,78 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    #[test]
+    fn zero_byte_start_lock_recovers_and_a_live_lock_blocks_a_second_acquire() {
+        let dir = tmp_dir("daemon-lock-zero");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("daemon-test-t1.start.lock"), b"").unwrap();
+        let lock = DaemonStartLock::acquire(&dir, "daemon-test", "t1").unwrap();
+        let err = DaemonStartLock::acquire(&dir, "daemon-test", "t1").unwrap_err();
+        assert!(
+            format!("{err}").contains("already in progress"),
+            "expected start-lock conflict, got {err}"
+        );
+        drop(lock);
+        let lock = DaemonStartLock::acquire(&dir, "daemon-test", "t1").unwrap();
+        drop(lock);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_start_lock_is_refused_without_truncating_its_target() {
+        let dir = tmp_dir("daemon-lock-symlink");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("daemon-test-t1.start.lock")).unwrap();
+        let err = DaemonStartLock::acquire(&dir, "daemon-test", "t1").unwrap_err();
+        assert!(
+            format!("{err}").contains("not a regular file"),
+            "expected regular-file refusal, got {err}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_identity_rejects_a_fifo_without_blocking() {
+        let dir = tmp_dir("daemon-identity-fifo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo.identity.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo must succeed");
+        let err = load_identity(&fifo).unwrap_err();
+        match err {
+            CoreError::Validation { field, reason } => {
+                assert_eq!(field, "daemon_identity");
+                assert!(reason.contains("regular file"), "{reason}");
+            }
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        assert!(read_identities(&dir).is_empty(), "FIFO entry skipped");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn load_identity_rejects_an_oversized_file() {
+        let dir = tmp_dir("daemon-identity-huge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge.identity.json");
+        std::fs::write(&path, vec![b'a'; 70 * 1024]).unwrap();
+        let err = load_identity(&path).unwrap_err();
+        assert!(
+            format!("{err}").contains("exceeds"),
+            "expected size-limit rejection, got {err}"
+        );
+        assert!(read_identities(&dir).is_empty(), "oversized entry skipped");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn system_probe_sees_the_current_process_identity() {
@@ -1398,6 +1548,7 @@ mod tests {
                 pid: std::process::id(),
                 harness: "daemon-test".to_owned(),
                 acquired_at: now_iso8601(),
+                os_locked: false,
             })
             .unwrap(),
         )
@@ -1456,6 +1607,7 @@ mod tests {
                 pid: dead_pid,
                 harness: "daemon-test".to_owned(),
                 acquired_at: now_iso8601(),
+                os_locked: false,
             })
             .unwrap(),
         )

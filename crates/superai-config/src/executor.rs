@@ -141,14 +141,39 @@ fn owned_covers(owned: &str, addressed: &str) -> bool {
     })
 }
 
+/// Whether `addressed` is exactly an owned key or lives under one.
+/// An ancestor address never qualifies: replacing it would delete siblings.
+fn owned_covers_addressed(owned: &str, addressed: &str) -> bool {
+    let owned_forms = candidate_forms(owned);
+    let addressed_forms = candidate_forms(addressed);
+    addressed_forms.iter().any(|a| {
+        owned_forms
+            .iter()
+            .any(|o| a == o || a.starts_with(&format!("{o}.")))
+    })
+}
+
 /// Whether every addressed key of `op` is inside `op.owned_keys`.
+/// Merge re-checks every leaf, so it keeps bidirectional coverage.
 fn ownership_holds(op: &Operation) -> bool {
-    !op.owned_keys.is_empty()
-        && addressed_keys(op).iter().all(|addressed| {
-            op.owned_keys
-                .iter()
-                .any(|owned| owned_covers(owned, addressed))
+    if op.owned_keys.is_empty() {
+        return false;
+    }
+    let bidirectional = !matches!(
+        op.kind,
+        EditOperation::Set { .. }
+            | EditOperation::Remove { .. }
+            | EditOperation::EnableDisable { .. }
+    );
+    addressed_keys(op).iter().all(|addressed| {
+        op.owned_keys.iter().any(|owned| {
+            if bidirectional {
+                owned_covers(owned, addressed)
+            } else {
+                owned_covers_addressed(owned, addressed)
+            }
         })
+    })
 }
 
 fn selector_string(op: &Operation) -> String {
@@ -845,8 +870,33 @@ fn text_value(text: &str, path: &Path, parse: fn(&str, &Path) -> Result<Value>) 
     parse(text, path)
 }
 
+fn store_yaml_expecting(
+    path: &Path,
+    value: &Value,
+    expected: &crate::snapshot::Snapshot,
+) -> Result<crate::transaction::FileCommitReport> {
+    if expected.exists {
+        return crate::yaml::store_value(path, value);
+    }
+    let mut text = yaml_serde::to_string(value).map_err(|source| ConfigError::Yaml {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    crate::transaction::commit_file_expecting(
+        "yaml-store",
+        path,
+        text.as_bytes(),
+        DocumentKind::Yaml,
+        Some(expected),
+    )
+}
+
 fn apply_json_family(path: &Path, op: &Operation, family: JsonFamily) -> Result<OperationOutcome> {
     let old_text = read_text_or_empty(path)?;
+    let expected = crate::snapshot::snapshot_with_bytes(path, old_text.as_bytes());
     let mut value = match family {
         JsonFamily::Strict => text_value(&old_text, path, crate::json::parse_strict)?,
         JsonFamily::JsonC => text_value(&old_text, path, |text, path| {
@@ -862,9 +912,9 @@ fn apply_json_family(path: &Path, op: &Operation, family: JsonFamily) -> Result<
     let mut outcome = apply_to_value(path, &mut value, op)?;
     if outcome.changed {
         let report = match family {
-            JsonFamily::Strict => crate::json::store_value(path, &value),
-            JsonFamily::JsonC => crate::jsonc::store_value(path, &value),
-            JsonFamily::Yaml => crate::yaml::store_value(path, &value),
+            JsonFamily::Strict => crate::json::store_value_expecting(path, &value, Some(&expected)),
+            JsonFamily::JsonC => crate::jsonc::store_value_expecting(path, &value, Some(&expected)),
+            JsonFamily::Yaml => store_yaml_expecting(path, &value, &expected),
         }?;
         outcome.warnings.extend(report.warnings);
         let note = match family {
@@ -1053,7 +1103,7 @@ fn apply_toml(path: &Path, op: &Operation) -> Result<OperationOutcome> {
             "the toml executor path supports table/key operations only".to_owned(),
         ));
     }
-    let mut doc = crate::toml_file::load(path)?;
+    let (mut doc, old_text, expected) = crate::toml_file::load_with_snapshot(path)?;
     let mut working = toml_document_to_value(&doc);
     let mut outcome = apply_to_value(path, &mut working, op)?;
     if !outcome.changed {
@@ -1062,10 +1112,9 @@ fn apply_toml(path: &Path, op: &Operation) -> Result<OperationOutcome> {
 
     toml_apply_mutation(path, op, &mut doc)?;
 
-    let old_text = read_text_or_empty(path)?;
     outcome
         .warnings
-        .extend(crate::toml_file::store(path, &doc)?.warnings);
+        .extend(crate::toml_file::store_expecting(path, &doc, Some(&expected))?.warnings);
     if let Some(note) = crate::toml_file::formatting_change_warning(&old_text) {
         outcome.warnings.push(note.to_owned());
     }
@@ -1617,6 +1666,55 @@ mod tests {
         .with_owned_keys(vec!["env.other".into()]);
         let err = apply_to_value(Path::new("(mem)"), &mut doc2, &unowned).unwrap_err();
         assert!(matches!(err, ConfigError::NotOwned { .. }));
+    }
+
+    #[test]
+    fn ancestor_set_remove_and_enable_disable_refuse_a_deeper_owned_key() {
+        let doc_template = json!({"model_providers": {"glm": {"a": 1}, "other": {"b": 2}}});
+        let set = set_op("key:model_providers", json!({"glm": {"a": 9}}))
+            .with_owned_keys(vec!["model_providers.glm".into()]);
+        let remove = Operation::new(EditOperation::Remove {
+            selector: Selector::Key("model_providers".into()),
+        })
+        .with_owned_keys(vec!["model_providers.glm".into()]);
+        let toggle = Operation::new(EditOperation::EnableDisable {
+            selector: Selector::Key("model_providers".into()),
+            enabled: false,
+        })
+        .with_owned_keys(vec!["model_providers.glm".into()]);
+        for op in [set, remove, toggle] {
+            let mut doc = doc_template.clone();
+            let err = apply_to_value(Path::new("(mem)"), &mut doc, &op).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::NotOwned { .. }),
+                "ancestor addressing must refuse, got {err:?}"
+            );
+            assert_eq!(doc, doc_template, "foreign sibling must stay intact");
+        }
+
+        let mut merged = doc_template.clone();
+        let merge_owned = Operation::new(EditOperation::Merge {
+            selector: Selector::Key("model_providers".into()),
+            value: json!({"glm": {"a": 9}}),
+        })
+        .with_owned_keys(vec!["model_providers.glm".into()]);
+        apply_to_value(Path::new("(mem)"), &mut merged, &merge_owned).unwrap();
+        assert_eq!(merged["model_providers"]["glm"], json!({"a": 9}));
+        assert_eq!(
+            merged["model_providers"]["other"],
+            json!({"b": 2}),
+            "merge must retain the foreign sibling"
+        );
+
+        let mut refused = doc_template.clone();
+        let merge_foreign = Operation::new(EditOperation::Merge {
+            selector: Selector::Key("model_providers".into()),
+            value: json!({"other": {"b": 3}}),
+        })
+        .with_owned_keys(vec!["model_providers.glm".into()]);
+        let err = apply_to_value(Path::new("(mem)"), &mut refused, &merge_foreign).unwrap_err();
+        assert!(matches!(err, ConfigError::NotOwned { .. }), "{err:?}");
+        assert_eq!(refused, doc_template);
     }
 
     #[test]

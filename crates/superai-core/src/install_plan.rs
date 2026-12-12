@@ -139,7 +139,8 @@ impl VersionProbe for SystemVersionProbe {
         let opts = ExecuteOpts {
             timeout: Some(AVAILABILITY_TIMEOUT),
             output_limit: Some(256 * 1024),
-            clear_env: false,
+            clear_env: true,
+            env: crate::install_execute::minimal_env_vars(),
             ..Default::default()
         };
         let unavailable = |reason: String| VersionAvailability::Unavailable { reason };
@@ -155,10 +156,7 @@ impl VersionProbe for SystemVersionProbe {
                     Err(e) => return unavailable(format!("npm probe failed: {e}")),
                 };
                 if !out.success {
-                    return unavailable(format!(
-                        "npm view reported no such package/version: {}",
-                        first_line(&out.stderr)
-                    ));
+                    return unavailable("npm view reported no such package/version".to_owned());
                 }
                 let trimmed = out.stdout.trim().trim_matches('"').trim();
                 if trimmed.is_empty() {
@@ -176,10 +174,7 @@ impl VersionProbe for SystemVersionProbe {
                     Err(e) => return unavailable(format!("brew probe failed: {e}")),
                 };
                 if !out.success {
-                    return unavailable(format!(
-                        "brew info reported no such formula/cask: {}",
-                        first_line(&out.stderr)
-                    ));
+                    return unavailable("brew info reported no such formula/cask".to_owned());
                 }
                 Available {
                     resolved: extract_version(&out.stdout),
@@ -192,10 +187,7 @@ impl VersionProbe for SystemVersionProbe {
                     Err(e) => return unavailable(format!("cargo probe failed: {e}")),
                 };
                 if !out.success {
-                    return unavailable(format!(
-                        "cargo search failed: {}",
-                        first_line(&out.stderr)
-                    ));
+                    return unavailable("cargo search failed".to_owned());
                 }
                 if !out.stdout.contains(package) {
                     return unavailable(format!("cargo search results do not include `{package}`"));
@@ -211,10 +203,7 @@ impl VersionProbe for SystemVersionProbe {
                     Err(e) => return unavailable(format!("mise probe failed: {e}")),
                 };
                 if !out.success {
-                    return unavailable(format!(
-                        "mise ls-remote failed: {}",
-                        first_line(&out.stderr)
-                    ));
+                    return unavailable("mise ls-remote failed".to_owned());
                 }
                 let last = out
                     .stdout
@@ -236,10 +225,7 @@ impl VersionProbe for SystemVersionProbe {
                     Err(e) => return unavailable(format!("pip probe failed: {e}")),
                 };
                 if !out.success {
-                    return unavailable(format!(
-                        "pip index reported no such package: {}",
-                        first_line(&out.stderr)
-                    ));
+                    return unavailable("pip index reported no such package".to_owned());
                 }
                 if !out.stdout.to_ascii_lowercase().contains(package) {
                     return unavailable(format!("pip index results do not include `{package}`"));
@@ -254,16 +240,6 @@ impl VersionProbe for SystemVersionProbe {
         }
         .pipe_match_requested(requested)
     }
-}
-
-fn first_line(text: &str) -> String {
-    text.lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(120)
-        .collect()
 }
 
 impl VersionAvailability {
@@ -745,7 +721,7 @@ fn plan_command_preview(
     }
 }
 
-fn mise_use_args(method: &InstallMethod, request: &InstallRequest) -> Vec<String> {
+pub(crate) fn mise_use_args(method: &InstallMethod, request: &InstallRequest) -> Vec<String> {
     let ver = request.version.as_ref().or(request.channel.as_ref());
     let pkg = ver.map_or_else(
         || method.package_name.clone(),

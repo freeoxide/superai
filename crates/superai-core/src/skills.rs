@@ -325,40 +325,15 @@ fn remove_symlink_any(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-// A cross-device quarantine target cannot be renamed into, so the tree is
-// deleted there instead.
 fn move_tree_to_quarantine(dir: &Path, op_id: &str) -> Result<()> {
-    let quarantine_dest =
-        superai_config::quarantine::quarantine_dir(op_id).map_err(|e| CoreError::InvalidPath {
-            kind: "quarantine".to_owned(),
-            value: op_id.to_owned(),
-            reason: format!("quarantine path failed: {e}"),
-        })?;
-    let quarantine_base =
-        superai_config::quarantine::quarantine_base().map_err(|e| CoreError::InvalidPath {
-            kind: "quarantine".to_owned(),
-            value: "quarantine_base".to_owned(),
-            reason: format!("{e}"),
-        })?;
-    std::fs::create_dir_all(&quarantine_base).map_err(|e| CoreError::InvalidPath {
-        kind: "quarantine".to_owned(),
-        value: quarantine_base.display().to_string(),
-        reason: format!("cannot create quarantine base: {e}"),
-    })?;
-    match std::fs::rename(dir, &quarantine_dest) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => std::fs::remove_dir_all(dir)
-            .map_err(|err| CoreError::InvalidPath {
-                kind: "quarantine".to_owned(),
-                value: dir.display().to_string(),
-                reason: format!("cannot quarantine ({e}) or remove dir: {err}"),
-            }),
-        Err(e) => Err(CoreError::InvalidPath {
+    superai_config::quarantine::move_to_quarantine(dir, op_id).map_err(|e| {
+        CoreError::InvalidPath {
             kind: "quarantine".to_owned(),
             value: dir.display().to_string(),
-            reason: format!("cannot move dir to quarantine: {e}"),
-        }),
-    }
+            reason: format!("cannot quarantine {}: {e}", dir.display()),
+        }
+    })?;
+    Ok(())
 }
 
 /// Validate a fetch URL: HTTPS only, no shell metachars, no traversal, no control chars.
@@ -415,6 +390,18 @@ pub fn validate_fetch_url(url: &str) -> Result<()> {
             field: "url".to_owned(),
             reason: format!("url host `{host}` is private or loopback, rejected: `{url}`"),
         });
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+        if rest
+            .get(..end)
+            .is_some_and(|authority| authority.contains('@'))
+        {
+            return Err(CoreError::Validation {
+                field: "url".to_owned(),
+                reason: "url must not contain userinfo".to_owned(),
+            });
+        }
     }
     if url.contains("/../") || url.contains("/./") || url.ends_with("/..") {
         return Err(CoreError::Validation {
@@ -555,12 +542,32 @@ fn collect_files_recursive(root: &Path, out: &mut Vec<SkillFile>) -> Result<()> 
                     ),
                 });
             }
+            if target.to_string_lossy().contains(':') {
+                return Err(CoreError::Validation {
+                    field: "symlink".to_owned(),
+                    reason: format!(
+                        "symlink `{}` target must not contain ':': `{}`",
+                        path.display(),
+                        target.display()
+                    ),
+                });
+            }
             for comp in target.components() {
                 if matches!(comp, Component::ParentDir) {
                     return Err(CoreError::Validation {
                         field: "symlink".to_owned(),
                         reason: format!(
                             "symlink `{}` target must not contain '..': `{}`",
+                            path.display(),
+                            target.display()
+                        ),
+                    });
+                }
+                if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+                    return Err(CoreError::Validation {
+                        field: "symlink".to_owned(),
+                        reason: format!(
+                            "symlink `{}` target must not be absolute: `{}`",
                             path.display(),
                             target.display()
                         ),
@@ -1385,11 +1392,6 @@ impl SkillRegistry {
             }
         })?;
         let mut tx = superai_config::transaction::Transaction::new(op_id, steps);
-        let prepare = tx.prepare().map_err(|e| {
-            cleanup_staging(&staging_root);
-            CoreError::Config(e)
-        });
-        prepare?;
         let outcome = tx.execute().map_err(CoreError::Config);
         let tx_outcome = match outcome {
             Ok(o) => o,
@@ -1839,14 +1841,6 @@ impl SkillRegistry {
             }
         })?;
         let mut tx = superai_config::transaction::Transaction::new(op_id, steps);
-        tx.prepare().map_err(|e| {
-            cleanup_logged(
-                "staging cleanup",
-                &staging_root,
-                std::fs::remove_dir_all(&staging_root),
-            );
-            CoreError::Config(e)
-        })?;
         let outcome = tx.execute().map_err(|e| {
             cleanup_logged(
                 "staging cleanup",
@@ -1999,7 +1993,6 @@ impl SkillRegistry {
             kind: superai_config::document::DocumentKind::StrictJson,
         }];
         let mut tx = superai_config::transaction::Transaction::new(op_id, steps);
-        tx.prepare().map_err(CoreError::Config)?;
         let outcome = tx.execute().map_err(CoreError::Config)?;
         if !outcome.success {
             return Err(CoreError::Commit {
@@ -2198,7 +2191,6 @@ pub fn apply_skill_mode(
                 }
             })?;
             let mut tx = superai_config::transaction::Transaction::new(op_id, steps);
-            tx.prepare().map_err(CoreError::Config)?;
             let outcome = tx.execute().map_err(CoreError::Config)?;
             if !outcome.success {
                 let msg = format!("{:?}", outcome.verification);
@@ -2384,7 +2376,6 @@ pub fn apply_skill_mode(
                 }
             })?;
             let mut tx = superai_config::transaction::Transaction::new(op_id, steps);
-            tx.prepare().map_err(CoreError::Config)?;
             let outcome = tx.execute().map_err(CoreError::Config)?;
             if !outcome.success {
                 return Err(CoreError::Commit {
@@ -2611,14 +2602,22 @@ fn stage_file_url(locator: &str, staging_dir: &Path) -> Result<()> {
 const GIT_STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
 fn git_stage_opts(cwd: Option<&Path>) -> crate::process::ExecuteOpts {
+    // A cleared env resolves bare `git` only from an explicit PATH.
+    let mut env = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        let value = path.to_string_lossy().into_owned();
+        if !value.contains('\0') {
+            env.push(("PATH".to_owned(), value));
+        }
+    }
     crate::process::ExecuteOpts {
         timeout: Some(GIT_STAGE_TIMEOUT),
         cwd: cwd.map(Path::to_path_buf),
-        env: Vec::new(),
+        env,
         env_remove: Vec::new(),
         clear_env: true,
         output_limit: Some(64 * 1024),
-        redact: false,
+        redact: true,
     }
 }
 
@@ -2833,14 +2832,17 @@ pub fn disable_skill(
     adapter: &dyn Adapter,
 ) -> Result<()> {
     let dest = instance_skills_dir.join(skill_id.as_str());
-    if !dest.exists() {
-        return Ok(());
-    }
-    let meta = std::fs::symlink_metadata(&dest).map_err(|e| CoreError::InvalidPath {
-        kind: "skill_disable".to_owned(),
-        value: dest.display().to_string(),
-        reason: format!("metadata failed: {e}"),
-    })?;
+    let meta = match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(CoreError::InvalidPath {
+                kind: "skill_disable".to_owned(),
+                value: dest.display().to_string(),
+                reason: format!("metadata failed: {e}"),
+            });
+        }
+    };
     if meta.file_type().is_symlink() {
         if !adapter
             .supported_skill_modes()
@@ -2892,43 +2894,7 @@ pub fn disable_skill(
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis())
         );
-        let quarantine_dest =
-            superai_config::quarantine::quarantine_dir(&quarantine_op).map_err(|e| {
-                CoreError::InvalidPath {
-                    kind: "quarantine".to_owned(),
-                    value: quarantine_op.clone(),
-                    reason: format!("{e}"),
-                }
-            })?;
-        let quarantine_base =
-            superai_config::quarantine::quarantine_base().map_err(|e| CoreError::InvalidPath {
-                kind: "quarantine".to_owned(),
-                value: "quarantine_base".to_owned(),
-                reason: format!("{e}"),
-            })?;
-        std::fs::create_dir_all(&quarantine_base).map_err(|e| CoreError::InvalidPath {
-            kind: "quarantine".to_owned(),
-            value: quarantine_base.display().to_string(),
-            reason: format!("cannot create quarantine base: {e}"),
-        })?;
-        match std::fs::rename(&dest, &quarantine_dest) {
-            Ok(()) => {}
-            // Cross-device quarantine targets cannot be renamed into.
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                std::fs::remove_dir_all(&dest).map_err(|err| CoreError::InvalidPath {
-                    kind: "skill_disable".to_owned(),
-                    value: dest.display().to_string(),
-                    reason: format!("cannot quarantine ({e}) or remove copied dir: {err}"),
-                })?;
-            }
-            Err(e) => {
-                return Err(CoreError::InvalidPath {
-                    kind: "skill_disable".to_owned(),
-                    value: dest.display().to_string(),
-                    reason: format!("cannot move copied dir to quarantine: {e}"),
-                });
-            }
-        }
+        move_tree_to_quarantine(&dest, &quarantine_op)?;
         return Ok(());
     }
     Err(CoreError::Validation {
@@ -3505,6 +3471,30 @@ mod tests {
         snap
     }
 
+    fn assert_no_tmp_files(root: &Path) {
+        if !root.exists() {
+            return;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                assert!(
+                    !name.starts_with(".tmp."),
+                    "leftover temp file {}",
+                    path.display()
+                );
+                if path.is_dir() && !path.is_symlink() {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+
     fn adapter_full() -> GenericAdapter {
         GenericAdapter::new(
             HarnessId::new("claude-code").unwrap(),
@@ -3694,6 +3684,114 @@ mod tests {
 
         drop(std::fs::remove_dir_all(&root));
         drop(std::fs::remove_dir_all(&src_parent));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_target_with_a_drive_colon_is_rejected() {
+        let root = unique_root("colon_link_root");
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).unwrap();
+        let src_parent = unique_root("colon_link_src");
+        std::fs::create_dir_all(&src_parent).unwrap();
+        let src = make_skill_dir(&src_parent, "colon-skill");
+        std::os::unix::fs::symlink(Path::new("C:evil"), src.join("evil_link")).unwrap();
+        let source = SkillSource::local_dir(src.to_str().unwrap());
+        let mut reg = SkillRegistry::load(&root).unwrap();
+        let err = reg.install_skill(&source, true).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("symlink") && msg.contains(':'),
+            "expected colon symlink rejection, got {msg}"
+        );
+        drop(std::fs::remove_dir_all(&root));
+        drop(std::fs::remove_dir_all(&src_parent));
+    }
+
+    #[test]
+    fn git_stage_opts_passes_explicit_path_and_redacts() {
+        let opts = git_stage_opts(None);
+        assert!(opts.clear_env);
+        assert!(opts.redact);
+        if let Some(path) = std::env::var_os("PATH") {
+            let expected = path.to_string_lossy().into_owned();
+            assert!(
+                opts.env.iter().any(|(k, v)| k == "PATH" && *v == expected),
+                "explicit PATH must ride along: {:?}",
+                opts.env
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn disable_skill_removes_a_dangling_owned_symlink() {
+        let root = unique_root("dangle_root");
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).unwrap();
+        let reg = SkillRegistry::load(&root).unwrap();
+        let adapter = adapter_full();
+        let instance_dir = unique_root("dangle_instance");
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        let id = SkillId::new("dangle-skill").unwrap();
+        let dest = instance_dir.join("dangle-skill");
+        let target = root.join("dangle-skill");
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+        assert!(!dest.exists(), "fixture link must dangle");
+        disable_skill(&reg, &instance_dir, &id, &adapter).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&dest).is_err(),
+            "dangling link removed"
+        );
+        drop(std::fs::remove_dir_all(&root));
+        drop(std::fs::remove_dir_all(&instance_dir));
+    }
+
+    #[test]
+    fn skill_operations_leave_no_tmp_files() {
+        let root = unique_root("tmp_ops_root");
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).unwrap();
+        let src_parent = unique_root("tmp_ops_src");
+        std::fs::create_dir_all(&src_parent).unwrap();
+        let src = make_skill_dir(&src_parent, "tmp-skill");
+        let instance_dir = unique_root("tmp_ops_instance");
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        let adapter = adapter_full();
+        let mut reg = SkillRegistry::load(&root).unwrap();
+        let rec = reg
+            .install_skill(&SkillSource::local_dir(src.to_str().unwrap()), true)
+            .unwrap();
+        assert_no_tmp_files(&root);
+        reg.update_skill(&rec.id, None).unwrap();
+        assert_no_tmp_files(&root);
+        apply_skill_mode(
+            &reg,
+            &instance_dir,
+            SkillMode::LinkSelected,
+            std::slice::from_ref(&rec.id),
+            &adapter,
+        )
+        .unwrap();
+        assert_no_tmp_files(&root);
+        assert_no_tmp_files(&instance_dir);
+        disable_skill(&reg, &instance_dir, &rec.id, &adapter).unwrap();
+        apply_skill_mode(
+            &reg,
+            &instance_dir,
+            SkillMode::CopySelected,
+            std::slice::from_ref(&rec.id),
+            &adapter,
+        )
+        .unwrap();
+        assert_no_tmp_files(&root);
+        assert_no_tmp_files(&instance_dir);
+        reg.remove_skill(&rec.id, true, &[]).unwrap();
+        assert_no_tmp_files(&root);
+        assert_no_tmp_files(&instance_dir);
+        drop(std::fs::remove_dir_all(&root));
+        drop(std::fs::remove_dir_all(&src_parent));
+        drop(std::fs::remove_dir_all(&instance_dir));
     }
 
     #[test]
@@ -4265,6 +4363,10 @@ mod tests {
     fn github_url_validation() {
         validate_fetch_url("https://github.com/freeoxide/superai").unwrap();
         validate_fetch_url("https://example.com/skill/SKILL.md").unwrap();
+        let err = validate_fetch_url("https://user:pass@github.com/org/repo").unwrap_err();
+        assert!(format!("{err:?}").contains("userinfo"), "{err:?}");
+        let err = validate_fetch_url("https://ghp_SECRET123@github.com/org/repo").unwrap_err();
+        assert!(format!("{err:?}").contains("userinfo"), "{err:?}");
         // A URL is `/`-shaped: platform paths render with forward
         // slashes (backslashes are not valid inside a URL).
         let skill_dir = crate::test_util::tmp_abs("my").join("skill");

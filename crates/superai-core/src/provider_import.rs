@@ -170,7 +170,7 @@ pub fn import_provider_with_options(
             reason: shape_reason(&e),
         })?;
     let catalog = catalog(list.data)?;
-    let provider = definition(&url, env_var, &catalog)?;
+    let provider = definition(&url, env_var, &catalog, client_key.is_some())?;
     provider.validate()?;
     let path = store(&provider, home)?;
     Ok(ImportedProvider {
@@ -198,6 +198,12 @@ impl ModelsUrl {
             return Err(ImportError::Name {
                 name: name.to_owned(),
                 reason,
+            });
+        }
+        if let Err(e) = ProviderId::new(&format!("llmproxy-{name}")) {
+            return Err(ImportError::Name {
+                name: name.to_owned(),
+                reason: e.to_string(),
             });
         }
         let path = format!("providers/{name}/v1/models");
@@ -446,6 +452,7 @@ fn definition(
     url: &ModelsUrl,
     env_var: &str,
     catalog: &Catalog,
+    uses_auth: bool,
 ) -> Result<ProviderDefinition, ImportError> {
     let name = url.name.as_str();
     let messages_base = format!("{}/providers/{name}", url.origin);
@@ -469,11 +476,11 @@ fn definition(
     catalog.models.clone_into(&mut provider.model_list);
     provider.endpoints = endpoints;
     provider.verified_at = import_day();
-    provider.health_probes = vec![model_list_probe()];
+    provider.health_probes = vec![model_list_probe(uses_auth)];
     Ok(provider)
 }
 
-fn model_list_probe() -> ProbeDefinition {
+fn model_list_probe(uses_auth: bool) -> ProbeDefinition {
     ProbeDefinition {
         id: "model-list".to_owned(),
         kind: HealthProbeKind::ModelList,
@@ -481,7 +488,7 @@ fn model_list_probe() -> ProbeDefinition {
         method: Some("GET".to_owned()),
         headers: BTreeMap::new(),
         body_template: None,
-        uses_auth: false,
+        uses_auth,
         timeout_ms: None,
         max_response_bytes: None,
         accepted_status: vec![200],
@@ -1831,5 +1838,68 @@ mod tests {
             heads.is_empty(),
             "a loopback request went to the proxy: {heads:?}"
         );
+    }
+
+    #[test]
+    fn client_key_import_marks_probe_uses_auth() {
+        let home = temp_dir_unique("provider-import-keyed-probe");
+        let gateway = MockGateway::start(ok(&model_list(&json!([card("m", ALL, None)]))), 1);
+        let imported = import_provider_with_options(
+            &gateway.origin,
+            "alpha",
+            "LLMPROXY_ALPHA_KEY",
+            &home,
+            ImportOptions {
+                client_key: Some(RedactedString::new("sentinel-client-key-9f3a")),
+            },
+        )
+        .unwrap();
+        assert!(
+            imported
+                .provider
+                .health_probes
+                .first()
+                .is_some_and(|probe| probe.uses_auth),
+            "keyed import probe must send auth"
+        );
+        drop(std::fs::remove_dir_all(&home));
+
+        let home = temp_dir_unique("provider-import-keyless-probe");
+        let gateway = MockGateway::start(ok(&model_list(&json!([card("m", ALL, None)]))), 1);
+        let imported =
+            import_provider(&gateway.origin, "beta", "LLMPROXY_BETA_KEY", &home).unwrap();
+        assert!(
+            imported
+                .provider
+                .health_probes
+                .first()
+                .is_some_and(|probe| !probe.uses_auth),
+            "keyless import probe must not send auth"
+        );
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    #[test]
+    fn invalid_provider_name_fails_before_any_request() {
+        let home = temp_dir_unique("provider-import-bad-name");
+        let gateway = MockGateway::start(ok(&model_list(&json!([card("m", ALL, None)]))), 1);
+        let sentinel = "sentinel-client-key-9f3a";
+        let err = import_provider_with_options(
+            &gateway.origin,
+            "Bad/Name",
+            "LLMPROXY_ALPHA_KEY",
+            &home,
+            ImportOptions {
+                client_key: Some(RedactedString::new(sentinel)),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ImportError::Name { .. }), "{err}");
+        assert!(!err.to_string().contains(sentinel), "{err}");
+        assert!(
+            gateway.heads().is_empty(),
+            "an invalid name must not reach the gateway"
+        );
+        drop(std::fs::remove_dir_all(&home));
     }
 }

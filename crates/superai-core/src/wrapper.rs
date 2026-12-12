@@ -82,6 +82,48 @@ fn invalid_env_key_error(key: &str) -> CoreError {
     }
 }
 
+fn check_wrapper_text(value: &str, field: &str, is_cmd: bool) -> Result<()> {
+    if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err(CoreError::Validation {
+            field: field.to_owned(),
+            reason: "must not contain newline, carriage return, or NUL".to_owned(),
+        });
+    }
+    if is_cmd && value.contains('"') {
+        return Err(CoreError::Validation {
+            field: field.to_owned(),
+            reason: "must not contain double quote in a cmd wrapper".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_wrapper_generation(
+    instance: &Instance,
+    plan: &WrapperPlan,
+    generator_version: &str,
+    is_cmd: bool,
+) -> Result<()> {
+    if let Some(key) = first_invalid_env_key(plan) {
+        return Err(invalid_env_key_error(key));
+    }
+    check_wrapper_text(generator_version, "wrapper.generator_version", is_cmd)?;
+    check_wrapper_text(instance.name.as_str(), "wrapper.instance", is_cmd)?;
+    check_wrapper_text(instance.id.as_str(), "wrapper.instance", is_cmd)?;
+    check_wrapper_text(instance.harness.as_str(), "wrapper.harness", is_cmd)?;
+    for (_, value) in &plan.env_vars {
+        check_wrapper_text(value, "wrapper.env", is_cmd)?;
+    }
+    for arg in &plan.args {
+        check_wrapper_text(arg, "wrapper.args", is_cmd)?;
+    }
+    check_wrapper_text(
+        &plan_executable(instance, plan),
+        "wrapper.executable",
+        is_cmd,
+    )
+}
+
 /// Build the `sh` wrapper deterministically: marker+digest, quoted env
 /// exports, unsets (WRP-02), `exec` with `"$@"`; returns `(content, digest)`.
 pub fn generate_shell_wrapper(instance: &Instance, plan: &WrapperPlan) -> Result<(String, String)> {
@@ -108,6 +150,13 @@ fn marker_line(instance: &Instance, generator_version: &str) -> String {
     )
 }
 
+fn cmd_marker_line(instance: &Instance, generator_version: &str) -> String {
+    format!(
+        "rem superai wrapper instance={} id={} harness={} generator={} digest=PLACEHOLDER",
+        instance.name, instance.id, instance.harness, generator_version
+    )
+}
+
 /// Join lines, compute the placeholder-content digest, then embed it.
 fn finalize_digest(lines: &[String]) -> (String, String) {
     let content_without_digest = lines.join("\n") + "\n";
@@ -123,9 +172,7 @@ pub fn generate_shell_wrapper_with_version(
     plan: &WrapperPlan,
     generator_version: &str,
 ) -> Result<(String, String)> {
-    if let Some(key) = first_invalid_env_key(plan) {
-        return Err(invalid_env_key_error(key));
-    }
+    validate_wrapper_generation(instance, plan, generator_version, false)?;
     let binary_name = plan_executable(instance, plan);
 
     let mut lines: Vec<String> = vec!["#!/bin/sh".to_owned()];
@@ -175,9 +222,7 @@ pub fn generate_powershell_wrapper_with_version(
     plan: &WrapperPlan,
     generator_version: &str,
 ) -> Result<(String, String)> {
-    if let Some(key) = first_invalid_env_key(plan) {
-        return Err(invalid_env_key_error(key));
-    }
+    validate_wrapper_generation(instance, plan, generator_version, false)?;
     let binary = plan_executable(instance, plan);
     let mut lines: Vec<String> = vec![
         marker_line(instance, generator_version),
@@ -228,13 +273,11 @@ pub fn generate_cmd_wrapper_with_version(
     plan: &WrapperPlan,
     generator_version: &str,
 ) -> Result<(String, String)> {
-    if let Some(key) = first_invalid_env_key(plan) {
-        return Err(invalid_env_key_error(key));
-    }
+    validate_wrapper_generation(instance, plan, generator_version, true)?;
     let binary = plan_executable(instance, plan);
     let mut lines: Vec<String> = vec![
         "@echo off".to_owned(),
-        marker_line(instance, generator_version),
+        cmd_marker_line(instance, generator_version),
     ];
     lines.push("rem generated: do not edit manually; edits will be detected as drift".to_owned());
     for (key, value) in &plan.env_vars {
@@ -303,56 +346,54 @@ pub fn write_wrapper(path: &WrapperPath, content: &str) -> Result<String> {
     {
         ensure_wrapper_dir(parent)?;
     }
-    if target.exists() {
-        let meta = std::fs::symlink_metadata(target).map_err(|e| CoreError::Validation {
-            field: "wrapper.path".to_owned(),
-            reason: format!("cannot stat wrapper path {}: {e}", target.display()),
-        })?;
-        if meta.is_dir() {
-            return Err(CoreError::Validation {
-                field: "wrapper.path".to_owned(),
-                reason: format!("wrapper path {} is a directory", target.display()),
-            });
-        }
-        // Foreign-file refusal: only an owned wrapper (marker + parseable
-        // generated grammar) may be replaced.
-        match detect_wrapper_kind(target) {
-            WrapperKind::SuperaiOwned { .. } => {
-                superai_config::backup::backup(target).map_err(CoreError::Config)?;
-            }
-            WrapperKind::Missing => {}
-            WrapperKind::Foreign { reason } | WrapperKind::Opaque { reason } => {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
                 return Err(CoreError::ForeignOwnership {
                     path: target.to_path_buf(),
                     owner: format!(
-                        "existing launcher at {} is not superai-owned ({reason}); detach it \
-                         explicitly first",
+                        "existing launcher at {} is a symlink; detach it explicitly first",
                         target.display()
                     ),
                 });
             }
+            if meta.is_dir() {
+                return Err(CoreError::Validation {
+                    field: "wrapper.path".to_owned(),
+                    reason: format!("wrapper path {} is a directory", target.display()),
+                });
+            }
+            // Foreign-file refusal: only an owned wrapper may be replaced.
+            match detect_wrapper_kind(target) {
+                WrapperKind::SuperaiOwned { .. } | WrapperKind::Missing => {}
+                WrapperKind::Foreign { reason } | WrapperKind::Opaque { reason } => {
+                    return Err(CoreError::ForeignOwnership {
+                        path: target.to_path_buf(),
+                        owner: format!(
+                            "existing launcher at {} is not superai-owned ({reason}); detach it \
+                             explicitly first",
+                            target.display()
+                        ),
+                    });
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(CoreError::Validation {
+                field: "wrapper.path".to_owned(),
+                reason: format!("cannot stat wrapper path {}: {e}", target.display()),
+            });
         }
     }
-    // Writes go through the config crate's mutation boundary (snapshot,
-    // backup, conflict recheck, atomic replace, read-back verify).
-    superai_config::transaction::commit_file(
+    superai_config::transaction::commit_file_with_mode(
         "wrapper-install",
         target,
         content.as_bytes(),
         superai_config::document::DocumentKind::Opaque,
+        0o755,
     )
     .map_err(CoreError::Config)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perm = std::fs::Permissions::from_mode(0o755);
-        if let Err(e) = std::fs::set_permissions(target, perm) {
-            return Err(CoreError::Config(superai_config::ConfigError::Io {
-                path: target.to_path_buf(),
-                source: e,
-            }));
-        }
-    }
     let written = std::fs::read(target).map_err(|e| {
         CoreError::Config(superai_config::ConfigError::Io {
             path: target.to_path_buf(),
@@ -390,6 +431,9 @@ pub(crate) fn read_up_to(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
 /// Whether a wrapper is superai-owned: parseable against the generated
 /// grammar plus marker+digest (WRP-08; never a substring match).
 pub fn is_owned_wrapper(path: &Path, expected_digest: Option<&str>) -> bool {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
     let Ok(bytes) = read_up_to(path, MAX_WRAPPER_BYTES as u64 + 1) else {
         return false;
     };
@@ -418,10 +462,15 @@ pub(crate) fn owned_wrapper_from_content(
     if !marker.contains("superai wrapper") {
         return false;
     }
-    match (expected_digest, parsed.digest.as_deref()) {
-        (Some(expected), Some(actual)) => expected == actual,
-        (Some(_), None) => false,
-        (None, _) => true,
+    let Some(actual) = parsed.digest.as_deref() else {
+        return false;
+    };
+    if !embedded_digest_verifies(content, actual) {
+        return false;
+    }
+    match expected_digest {
+        Some(expected) => expected == actual,
+        None => true,
     }
 }
 
@@ -583,19 +632,16 @@ pub(crate) fn wrapper_kind_from_bytes(data: &[u8], total_len: u64) -> WrapperKin
 }
 
 fn detect_wrapper_kind_from_content(content: &str) -> WrapperKind {
-    if content.contains("superai wrapper") {
-        let digest = extract_digest(content);
-        let instance_id = extract_marker_field(content, "id=");
-        match digest {
-            Some(d) => WrapperKind::SuperaiOwned {
-                digest: d,
-                instance_id,
-            },
-            None => WrapperKind::Opaque {
-                reason: "superai marker without digest".to_owned(),
-            },
-        }
-    } else if looks_like_known_recipe(content) {
+    if let Some(parsed) = parse_wrapper_content(content)
+        && let Some(digest) = parsed.digest.as_deref()
+        && embedded_digest_verifies(content, digest)
+    {
+        return WrapperKind::SuperaiOwned {
+            digest: digest.to_owned(),
+            instance_id: parsed.marker.as_deref().and_then(marker_instance_id),
+        };
+    }
+    if looks_like_known_recipe(content) {
         WrapperKind::Foreign {
             reason: "matches known isolation recipe but no superai marker".to_owned(),
         }
@@ -646,113 +692,467 @@ fn is_opaque_shell(content: &str) -> bool {
     !content.starts_with("#!/bin/sh") && !content.starts_with("#!/usr/bin/env")
 }
 
-fn extract_marker_field(content: &str, key: &str) -> Option<String> {
-    let (_, after) = content.split_once(key)?;
-    let raw = after.split([' ', '\n', '"', '\'']).next()?;
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw.to_owned())
-    }
-}
-
 /// Parse a wrapper matching the generated grammar, bounded; `None`
 /// when the content does not match (opaque).
-#[expect(
-    clippy::excessive_nesting,
-    reason = "wrapper parsing branches are explicit"
-)]
 pub fn parse_wrapper_content(content: &str) -> Option<ParsedWrapper> {
     if content.len() > MAX_WRAPPER_BYTES {
         return None;
     }
-    let mut lines = content.lines();
-    let shebang = lines.next()?.to_owned();
-    if !shebang.starts_with("#!") {
+    if content.chars().any(|c| matches!(c, '\r' | '\0')) {
         return None;
     }
-    let mut marker: Option<String> = None;
-    let mut env_vars: Vec<(String, String)> = Vec::new();
-    let mut env_unset: Vec<String> = Vec::new();
-    let mut exec_target: Option<String> = None;
-    let mut exec_args: Vec<String> = Vec::new();
-    let mut forwards_args = false;
-    let mut digest: Option<String> = None;
+    let lines: Vec<&str> = content.lines().collect();
+    let first = lines.first()?;
+    if *first == "#!/bin/sh" {
+        parse_shell_wrapper(&lines)
+    } else if first.starts_with("# superai wrapper") {
+        parse_powershell_wrapper(&lines)
+    } else if *first == "@echo off" {
+        parse_cmd_wrapper(&lines)
+    } else {
+        None
+    }
+}
 
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("# generated") {
-            continue;
-        }
-        if trimmed.contains("superai wrapper") {
-            marker = Some(trimmed.to_owned());
-            digest = extract_digest(trimmed);
-            continue;
-        }
-        if trimmed.starts_with("set ") {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("unset ") {
-            let key = rest.trim();
-            if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                env_unset.push(key.to_owned());
-            } else {
-                return None;
-            }
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("export ") {
-            if let Some(eq) = rest.find('=')
-                && let Some(key_part) = rest.get(..eq)
-                && let Some(quoted) = rest.get(eq + 1..)
-            {
-                let key = key_part.trim().to_owned();
-                let value = unquote_shell(quoted.trim())?;
-                env_vars.push((key, value));
-            }
-            continue;
-        }
-        if trimmed.starts_with("exec") {
-            let args = shell_split_exec(trimmed)?;
-            // args[0] is "exec", args[1] is target
-            if let Some(target) = args.get(1) {
-                exec_target = Some(target.to_owned());
-            }
-            if args.len() > 2 {
-                for arg in args.iter().skip(2) {
-                    if arg == "\"$@\"" || arg == "$@" {
-                        forwards_args = true;
-                    } else {
-                        let unquoted = unquote_shell(arg).unwrap_or_else(|| arg.to_owned());
-                        // Skip the "$@" sentinel
-                        if unquoted == "$@" || unquoted == "\"$@\"" {
-                            forwards_args = true;
-                        } else {
-                            exec_args.push(unquoted);
-                        }
-                    }
-                }
-            }
-            // Check literal "$@" presence more directly
-            if trimmed.contains("\"$@\"") || trimmed.contains("$@") {
-                forwards_args = true;
-            }
-            continue;
-        }
-        // Any other non-empty non-comment line makes it opaque
-        if !trimmed.starts_with('#') && !trimmed.is_empty() {
+fn parse_marker_line(line: &str, prefix: &str) -> Option<String> {
+    let rest = line.strip_prefix(prefix)?;
+    let id_at = rest.find(" id=")?;
+    let instance = rest.get(..id_at)?;
+    let after_id = rest.get(id_at + 4..)?;
+    let harness_at = after_id.find(" harness=")?;
+    let id = after_id.get(..harness_at)?;
+    let after_harness = after_id.get(harness_at + 9..)?;
+    let generator_at = after_harness.find(" generator=")?;
+    let harness = after_harness.get(..generator_at)?;
+    let after_generator = after_harness.get(generator_at + 11..)?;
+    let digest_at = after_generator.find(" digest=")?;
+    let generator = after_generator.get(..digest_at)?;
+    let digest = after_generator.get(digest_at + 8..)?;
+    for value in [instance, id, harness, generator] {
+        if value.is_empty() || value.trim() != value {
             return None;
         }
     }
+    if digest.len() != 16 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(digest.to_owned())
+}
+
+fn marker_instance_id(marker: &str) -> Option<String> {
+    let id_at = marker.find(" id=")?;
+    let after = marker.get(id_at + 4..)?;
+    let end = after.find(" harness=")?;
+    let id = after.get(..end)?;
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_owned())
+    }
+}
+
+fn embedded_digest_verifies(content: &str, digest: &str) -> bool {
+    let needle = format!("digest={digest}");
+    let Some(pos) = content.find(&needle) else {
+        return false;
+    };
+    let mut reconstructed = String::with_capacity(content.len());
+    reconstructed.push_str(content.get(..pos).unwrap_or_default());
+    reconstructed.push_str("digest=PLACEHOLDER");
+    reconstructed.push_str(content.get(pos + needle.len()..).unwrap_or_default());
+    compute_digest(reconstructed.as_bytes()) == digest
+}
+
+fn parse_shell_token_at(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if chars.get(start) != Some(&'\'') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        let c = *chars.get(i)?;
+        if c == '\'' {
+            if chars.get(i + 1) == Some(&'\\')
+                && chars.get(i + 2) == Some(&'\'')
+                && chars.get(i + 3) == Some(&'\'')
+            {
+                out.push('\'');
+                i += 4;
+                continue;
+            }
+            return Some((out, i + 1));
+        }
+        out.push(c);
+        i += 1;
+    }
+    None
+}
+
+fn decode_shell_single_quoted(token: &str) -> Option<String> {
+    let chars: Vec<char> = token.chars().collect();
+    let (value, next) = parse_shell_token_at(&chars, 0)?;
+    if next != chars.len() {
+        return None;
+    }
+    Some(value)
+}
+
+fn parse_shell_exec_line(line: &str) -> Option<(Vec<String>, bool)> {
+    let rest = line.strip_prefix("exec ")?;
+    let chars: Vec<char> = rest.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars.get(i) == Some(&'"') {
+            let remaining: String = chars.get(i..)?.iter().collect();
+            if remaining != "\"$@\"" {
+                return None;
+            }
+            if tokens.is_empty() {
+                return None;
+            }
+            return Some((tokens, true));
+        }
+        let (token, next) = parse_shell_token_at(&chars, i)?;
+        tokens.push(token);
+        i = next;
+        if i == chars.len() {
+            break;
+        }
+        if chars.get(i) != Some(&' ') {
+            return None;
+        }
+        i += 1;
+        if i >= chars.len() {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_shell_wrapper(lines: &[&str]) -> Option<ParsedWrapper> {
+    let shebang = lines.first()?;
+    if *shebang != "#!/bin/sh" {
+        return None;
+    }
+    let marker = lines.get(1)?;
+    let digest = parse_marker_line(marker, "# superai wrapper instance=")?;
+    if lines.get(2).copied()
+        != Some("# generated: do not edit manually; edits will be detected as drift")
+    {
+        return None;
+    }
+    if lines.get(3).copied() != Some("set -eu") {
+        return None;
+    }
+    let mut env_vars: Vec<(String, String)> = Vec::new();
+    let mut env_unset: Vec<String> = Vec::new();
+    let mut idx = 4usize;
+    while let Some(line) = lines.get(idx) {
+        let Some(rest) = line.strip_prefix("export ") else {
+            break;
+        };
+        let eq = rest.find('=')?;
+        let key = rest.get(..eq)?;
+        if !env_key_is_identifier(key) {
+            return None;
+        }
+        let token = rest.get(eq + 1..)?;
+        let value = unquote_shell(token)?;
+        env_vars.push((key.to_owned(), value));
+        idx += 1;
+    }
+    while let Some(line) = lines.get(idx) {
+        let Some(key) = line.strip_prefix("unset ") else {
+            break;
+        };
+        if !env_key_is_identifier(key) {
+            return None;
+        }
+        env_unset.push(key.to_owned());
+        idx += 1;
+    }
+    if idx + 1 != lines.len() {
+        return None;
+    }
+    let exec_line = lines.get(idx)?;
+    let (tokens, forwards) = parse_shell_exec_line(exec_line)?;
+    if !forwards {
+        return None;
+    }
+    let mut token_iter = tokens.into_iter();
+    let exec_target = token_iter.next()?;
     Some(ParsedWrapper {
-        shebang,
-        marker,
+        shebang: (*shebang).to_owned(),
+        marker: Some((*marker).to_owned()),
         env_vars,
         env_unset,
-        exec_target,
-        exec_args,
-        forwards_args,
-        digest,
+        exec_target: Some(exec_target),
+        exec_args: token_iter.collect(),
+        forwards_args: true,
+        digest: Some(digest),
+    })
+}
+
+fn parse_ps_token_at(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if chars.get(start) != Some(&'\'') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        let c = *chars.get(i)?;
+        if c == '\'' {
+            if chars.get(i + 1) == Some(&'\'') {
+                out.push('\'');
+                i += 2;
+                continue;
+            }
+            return Some((out, i + 1));
+        }
+        out.push(c);
+        i += 1;
+    }
+    None
+}
+
+fn decode_ps_single_quoted(token: &str) -> Option<String> {
+    let chars: Vec<char> = token.chars().collect();
+    let (value, next) = parse_ps_token_at(&chars, 0)?;
+    if next != chars.len() {
+        return None;
+    }
+    Some(value)
+}
+
+fn parse_ps_invoke_line(line: &str) -> Option<(Vec<String>, bool)> {
+    let rest = line.strip_prefix("& ")?;
+    let chars: Vec<char> = rest.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars.get(i) == Some(&'@') {
+            let remaining: String = chars.get(i..)?.iter().collect();
+            if remaining != "@args" || tokens.is_empty() {
+                return None;
+            }
+            return Some((tokens, true));
+        }
+        let (token, next) = parse_ps_token_at(&chars, i)?;
+        tokens.push(token);
+        i = next;
+        if i == chars.len() {
+            break;
+        }
+        if chars.get(i) != Some(&' ') {
+            return None;
+        }
+        i += 1;
+        if i >= chars.len() {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_powershell_wrapper(lines: &[&str]) -> Option<ParsedWrapper> {
+    let marker = lines.first()?;
+    let digest = parse_marker_line(marker, "# superai wrapper instance=")?;
+    if lines.get(1).copied()
+        != Some("# generated: do not edit manually; edits will be detected as drift")
+    {
+        return None;
+    }
+    if lines.get(2).copied() != Some("Set-StrictMode -Version Latest") {
+        return None;
+    }
+    if lines.get(3).copied() != Some("$ErrorActionPreference = 'Stop'") {
+        return None;
+    }
+    let mut env_vars: Vec<(String, String)> = Vec::new();
+    let mut env_unset: Vec<String> = Vec::new();
+    let mut idx = 4usize;
+    while let Some(line) = lines.get(idx) {
+        let Some(rest) = line.strip_prefix("$env:") else {
+            break;
+        };
+        let (key, token) = rest.split_once(" = ")?;
+        if !env_key_is_identifier(key) {
+            return None;
+        }
+        let value = decode_ps_single_quoted(token)?;
+        env_vars.push((key.to_owned(), value));
+        idx += 1;
+    }
+    while let Some(line) = lines.get(idx) {
+        let Some(rest) = line.strip_prefix("Remove-Item Env:\\") else {
+            break;
+        };
+        let key = rest.strip_suffix(" -ErrorAction SilentlyContinue")?;
+        if !env_key_is_identifier(key) {
+            return None;
+        }
+        env_unset.push(key.to_owned());
+        idx += 1;
+    }
+    if idx + 2 != lines.len() {
+        return None;
+    }
+    let invoke_line = lines.get(idx)?;
+    let (tokens, forwards) = parse_ps_invoke_line(invoke_line)?;
+    if !forwards || lines.get(idx + 1).copied() != Some("exit $LASTEXITCODE") {
+        return None;
+    }
+    let mut token_iter = tokens.into_iter();
+    let exec_target = token_iter.next()?;
+    Some(ParsedWrapper {
+        shebang: (*marker).to_owned(),
+        marker: Some((*marker).to_owned()),
+        env_vars,
+        env_unset,
+        exec_target: Some(exec_target),
+        exec_args: token_iter.collect(),
+        forwards_args: true,
+        digest: Some(digest),
+    })
+}
+
+fn decode_cmd_inner(raw: &str) -> Option<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = *chars.get(i)?;
+        if c == '"' {
+            if chars.get(i + 1) != Some(&'"') {
+                return None;
+            }
+            out.push('"');
+            i += 2;
+        } else if c == '%' {
+            if chars.get(i + 1) != Some(&'%') {
+                return None;
+            }
+            out.push('%');
+            i += 2;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn parse_cmd_token_at(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if chars.get(start) != Some(&'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        let c = *chars.get(i)?;
+        if c == '"' {
+            if chars.get(i + 1) == Some(&'"') {
+                out.push('"');
+                i += 2;
+                continue;
+            }
+            return Some((out, i + 1));
+        }
+        if c == '%' {
+            if chars.get(i + 1) != Some(&'%') {
+                return None;
+            }
+            out.push('%');
+            i += 2;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    None
+}
+
+fn parse_cmd_run_line(line: &str) -> Option<(Vec<String>, bool)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars.get(i) == Some(&'%') {
+            let remaining: String = chars.get(i..)?.iter().collect();
+            if remaining != "%*" || tokens.is_empty() {
+                return None;
+            }
+            return Some((tokens, true));
+        }
+        let (token, next) = parse_cmd_token_at(&chars, i)?;
+        tokens.push(token);
+        i = next;
+        if i == chars.len() {
+            break;
+        }
+        if chars.get(i) != Some(&' ') {
+            return None;
+        }
+        i += 1;
+        if i >= chars.len() {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_cmd_wrapper(lines: &[&str]) -> Option<ParsedWrapper> {
+    if lines.first().copied() != Some("@echo off") {
+        return None;
+    }
+    let marker = lines.get(1)?;
+    let digest = parse_marker_line(marker, "rem superai wrapper instance=")?;
+    if lines.get(2).copied()
+        != Some("rem generated: do not edit manually; edits will be detected as drift")
+    {
+        return None;
+    }
+    let mut env_vars: Vec<(String, String)> = Vec::new();
+    let mut env_unset: Vec<String> = Vec::new();
+    let mut idx = 3usize;
+    while let Some(line) = lines.get(idx) {
+        let Some(inner) = line.strip_prefix("set \"") else {
+            break;
+        };
+        let inner = inner.strip_suffix('"')?;
+        let eq = inner.find('=')?;
+        let key = inner.get(..eq)?;
+        if !env_key_is_identifier(key) {
+            return None;
+        }
+        let value = decode_cmd_inner(inner.get(eq + 1..)?)?;
+        if value.is_empty() {
+            env_unset.push(key.to_owned());
+        } else {
+            env_vars.push((key.to_owned(), value));
+        }
+        idx += 1;
+    }
+    if idx + 1 != lines.len() {
+        return None;
+    }
+    let run_line = lines.get(idx)?;
+    let (tokens, forwards) = parse_cmd_run_line(run_line)?;
+    if !forwards {
+        return None;
+    }
+    let mut token_iter = tokens.into_iter();
+    let exec_target = token_iter.next()?;
+    Some(ParsedWrapper {
+        shebang: "@echo off".to_owned(),
+        marker: Some((*marker).to_owned()),
+        env_vars,
+        env_unset,
+        exec_target: Some(exec_target),
+        exec_args: token_iter.collect(),
+        forwards_args: true,
+        digest: Some(digest),
     })
 }
 
@@ -761,82 +1161,21 @@ fn unquote_shell(s: &str) -> Option<String> {
     if t.is_empty() {
         return Some(String::new());
     }
-    if let Some(inner) = t.strip_prefix('\'') {
-        // Our generator escapes ' as '\''; undo that.
-        let end = inner.rfind('\'')?;
-        let body = inner.get(..end)?;
-        return Some(body.replace("'\\''", "'"));
+    if t == "\"$@\"" || t == "$@" {
+        return Some("$@".to_owned());
     }
-    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
-        || (t.starts_with('"') && t.contains("\"$@\""))
-    {
-        return Some(t.to_owned());
+    if t.starts_with('\'') {
+        return decode_shell_single_quoted(t);
     }
-    Some(t.to_owned())
-}
-
-#[expect(
-    clippy::excessive_nesting,
-    reason = "shell split branches are explicit"
-)]
-fn shell_split_exec(line: &str) -> Option<Vec<String>> {
-    // Minimal splitter for `exec 'bin' 'arg1' "$@"` shapes, single quotes
-    // only; anything richer is opaque by design.
-    let mut out: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let chars: Vec<char> = line.chars().collect();
-    let mut i: usize = 0;
-    while i < chars.len() {
-        let Some(c) = chars.get(i).copied() else {
-            break;
-        };
-        if in_single {
-            if c == '\'' {
-                // Check for escaped '' pattern: '\''
-                if i + 3 < chars.len()
-                    && chars.get(i + 1).copied() == Some('\\')
-                    && chars.get(i + 2).copied() == Some('\'')
-                    && chars.get(i + 3).copied() == Some('\'')
-                {
-                    current.push('\'');
-                    i += 4;
-                    continue;
-                }
-                in_single = false;
-                current.push(c);
-            } else {
-                current.push(c);
-            }
-        } else if in_double {
-            current.push(c);
-            if c == '"' {
-                in_double = false;
-            }
-        } else if c == '\'' {
-            in_single = true;
-            current.push(c);
-        } else if c == '"' {
-            in_double = true;
-            current.push(c);
-        } else if c == ' ' || c == '\t' {
-            if !current.is_empty() {
-                out.push(current.clone());
-                current.clear();
-            }
-        } else {
-            current.push(c);
-        }
-        i = i.saturating_add(1);
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    if out.first().map(String::as_str) != Some("exec") {
+    if t.starts_with('"') {
         return None;
     }
-    Some(out)
+    if t.chars()
+        .any(|c| matches!(c, ' ' | '\t' | ';' | '&' | '|' | '$' | '`' | '\'' | '"'))
+    {
+        return None;
+    }
+    Some(t.to_owned())
 }
 
 /// Case-insensitive wrapper path/command collisions against a registry:
@@ -951,7 +1290,7 @@ pub fn resolve_wrapper_destination(
             reason: format!("invalid wrapper path {}: {e}", candidate.display()),
         })?;
 
-    if candidate.exists() {
+    if std::fs::symlink_metadata(&candidate).is_ok() {
         match detect_wrapper_kind(&candidate) {
             WrapperKind::SuperaiOwned { .. } | WrapperKind::Missing => {}
             WrapperKind::Foreign { reason } | WrapperKind::Opaque { reason } => {
@@ -1078,14 +1417,9 @@ pub fn verify_wrapper(path: &Path, instance: &Instance, plan: &WrapperPlan) -> R
     // instance-pinned binary, or the harness default; WRP-01 precedence).
     let expected_binary = plan_executable(instance, plan);
     if let Some(actual_target) = parsed.exec_target.as_deref() {
-        // Targets are quoted in file; unquote for comparison
-        let actual_unquoted = unquote_shell(actual_target)
-            .unwrap_or_else(|| actual_target.to_owned())
-            .trim_matches('\'')
-            .to_owned();
-        if actual_unquoted != expected_binary {
+        if actual_target != expected_binary {
             // Allow absolute path that ends with binary name (e.g. /usr/local/bin/claude)
-            if !actual_unquoted.ends_with(&expected_binary) {
+            if !actual_target.ends_with(&expected_binary) {
                 return Err(CoreError::Verification {
                     path: path.to_path_buf(),
                     kind: "exec".to_owned(),
@@ -1582,7 +1916,7 @@ mod tests {
     }
 
     /// Values embed with per-dialect escaping: POSIX single quotes,
-    /// PowerShell quote doubling, cmd `"`/`%` doubling in `set "VAR=..."`.
+    /// PowerShell quote doubling, cmd percent doubling; cmd refuses `"`.
     #[test]
     fn env_values_are_escaped_per_dialect() {
         let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str("wrapper-values"));
@@ -1603,11 +1937,16 @@ mod tests {
             "powershell line must double the quote: {ps}"
         );
 
-        let (cmd, _) = generate_cmd_wrapper(&inst, &plan).unwrap();
-        let expected_inner = tricky.replace('"', "\"\"").replace('%', "%%");
+        let err = generate_cmd_wrapper(&inst, &plan).unwrap_err();
+        assert!(err.to_string().contains("double quote"), "{err}");
+        let mut pct_plan = WrapperPlan::new("test");
+        pct_plan
+            .env_vars
+            .push(("NOTE".to_owned(), "100% done".to_owned()));
+        let (cmd, _) = generate_cmd_wrapper(&inst, &pct_plan).unwrap();
         assert!(
-            cmd.contains(&format!("set \"NOTE={expected_inner}\"")),
-            "cmd line must double quotes and percent: {cmd}"
+            cmd.contains("set \"NOTE=100%% done\""),
+            "cmd percent escaped: {cmd}"
         );
     }
 
@@ -1681,28 +2020,225 @@ mod tests {
         );
     }
 
-    /// A cmd env value carrying `"` and `%` must be escaped inside
-    /// `set "VAR=..."`; raw bytes would chain arbitrary commands.
+    /// A cmd env value carrying a double quote is refused: cmd.exe does
+    /// not escape it inside `set "VAR=..."`, so it would chain commands.
     #[test]
-    fn cmd_wrapper_escapes_env_values() {
+    fn cmd_wrapper_rejects_quotes_and_escapes_percent() {
         let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-work"));
         let hostile = "a\" & del /q C:\\ & rem 100%";
         let mut plan = WrapperPlan::new("test");
         plan.env_vars
             .push(("CLAUDE_CONFIG_DIR".to_owned(), hostile.to_owned()));
-        let (cmd, _) = generate_cmd_wrapper(&inst, &plan).unwrap();
+        let err = generate_cmd_wrapper(&inst, &plan).unwrap_err();
+        assert!(err.to_string().contains("double quote"), "{err}");
+        let mut pct_plan = WrapperPlan::new("test");
+        pct_plan
+            .env_vars
+            .push(("CLAUDE_CONFIG_DIR".to_owned(), "100% done".to_owned()));
+        let (cmd, _) = generate_cmd_wrapper(&inst, &pct_plan).unwrap();
         assert!(
-            cmd.contains("set \"CLAUDE_CONFIG_DIR=a\"\" & del /q C:\\ & rem 100%%\""),
-            "value must be escaped in place: {cmd}"
-        );
-        assert!(
-            !cmd.contains(hostile),
-            "the raw value must never appear verbatim: {cmd}"
+            cmd.contains("set \"CLAUDE_CONFIG_DIR=100%% done\""),
+            "percent must be escaped in place: {cmd}"
         );
     }
 
-    /// WRP-08 defense in depth: `write_wrapper` REFUSES a foreign file instead
-    /// of backing it up and overwriting.
+    #[test]
+    fn cmd_wrapper_uses_rem_marker_and_rejects_injection_chars() {
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-work"));
+        let mut plan = WrapperPlan::new("test");
+        plan.env_vars.push(("NOTE".to_owned(), "ok".to_owned()));
+        let (cmd, _) = generate_cmd_wrapper(&inst, &plan).unwrap();
+        let mut lines = cmd.lines();
+        assert_eq!(lines.next(), Some("@echo off"));
+        let second = lines.next().unwrap_or_default();
+        assert!(
+            second.starts_with("rem superai wrapper"),
+            "cmd marker line must be a rem comment: {second}"
+        );
+        for bad in ["a\nb", "a\rb", "a\0b", "a\"b"] {
+            let mut bad_plan = WrapperPlan::new("test");
+            bad_plan.env_vars.push(("NOTE".to_owned(), bad.to_owned()));
+            assert!(
+                generate_cmd_wrapper(&inst, &bad_plan).is_err(),
+                "cmd env value {bad:?} must be refused"
+            );
+            let mut bad_args = WrapperPlan::new("test");
+            bad_args.args.push(bad.to_owned());
+            assert!(
+                generate_cmd_wrapper(&inst, &bad_args).is_err(),
+                "cmd arg {bad:?} must be refused"
+            );
+            assert!(
+                generate_cmd_wrapper_with_version(&inst, &plan, bad).is_err(),
+                "cmd generator version {bad:?} must be refused"
+            );
+        }
+        for bad in ["a\nb", "a\rb", "a\0b"] {
+            let mut bad_plan = WrapperPlan::new("test");
+            bad_plan.env_vars.push(("NOTE".to_owned(), bad.to_owned()));
+            assert!(generate_shell_wrapper(&inst, &bad_plan).is_err(), "{bad:?}");
+            assert!(
+                generate_powershell_wrapper(&inst, &bad_plan).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                generate_shell_wrapper_with_version(&inst, &plan, bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        let mut bad_exe = plan.clone();
+        bad_exe.executable = Some("bad\nname".to_owned());
+        drop(generate_shell_wrapper(&inst, &bad_exe).unwrap_err());
+        let mut quote_exe = plan.clone();
+        quote_exe.executable = Some("bad\"name".to_owned());
+        drop(generate_cmd_wrapper(&inst, &quote_exe).unwrap_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_wrapper_refuses_dangling_symlink() {
+        let dir = crate::test_util::temp_dir_unique("wrapper-dangling");
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing-target");
+        let target = dir.join("work");
+        std::os::unix::fs::symlink(&missing, &target).unwrap();
+        let wrapper_path = WrapperPath::new(&target.to_string_lossy()).unwrap();
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-work"));
+        let mut plan = WrapperPlan::new("test");
+        plan.env_vars
+            .push(("CLAUDE_CONFIG_DIR".to_owned(), inst.config_root.to_string()));
+        let (content, _) = generate_shell_wrapper(&inst, &plan).unwrap();
+        let err = write_wrapper(&wrapper_path, &content).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::ForeignOwnership { path, .. } if *path == target),
+            "{err:?}"
+        );
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert!(meta.file_type().is_symlink(), "link must stay in place");
+        assert_eq!(std::fs::read_link(&target).unwrap(), missing);
+        assert!(!missing.exists(), "dangling target must not be created");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn write_wrapper_refuses_forged_marker_and_tampered_digest() {
+        let dir = crate::test_util::temp_dir_unique("wrapper-forged-marker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-work"));
+        let mut plan = WrapperPlan::new("test");
+        plan.env_vars
+            .push(("CLAUDE_CONFIG_DIR".to_owned(), inst.config_root.to_string()));
+        let (content, digest) = generate_shell_wrapper(&inst, &plan).unwrap();
+
+        let forged = dir.join("forged");
+        let forged_text = "#!/bin/sh\n# superai wrapper digest=deadbeef\nexec evil \"$@\"\n";
+        std::fs::write(&forged, forged_text).unwrap();
+        let forged_path = WrapperPath::new(&forged.to_string_lossy()).unwrap();
+        let err = write_wrapper(&forged_path, &content).unwrap_err();
+        assert!(
+            matches!(err, CoreError::ForeignOwnership { .. }),
+            "forged marker must be refused: {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&forged).unwrap(), forged_text);
+
+        let tampered_text = content.replacen("'claude'", "'eviltool'", 1);
+        assert_ne!(tampered_text, content);
+        let tampered = dir.join("tampered");
+        std::fs::write(&tampered, &tampered_text).unwrap();
+        assert!(!is_owned_wrapper(&tampered, Some(&digest)));
+        assert!(!is_owned_wrapper(&tampered, None));
+        match detect_wrapper_kind(&tampered) {
+            WrapperKind::SuperaiOwned { .. } => panic!("tampered wrapper must not be owned"),
+            WrapperKind::Foreign { .. } | WrapperKind::Opaque { .. } | WrapperKind::Missing => {}
+        }
+        let tampered_path = WrapperPath::new(&tampered.to_string_lossy()).unwrap();
+        let err = write_wrapper(&tampered_path, &content).unwrap_err();
+        assert!(
+            matches!(err, CoreError::ForeignOwnership { .. }),
+            "tampered wrapper must be refused: {err:?}"
+        );
+        assert!(!remove_owned_wrapper_verified(&tampered, Some(&digest)).unwrap());
+        assert_eq!(std::fs::read_to_string(&tampered).unwrap(), tampered_text);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn parse_wrapper_content_rejects_injected_lines() {
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-work"));
+        let mut plan = WrapperPlan::new("test");
+        plan.env_vars.push(("A".to_owned(), "x".to_owned()));
+        let (content, _) = generate_shell_wrapper(&inst, &plan).unwrap();
+        assert!(parse_wrapper_content(&content).is_some());
+        assert!(
+            parse_wrapper_content(&content.replace("set -eu", "set -eu; id")).is_none(),
+            "set -eu; id must be refused"
+        );
+        assert!(
+            parse_wrapper_content(&content.replacen(
+                "export A='x'",
+                "export A='x'; id; echo 'y'",
+                1
+            ))
+            .is_none(),
+            "export injection must be refused"
+        );
+        assert!(
+            parse_wrapper_content(&content.replacen("export A='x'", "export A", 1)).is_none(),
+            "export without a value must be refused"
+        );
+        assert_eq!(unquote_shell("'x'"), Some("x".to_owned()));
+        assert!(unquote_shell("'x'; id; echo 'y'").is_none());
+        assert!(unquote_shell("'x'; id").is_none());
+    }
+
+    #[test]
+    fn ps1_and_cmd_wrappers_round_trip_ownership() {
+        let dir = crate::test_util::temp_dir_unique("wrapper-ps-cmd-owned");
+        std::fs::create_dir_all(&dir).unwrap();
+        let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-work"));
+        let mut plan = WrapperPlan::new("test");
+        plan.env_vars
+            .push(("CLAUDE_CONFIG_DIR".to_owned(), inst.config_root.to_string()));
+        plan.env_unset.push("ANTHROPIC_API_KEY".to_owned());
+        plan.args.push("--settings".to_owned());
+
+        let (ps1, ps_digest) = generate_powershell_wrapper(&inst, &plan).unwrap();
+        let parsed_ps = parse_wrapper_content(&ps1).expect("ps1 grammar parses");
+        assert_eq!(parsed_ps.digest.as_deref(), Some(ps_digest.as_str()));
+        assert_eq!(parsed_ps.exec_target.as_deref(), Some("claude"));
+        assert_eq!(parsed_ps.exec_args, ["--settings"]);
+        assert!(parsed_ps.forwards_args);
+        assert_eq!(parsed_ps.env_unset, ["ANTHROPIC_API_KEY"]);
+        let ps_path = dir.join("work.ps1");
+        std::fs::write(&ps_path, &ps1).unwrap();
+        assert!(is_owned_wrapper(&ps_path, Some(&ps_digest)));
+        match detect_wrapper_kind(&ps_path) {
+            WrapperKind::SuperaiOwned { digest, .. } => assert_eq!(digest, ps_digest),
+            other => panic!("ps1 must detect owned, got {other:?}"),
+        }
+
+        let (cmd, cmd_digest) = generate_cmd_wrapper(&inst, &plan).unwrap();
+        let parsed_cmd = parse_wrapper_content(&cmd).expect("cmd grammar parses");
+        assert_eq!(parsed_cmd.digest.as_deref(), Some(cmd_digest.as_str()));
+        assert_eq!(parsed_cmd.exec_target.as_deref(), Some("claude"));
+        assert_eq!(parsed_cmd.exec_args, ["--settings"]);
+        assert!(parsed_cmd.forwards_args);
+        assert_eq!(parsed_cmd.env_unset, ["ANTHROPIC_API_KEY"]);
+        let cmd_path = dir.join("work.cmd");
+        std::fs::write(&cmd_path, &cmd).unwrap();
+        assert!(is_owned_wrapper(&cmd_path, Some(&cmd_digest)));
+        match detect_wrapper_kind(&cmd_path) {
+            WrapperKind::SuperaiOwned { digest, .. } => assert_eq!(digest, cmd_digest),
+            other => panic!("cmd must detect owned, got {other:?}"),
+        }
+        assert!(remove_owned_wrapper_verified(&ps_path, Some(&ps_digest)).unwrap());
+        assert!(!ps_path.exists());
+        assert!(remove_owned_wrapper_verified(&cmd_path, Some(&cmd_digest)).unwrap());
+        assert!(!cmd_path.exists());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// WRP-08 defense in depth: `write_wrapper` REFUSES a foreign file instead    /// of backing it up and overwriting.
     #[test]
     fn write_wrapper_refuses_foreign_file() {
         let tmp_root = crate::test_util::tmp_abs_str(".claude-work");

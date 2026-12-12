@@ -294,7 +294,19 @@ fn validate_jsonc(text: &str) -> Vec<Diagnostic> {
 fn validate_toml(text: &str) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     if let Err(err) = text.parse::<DocumentMut>() {
-        diags.push(Diagnostic::new(1, 1, err.to_string()));
+        let (line, col) = err.span().map_or((1, 1), |span| {
+            offset_to_line_col(text.as_bytes(), span.start)
+        });
+        let category = if err.message().contains("duplicate") {
+            "duplicate key"
+        } else {
+            "invalid toml syntax"
+        };
+        diags.push(Diagnostic::new(
+            line,
+            col,
+            format!("invalid toml at {line}:{col}: {category}"),
+        ));
     }
     diags
 }
@@ -302,7 +314,14 @@ fn validate_toml(text: &str) -> Vec<Diagnostic> {
 fn validate_yaml(text: &str) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     if let Err(err) = crate::yaml::parse_strict_raw(text) {
-        diags.push(Diagnostic::new(1, 1, err.to_string()));
+        let (line, col) = err
+            .location()
+            .map_or((1, 1), |loc| (loc.line(), loc.column()));
+        diags.push(Diagnostic::new(
+            line,
+            col,
+            format!("invalid yaml at {line}:{col}: invalid yaml syntax"),
+        ));
     }
     diags
 }
@@ -524,7 +543,6 @@ pub fn lexical_diff(old: &[u8], new: &[u8]) -> String {
 
     let mut old_lines = old_str.lines();
     let mut new_lines = new_str.lines();
-    let mut lower_scratch = String::new();
 
     let mut out = String::new();
     out.push_str("--- old\n");
@@ -535,25 +553,25 @@ pub fn lexical_diff(old: &[u8], new: &[u8]) -> String {
             (None, None) => break,
             (Some(a), Some(b)) if a == b => {
                 out.push(' ');
-                out.push_str(a);
+                out.push_str(&redact_line_for_preview(a));
                 out.push('\n');
             }
             (Some(a), Some(b)) => {
                 out.push_str("- ");
-                out.push_str(&redact_line_for_preview(a, &mut lower_scratch));
+                out.push_str(&redact_line_for_preview(a));
                 out.push('\n');
                 out.push_str("+ ");
-                out.push_str(&redact_line_for_preview(b, &mut lower_scratch));
+                out.push_str(&redact_line_for_preview(b));
                 out.push('\n');
             }
             (Some(a), None) => {
                 out.push_str("- ");
-                out.push_str(&redact_line_for_preview(a, &mut lower_scratch));
+                out.push_str(&redact_line_for_preview(a));
                 out.push('\n');
             }
             (None, Some(b)) => {
                 out.push_str("+ ");
-                out.push_str(&redact_line_for_preview(b, &mut lower_scratch));
+                out.push_str(&redact_line_for_preview(b));
                 out.push('\n');
             }
         }
@@ -566,23 +584,26 @@ pub fn lexical_diff(old: &[u8], new: &[u8]) -> String {
     out
 }
 
-fn redact_line_for_preview(line: &str, lower: &mut String) -> String {
+/// Redacted one-line preview: secret values never survive. The cut is at
+/// the first unquoted delimiter, so an earlier token-prefixed value is masked too.
+pub fn redact_line_for_preview(line: &str) -> String {
     let code = strip_line_comment(line);
-    lower.clear();
+    let mut lower = String::with_capacity(code.len());
     lower.push_str(code);
     lower.make_ascii_lowercase();
-    if !contains_secret_marker(lower) {
+    if !contains_secret_marker(&lower) {
         return line.to_owned();
     }
-    if let Some(pos) = line.find(':') {
-        let key = line.get(0..pos.saturating_add(1)).unwrap_or_default();
-        return format!("{key} [REDACTED]");
+    let delim = first_unquoted_delimiter(&lower);
+    let Some(pos) = delim else {
+        return "[REDACTED]".to_owned();
+    };
+    let key = line.get(0..pos.saturating_add(1)).unwrap_or_default();
+    if line.as_bytes().get(pos).copied() == Some(b':') {
+        format!("{key} [REDACTED]")
+    } else {
+        format!("{key}[REDACTED]")
     }
-    if let Some(pos) = line.find('=') {
-        let key = line.get(0..pos.saturating_add(1)).unwrap_or_default();
-        return format!("{key}[REDACTED]");
-    }
-    "[REDACTED]".to_owned()
 }
 
 fn semantic_diff(old: &[u8], new: &[u8], kind: DocumentKind) -> Vec<SemanticOp> {
@@ -768,7 +789,7 @@ fn parse_env_map(text: &str) -> BTreeMap<String, String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let without_export = if trimmed.starts_with("export ") {
+        let without_export = if trimmed.starts_with("export ") || trimmed.starts_with("export\t") {
             trimmed.get(7..).unwrap_or_default().trim()
         } else {
             trimmed
@@ -1004,7 +1025,8 @@ fn redaction_span_for_line(line: &str, lower: &str, line_offset: usize) -> Optio
     if !contains_secret_marker(lower) {
         return None;
     }
-    let Some(pos) = line.find(':').or_else(|| line.find('=')) else {
+    let delim = first_unquoted_delimiter(lower);
+    let Some(pos) = delim else {
         return Some(RedactionSpan {
             start: line_offset,
             end: line_offset.saturating_add(line.len()),
@@ -1027,29 +1049,34 @@ fn redaction_span_for_line(line: &str, lower: &str, line_offset: usize) -> Optio
     })
 }
 
-/// Whether `lower` carries an `sk-` token prefix at a non-alphanumeric boundary
-/// (so words like `ask-first` or `task-1` do not trigger false positives).
-fn has_sk_prefix(lower: &str) -> bool {
+/// Whether lower carries a known secret-token prefix at a non-alphanumeric
+/// boundary, so words like ask-first or task-1 do not trigger false positives.
+fn has_secret_token_prefix(lower: &str) -> bool {
+    const PREFIXES: [&str; 5] = ["sk-", "sk_live_", "sk_test_", "ghp_", "github_pat_"];
     let bytes = lower.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = lower.get(from..).and_then(|rest| rest.find("sk-")) {
-        let start = from + rel;
-        let boundary_ok = start == 0
-            || bytes
-                .get(start.saturating_sub(1))
-                .is_some_and(|b| !b.is_ascii_alphanumeric());
-        let after = start + 3;
-        let has_payload = bytes.get(after).is_some_and(u8::is_ascii_alphanumeric);
-        if boundary_ok && has_payload {
-            return true;
+    for prefix in PREFIXES {
+        let mut from = 0;
+        while let Some(rel) = lower.get(from..).and_then(|rest| rest.find(prefix)) {
+            let start = from + rel;
+            let boundary_ok = start == 0
+                || bytes
+                    .get(start.saturating_sub(1))
+                    .is_some_and(|b| !b.is_ascii_alphanumeric());
+            let after = start + prefix.len();
+            let has_payload = bytes
+                .get(after)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if boundary_ok && has_payload {
+                return true;
+            }
+            from = after;
         }
-        from = after;
     }
     false
 }
 
-/// Whether the key carries an `auth` fragment: an `auth` not followed
-/// by `o`, or an `authorization` or `oauth` substring, in any case.
+/// Whether the key carries an auth fragment: an auth not followed
+/// by o, or an authorization or oauth substring, in any case.
 fn has_auth_fragment(key: &str) -> bool {
     let bytes = key.as_bytes();
     let contains = |fragment: &[u8]| {
@@ -1083,65 +1110,153 @@ fn is_secret_key_name(key_lower: &str) -> bool {
             .any(|word| word == "key")
 }
 
-fn next_quoted_key(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
-    let mut i = start;
-    while let Some(&b) = bytes.get(i) {
-        if b != b'"' {
-            i += 1;
+/// The delimiter right after optional whitespace at from, when present.
+fn delimiter_after(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b':' | b'=') => Some(i),
+        _ => None,
+    }
+}
+
+/// A quoted token at start: content start/end plus the index past its close.
+fn quoted_token(bytes: &[u8], start: usize, quote: u8) -> Option<(usize, usize, usize)> {
+    let content_start = start + 1;
+    let mut j = content_start;
+    while let Some(&inner) = bytes.get(j) {
+        if quote == b'"' && inner == b'\\' {
+            j += 2;
             continue;
         }
-        let content_start = i + 1;
-        let mut j = content_start;
-        while let Some(&inner) = bytes.get(j) {
-            if inner == b'\\' {
+        if inner == quote {
+            if quote == b'\'' && bytes.get(j + 1) == Some(&b'\'') {
                 j += 2;
                 continue;
             }
-            if inner == b'"' {
-                break;
-            }
-            j += 1;
+            return Some((content_start, j, j + 1));
         }
-        let mut after = j + 1;
-        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
-            after += 1;
-        }
-        if matches!(bytes.get(after), Some(b':' | b'=')) {
-            return Some((content_start, j, after + 1));
-        }
-        i = j + 1;
+        j += 1;
     }
     None
 }
 
-fn has_secret_key(code_lower: &str) -> bool {
-    let bytes = code_lower.as_bytes();
-    let mut pos = 0;
-    while let Some((start, end, next)) = next_quoted_key(bytes, pos) {
-        if let Some(key) = code_lower.get(start..end)
-            && is_secret_key_name(key)
-        {
-            return true;
+/// The first colon or equals outside any quoted string.
+fn first_unquoted_delimiter(code: &str) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
         }
-        pos = next;
+        if in_double {
+            escaped = b == b'\\';
+            in_double = b != b'"';
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            in_single = b != b'\'';
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b':' | b'=' => return Some(i),
+            _ => {}
+        }
+        i += 1;
     }
-    let trimmed = code_lower.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return false;
+    None
+}
+
+/// End of the bare key token starting at `from`.
+fn bare_token_end(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(&c) = bytes.get(i) {
+        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.') {
+            break;
+        }
+        i += 1;
     }
-    if let Some(sep) = trimmed.find([':', '='])
-        && let Some(lhs) = trimmed.get(..sep)
+    i
+}
+
+/// Delimiters of every secret key on the line: double-quoted, single-quoted,
+/// and bare keys, at top level and inside inline tables or flow mappings.
+fn secret_key_delimiters(code_lower: &str) -> Vec<usize> {
+    let bytes = code_lower.as_bytes();
+    let mut delims = Vec::new();
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' || b == b'\'' {
+            let Some((content_start, content_end, after)) = quoted_token(bytes, i, b) else {
+                break;
+            };
+            if let Some(delim) = delimiter_after(bytes, after)
+                && let Some(key) = code_lower.get(content_start..content_end)
+                && is_secret_key_name(key)
+            {
+                delims.push(delim);
+            }
+            i = after;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            i = bare_token_end(bytes, i);
+            if let Some(delim) = delimiter_after(bytes, i)
+                && let Some(key) = code_lower.get(start..i)
+                && is_secret_key_name(key)
+            {
+                delims.push(delim);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    // Multi-word top-level keys keep the old left-hand-side check.
+    if let Some(pos) = first_unquoted_delimiter(code_lower)
+        && !delims.contains(&pos)
     {
-        let key = lhs.strip_prefix("export ").unwrap_or(lhs);
-        return is_secret_key_name(key);
+        let lhs_full = code_lower.get(..pos).unwrap_or_default();
+        let lhs_trimmed = lhs_full.trim_start();
+        if !lhs_trimmed.starts_with('{') && !lhs_trimmed.starts_with('[') {
+            let lhs = lhs_trimmed.trim();
+            let lhs = lhs
+                .strip_prefix("export ")
+                .or_else(|| lhs.strip_prefix("export\t"))
+                .unwrap_or(lhs)
+                .trim()
+                .trim_start_matches('-')
+                .trim();
+            if is_secret_key_name(lhs) {
+                delims.insert(0, pos);
+            }
+        }
     }
-    false
+    delims
+}
+
+fn has_secret_key(code_lower: &str) -> bool {
+    !secret_key_delimiters(code_lower).is_empty()
 }
 
 /// Secret markers shared by preview redaction, span detection, and exposure warnings.
 fn contains_secret_marker(code_lower: &str) -> bool {
     has_secret_key(code_lower)
-        || has_sk_prefix(code_lower)
+        || has_secret_token_prefix(code_lower)
         || code_lower
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|word| word == "bearer")
@@ -1261,11 +1376,12 @@ pub fn create_file_with_injector(
     }
     let outcome = tx.execute()?;
     if !outcome.success {
-        // Remove only paths this operation created, only while empty, deepest
-        // first; the target did not exist at entry, so anything there is ours.
-        if path.exists()
-            && let Err(e) = std::fs::remove_file(path)
-        {
+        // Remove the target only when it is the regular file this operation
+        // created (digest match); a concurrent creation is foreign.
+        let ours = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            && std::fs::read(path)
+                .is_ok_and(|bytes| compute_digest(&bytes) == compute_digest(new_content));
+        if ours && let Err(e) = std::fs::remove_file(path) {
             crate::atomic::warn_io("creation rollback", path, &e);
         }
         for dir in owned_ancestors.iter().rev() {
@@ -2561,6 +2677,182 @@ mod tests {
     }
 
     #[test]
+    fn lexical_diff_redacts_unchanged_context_lines() {
+        let old = "\"api_key\": \"sk-secret-unchanged\"\n\"model\": \"opus\"\n";
+        let new = "\"api_key\": \"sk-secret-unchanged\"\n\"model\": \"sonnet\"\n";
+        let out = lexical_diff(old.as_bytes(), new.as_bytes());
+        assert!(
+            !out.contains("sk-secret-unchanged"),
+            "unchanged secret line leaked: {out}"
+        );
+        assert!(out.contains("[REDACTED]"), "{out}");
+    }
+
+    #[test]
+    fn preview_delimiter_inside_value_does_not_leak_the_prefix() {
+        for (line, secret) in [
+            ("api_key = \"prefix123:suffix456\"", "prefix123"),
+            ("token=abc123:rest", "abc123"),
+        ] {
+            let preview = redact_line_for_preview(line);
+            assert!(!preview.contains(secret), "leaked {secret}: {preview}");
+            assert!(preview.contains("[REDACTED]"), "{preview}");
+            let spans = find_redaction_spans(format!("{line}\n").as_bytes(), DocumentKind::Toml);
+            assert!(!spans.is_empty(), "no span for {line}");
+        }
+    }
+
+    #[test]
+    fn inline_table_and_flow_secret_keys_are_redacted() {
+        let cases = [
+            (
+                "http_headers = { X-Api-Key = \"raw-secret-val\" }",
+                "raw-secret-val",
+            ),
+            (
+                "http_headers = { Authorization = \"Bearer tok-secret\" }",
+                "tok-secret",
+            ),
+            (
+                "cfg = { 'Authorization' = \"Bearer tok-secret\" }",
+                "tok-secret",
+            ),
+            ("headers: {X-Api-Key: raw-secret}", "raw-secret"),
+        ];
+        for (line, secret) in cases {
+            let lower = line.to_ascii_lowercase();
+            assert!(contains_secret_marker(&lower), "no marker for {line}");
+            let content = format!("{line}\n");
+            let spans = find_redaction_spans(content.as_bytes(), DocumentKind::Toml);
+            assert!(!spans.is_empty(), "no spans for {line}");
+            let covered: String = spans
+                .iter()
+                .filter_map(|span| content.get(span.start..span.end))
+                .collect();
+            assert!(covered.contains(secret), "span misses {secret}: {covered}");
+            let preview = redact_line_for_preview(line);
+            assert!(
+                !preview.contains(secret),
+                "preview leaked {secret}: {preview}"
+            );
+            assert!(preview.contains("[REDACTED]"), "{preview}");
+            let diff_out = lexical_diff(b"{}\n", content.as_bytes());
+            assert!(
+                !diff_out.contains(secret),
+                "diff leaked {secret}: {diff_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_prefixed_secret_before_secret_key_on_same_line_is_redacted() {
+        let preview =
+            redact_line_for_preview(r#"{"model": "sk-secret-value", "api_key": "visible"}"#);
+        assert!(
+            !preview.contains("sk-secret-value"),
+            "leaked sk-secret-value: {preview}"
+        );
+        assert!(!preview.contains("visible"), "leaked visible: {preview}");
+        assert!(preview.contains("[REDACTED]"), "{preview}");
+
+        let content = b"headers: {note: sk-secret, token: abc}\n";
+        let spans = find_redaction_spans(content, DocumentKind::Yaml);
+        assert!(!spans.is_empty(), "no spans for headers line");
+        let covered: String = spans
+            .iter()
+            .filter_map(|span| {
+                std::str::from_utf8(content)
+                    .ok()
+                    .and_then(|text| text.get(span.start..span.end))
+            })
+            .collect();
+        assert!(
+            covered.contains("sk-secret"),
+            "span misses sk-secret: {covered}"
+        );
+        assert!(covered.contains("abc"), "span misses abc: {covered}");
+
+        let preview = redact_line_for_preview("note: Bearer tok-secret, token: x");
+        assert!(
+            !preview.contains("tok-secret"),
+            "leaked tok-secret: {preview}"
+        );
+        assert!(preview.contains("[REDACTED]"), "{preview}");
+    }
+
+    #[test]
+    fn extended_token_prefixes_redact_without_lookalike_false_positives() {
+        for token in [
+            "sk_live_abc12345",
+            "sk_test_abc12345",
+            "ghp_abc12345",
+            "github_pat_abc12345",
+        ] {
+            let line = format!("{{\"value\":\"{token}\"}}");
+            let preview = redact_line_for_preview(&line);
+            assert!(!preview.contains(token), "leaked {token}: {preview}");
+            assert!(preview.contains("[REDACTED]"), "{preview}");
+        }
+        for plain in [
+            "{\"task\":\"task-1\"}",
+            "name: ask_live_example",
+            "{\"keybindings\":\"ctrl+k\"}",
+        ] {
+            assert_eq!(
+                redact_line_for_preview(plain),
+                plain,
+                "lookalike must stay visible"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_toml_and_yaml_diagnostics_do_not_echo_secrets() {
+        let toml_diags = validate(b"api_key = \"sk-toml-secret-value\n", DocumentKind::Toml);
+        assert!(!toml_diags.is_empty());
+        for diag in &toml_diags {
+            assert!(
+                !diag.message.contains("sk-toml-secret-value"),
+                "{}",
+                diag.message
+            );
+        }
+        assert!(
+            toml_diags
+                .iter()
+                .any(|d| d.message.contains("invalid toml")),
+            "{toml_diags:?}"
+        );
+
+        let yaml_diags = validate(b"api_key: [sk-yaml-secret-value\n", DocumentKind::Yaml);
+        assert!(!yaml_diags.is_empty());
+        for diag in &yaml_diags {
+            assert!(
+                !diag.message.contains("sk-yaml-secret-value"),
+                "{}",
+                diag.message
+            );
+        }
+    }
+
+    #[test]
+    fn parse_env_map_handles_export_tab() {
+        let map = parse_env_map("export\tFOO=bar\nexport BAZ=qux\n");
+        assert_eq!(map.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(map.get("BAZ").map(String::as_str), Some("qux"));
+        let res = diff(
+            b"export\tFOO=bar\n",
+            b"export\tFOO=baz\n",
+            DocumentKind::Env,
+        );
+        assert!(
+            res.semantic_ops.iter().any(|op| op.selector == "key:FOO"),
+            "{:?}",
+            res.semantic_ops
+        );
+    }
+
+    #[test]
     fn validate_env_reports_duplicate_keys_with_effective_definition() {
         let content = "API_KEY=first\nMODEL=opus\nAPI_KEY=second\nexport API_KEY=third\n";
         let diags = validate(content.as_bytes(), DocumentKind::Env);
@@ -2734,6 +3026,46 @@ mod tests {
         );
         assert!(!base.exists(), "nothing created for an invalid draft");
         drop(std::fs::remove_dir_all(base.parent().unwrap()));
+    }
+
+    #[derive(Debug)]
+    struct ForeignCreateAtReplace {
+        path: PathBuf,
+    }
+
+    impl crate::injector::Injector for ForeignCreateAtReplace {
+        fn inject(&self, point: crate::injector::Point) -> Result<()> {
+            if point == crate::injector::Point::AtomicReplace
+                && std::fs::write(&self.path, b"foreign concurrent bytes").is_ok()
+            {
+                return Err(ConfigError::Verification {
+                    path: self.path.clone(),
+                    reason: "injected failure after foreign create".to_owned(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_create_preserves_a_concurrently_created_foreign_file() {
+        let (_dir, target) = raw_scratch("foreign-create", "settings.json");
+        let err = create_file_with_injector(
+            &target,
+            br#"{"model":"opus"}"#,
+            Some(std::sync::Arc::new(ForeignCreateAtReplace {
+                path: target.clone(),
+            })),
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("rolled back"), "{err}");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"foreign concurrent bytes",
+            "the manual rollback must not delete a foreign file"
+        );
+        drop(std::fs::remove_file(&target));
+        drop(std::fs::remove_dir_all(target.parent().unwrap()));
     }
 
     #[test]

@@ -79,6 +79,11 @@ pub struct CrashJournal {
     /// Primary paths of steps that were committed.
     #[serde(default)]
     pub completed: Vec<String>,
+    /// Resources the operation itself created, when known. `None` is a
+    /// legacy journal: recovery falls back to removing committed
+    /// no-backup resources. `Some` is authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_resources: Option<Vec<String>>,
     /// Redacted diagnostics (no secret).
     #[serde(default)]
     pub diagnostics: Vec<String>,
@@ -94,6 +99,7 @@ impl CrashJournal {
             backups: Vec::new(),
             staged_temps: Vec::new(),
             completed: Vec::new(),
+            created_resources: None,
             diagnostics: Vec::new(),
         }
     }
@@ -398,6 +404,7 @@ fn restore_recorded_backups(journal: &CrashJournal) -> (Vec<PathBuf>, Vec<PathBu
 }
 
 /// Remove committed creations (no backup); uncommitted paths stay untouched.
+/// Only a journal recording its creations may `remove_dir` a directory; legacy directories stay as residuals.
 fn remove_committed_creations(journal: &CrashJournal) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut removed = Vec::new();
     let mut residuals = Vec::new();
@@ -405,14 +412,29 @@ fn remove_committed_creations(journal: &CrashJournal) -> (Vec<PathBuf>, Vec<Path
         if journal.backups.iter().any(|b| b.resource == *res) {
             continue;
         }
+        if !journal.completed.contains(res) {
+            continue;
+        }
+        if let Some(created) = &journal.created_resources
+            && !created.iter().any(|c| c == res)
+        {
+            continue;
+        }
         let resource = PathBuf::from(res);
-        let committed = journal.completed.contains(res);
-        let exists = resource.exists() || std::fs::symlink_metadata(&resource).is_ok();
-        if committed && exists {
-            match std::fs::remove_file(&resource) {
-                Ok(()) => removed.push(resource),
-                Err(_) => residuals.push(resource),
-            }
+        let Ok(meta) = std::fs::symlink_metadata(&resource) else {
+            continue;
+        };
+        let result = if meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && journal.created_resources.is_some()
+        {
+            std::fs::remove_dir(&resource)
+        } else {
+            std::fs::remove_file(&resource)
+        };
+        match result {
+            Ok(()) => removed.push(resource),
+            Err(_) => residuals.push(resource),
         }
     }
     (removed, residuals)
@@ -632,6 +654,132 @@ mod tests {
         assert!(
             !created.exists(),
             "committed creation without a backup is rolled back by removal"
+        );
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    #[test]
+    fn recovery_removes_a_committed_created_empty_directory() {
+        let home = home_dir();
+        let created_dir = home.join("made-by-tx");
+        std::fs::create_dir(&created_dir).unwrap();
+        let jroot = journal_dir(&home);
+        std::fs::create_dir_all(&jroot).unwrap();
+        let mut journal = CrashJournal::new(
+            "op-created-dir",
+            JournalPhase::Verify,
+            vec![created_dir.to_string_lossy().into_owned()],
+        );
+        journal
+            .completed
+            .push(created_dir.to_string_lossy().into_owned());
+        journal.created_resources = Some(vec![created_dir.to_string_lossy().into_owned()]);
+        journal
+            .write_to(&journal_path(&jroot, "op-created-dir"))
+            .unwrap();
+
+        let report = recover_pending(&home).unwrap();
+        assert!(report.all_recovered(), "{:?}", report.journals);
+        assert!(
+            !created_dir.exists(),
+            "an empty directory the tx created is removed with remove_dir"
+        );
+        let rec = report.journals.first().expect("one journal");
+        assert_eq!(rec.removed_creations, vec![created_dir]);
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    #[test]
+    fn recovery_preserves_a_committed_preexisting_directory() {
+        let home = home_dir();
+        let preexisting = home.join("already-there");
+        std::fs::create_dir(&preexisting).unwrap();
+        std::fs::write(preexisting.join("keep.txt"), b"keep").unwrap();
+        let jroot = journal_dir(&home);
+        std::fs::create_dir_all(&jroot).unwrap();
+        let mut journal = CrashJournal::new(
+            "op-preexisting-dir",
+            JournalPhase::Verify,
+            vec![preexisting.to_string_lossy().into_owned()],
+        );
+        journal
+            .completed
+            .push(preexisting.to_string_lossy().into_owned());
+        // The tx created nothing: the recorded list is authoritative.
+        journal.created_resources = Some(Vec::new());
+        journal
+            .write_to(&journal_path(&jroot, "op-preexisting-dir"))
+            .unwrap();
+
+        let report = recover_pending(&home).unwrap();
+        assert!(report.all_recovered(), "{:?}", report.journals);
+        assert!(
+            preexisting.is_dir(),
+            "a pre-existing directory survives recovery"
+        );
+        assert_eq!(
+            std::fs::read(preexisting.join("keep.txt")).unwrap(),
+            b"keep"
+        );
+        let rec = report.journals.first().expect("one journal");
+        assert!(rec.removed_creations.is_empty());
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    #[test]
+    fn legacy_journal_without_created_resources_deserializes_as_none() {
+        let dir = home_dir();
+        let path = dir.join("legacy.json");
+        std::fs::write(
+            &path,
+            br#"{"operation_id":"op-legacy","phase":"commit","resources":["/tmp/res.json"],"backups":[],"staged_temps":[],"completed":["/tmp/res.json"],"diagnostics":[]}"#,
+        )
+        .unwrap();
+        let loaded = CrashJournal::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.created_resources, None);
+        assert_eq!(loaded.operation_id, "op-legacy");
+        assert_eq!(loaded.phase, JournalPhase::Commit);
+        assert_eq!(loaded.resources, vec!["/tmp/res.json".to_owned()]);
+        assert_eq!(loaded.completed, vec!["/tmp/res.json".to_owned()]);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn recovery_of_legacy_journal_preserves_a_preexisting_empty_directory() {
+        let home = home_dir();
+        let preexisting = home.join("already-there");
+        std::fs::create_dir(&preexisting).unwrap();
+        let jroot = journal_dir(&home);
+        std::fs::create_dir_all(&jroot).unwrap();
+        let mut journal = CrashJournal::new(
+            "op-legacy-dir",
+            JournalPhase::Verify,
+            vec![preexisting.to_string_lossy().into_owned()],
+        );
+        journal
+            .completed
+            .push(preexisting.to_string_lossy().into_owned());
+        assert_eq!(journal.created_resources, None);
+        let jpath = journal_path(&jroot, "op-legacy-dir");
+        journal.write_to(&jpath).unwrap();
+        let raw = std::fs::read_to_string(&jpath).unwrap();
+        assert!(
+            !raw.contains("created_resources"),
+            "a legacy journal carries no created list: {raw}"
+        );
+
+        let report = recover_pending(&home).unwrap();
+        assert!(!report.all_recovered(), "{:?}", report.journals);
+        assert!(
+            preexisting.is_dir(),
+            "a legacy journal must not remove_dir a directory it cannot prove it created"
+        );
+        let rec = report.journals.first().expect("one journal");
+        assert_eq!(rec.residuals, vec![preexisting]);
+        assert!(rec.removed_creations.is_empty());
+        assert!(
+            jpath.exists(),
+            "the journal is retained while residuals stand"
         );
         drop(std::fs::remove_dir_all(&home));
     }

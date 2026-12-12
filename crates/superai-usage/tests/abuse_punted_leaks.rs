@@ -28,7 +28,6 @@ mod tests {
         crate::common::temp_dir("abuse-punted", tag)
     }
 
-    #[ignore = "PUNTED, owning slice: the registry (USG-07, src/registry.rs). RegistryError::Parse forwards serde_json's message, which echoes the offending artifact VALUE; bound or redact the reason the way bound_reason does in llmproxy.rs"]
     #[test]
     fn registry_parse_errors_must_not_echo_artifact_values() {
         let dir = temp_dir("registry-echo");

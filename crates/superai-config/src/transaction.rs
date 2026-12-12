@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::atomic::{
-    apply_mode, compute_digest, generate_temp_path, remove_temp, resolve_final_mode, sync_parent,
+    TempGuard, apply_mode, compute_digest, generate_temp_path, remove_temp, resolve_final_mode,
+    sync_parent,
 };
 use crate::backup::{BackupEntry, backup_bytes_with_injector, backup_with_injector, verify_backup};
 use crate::document::{DocumentKind, validate_bytes_for_kind};
@@ -25,24 +26,101 @@ use crate::snapshot::{Snapshot, is_modified, snapshot, snapshot_with_bytes};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OperationId(String);
 
-impl OperationId {
-    /// Rejects empty ids and ids with path separators or NUL.
-    pub fn new(id: &str) -> Result<Self> {
-        if id.is_empty() {
-            return Err(ConfigError::io(
-                Path::new(id),
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "operation id must not be empty",
-                ),
-            ));
+/// Exactly one `Normal` component: rejects empty, `.`/`..`, separators,
+/// `:`, NUL, and control chars, so an id can never climb out of its base.
+pub(crate) fn operation_id_is_single_component(id: &str) -> bool {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains(':')
+        || id.contains('\0')
+        || id.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut components = Path::new(id).components();
+    matches!(components.next(), Some(std::path::Component::Normal(os)) if os == id)
+        && components.next().is_none()
+}
+
+/// Lexical normalization: `.` dropped, `..` pops a normal component and is
+/// never silently dropped (kept when relative, clamped at an absolute root).
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut result = PathBuf::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => result.push(prefix.as_os_str()),
+            Component::RootDir => {
+                rooted = true;
+                result.push(Path::new(component.as_os_str()));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let pops_normal =
+                    matches!(result.components().next_back(), Some(Component::Normal(_)));
+                if pops_normal {
+                    result.pop();
+                } else if !rooted {
+                    result.push("..");
+                }
+            }
+            Component::Normal(name) => result.push(name),
         }
-        if id.contains('/') || id.contains('\\') || id.contains(':') || id.contains('\0') {
+    }
+    if result.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        result
+    }
+}
+
+/// Canonicalize the longest existing prefix and re-join the missing tail.
+pub(crate) fn canonicalize_longest_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let normalized = lexical_normalize(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut current = normalized.clone();
+    let mut tail = PathBuf::new();
+    loop {
+        if current.as_os_str().is_empty() {
+            if let Ok(canon) = std::fs::canonicalize(".") {
+                return canon.join(tail);
+            }
+            return normalized;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            return canon.join(tail);
+        }
+        let Some(parent) = current.parent() else {
+            return normalized;
+        };
+        let Some(name) = current.file_name() else {
+            return normalized;
+        };
+        tail = if tail.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            Path::new(name).join(tail)
+        };
+        current = parent.to_path_buf();
+    }
+}
+
+impl OperationId {
+    /// Rejects empty ids and ids that are not exactly one normal component.
+    pub fn new(id: &str) -> Result<Self> {
+        if !operation_id_is_single_component(id) {
             return Err(ConfigError::io(
                 Path::new(id),
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "operation id must not contain '/', '\\', ':', or NUL",
+                    "operation id must be a single path component (no '.', '..', '/', '\\', ':', NUL, or control chars)",
                 ),
             ));
         }
@@ -448,18 +526,23 @@ pub(crate) fn stage_temp_file_audited(
         injector.inject(Point::TempCreate)?;
     }
     // Exclusive create with the handle held open until durable: a pre-planted
-    // symlink cannot make staging truncate a file we did not create.
-    let mut final_temp = PathBuf::new();
+    // symlink cannot make staging truncate a file we did not create. The
+    // temp is owner-only from the open, so secret bytes never sit at the
+    // target's final (often readable) mode while they are written.
+    let mut guard: Option<TempGuard> = None;
     let mut file: Option<std::fs::File> = None;
     for _ in 0..5 {
         let candidate = generate_temp_path(target);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
             Ok(f) => {
-                final_temp = candidate;
+                guard = Some(TempGuard::new(candidate));
                 file = Some(f);
                 break;
             }
@@ -467,7 +550,7 @@ pub(crate) fn stage_temp_file_audited(
             Err(e) => return Err(ConfigError::io(&candidate, e)),
         }
     }
-    let Some(mut f) = file else {
+    let (Some(mut f), Some(mut guard)) = (file, guard) else {
         return Err(ConfigError::io(
             target,
             std::io::Error::new(
@@ -476,34 +559,29 @@ pub(crate) fn stage_temp_file_audited(
             ),
         ));
     };
-    // Permissions land while empty (umask cannot widen them) through the held
-    // fd, so a swapped name cannot misdirect the chmod.
-    if let Err(e) = apply_mode(&f, &final_temp, resolve_final_mode(target, mode)) {
-        remove_temp(&final_temp);
-        return Err(e);
-    }
+    let final_temp = guard.path().to_path_buf();
+    // Owner-only through the held fd while bytes land (umask cannot widen
+    // it); the final mode is applied only after the sync below.
+    apply_mode(&f, &final_temp, 0o600)?;
     {
         use std::io::Write;
-        let write_result = (|| {
-            if let Some(injector) = injector {
-                injector.inject(Point::TempWrite)?;
-            }
-            f.write_all(content)
-                .map_err(|e| ConfigError::io(&final_temp, e))?;
-            f.flush().map_err(|e| ConfigError::io(&final_temp, e))?;
-            if let Some(injector) = injector {
-                injector.inject(Point::TempFlush)?;
-            }
-            f.sync_all().map_err(|e| ConfigError::io(&final_temp, e))
-        })();
-        if let Err(e) = write_result {
-            // A staging failure must never leak its half-written temp.
-            remove_temp(&final_temp);
-            return Err(e);
+        if let Some(injector) = injector {
+            injector.inject(Point::TempWrite)?;
         }
+        f.write_all(content)
+            .map_err(|e| ConfigError::io(&final_temp, e))?;
+        f.flush().map_err(|e| ConfigError::io(&final_temp, e))?;
+        if let Some(injector) = injector {
+            injector.inject(Point::TempFlush)?;
+        }
+        f.sync_all().map_err(|e| ConfigError::io(&final_temp, e))?;
     }
+    // Final mode lands on the open fd after the bytes are durable, so the
+    // audit below judges the mode the file will carry.
+    apply_mode(&f, &final_temp, resolve_final_mode(target, mode))?;
     let audit = crate::permissions::audit(&f, &final_temp);
     drop(f);
+    guard.disarm();
     let warning = match audit {
         Ok(audit) => crate::permissions::exposure_warning(&audit, target, content),
         Err(e) => Some(format!("permissions check skipped: {e}")),
@@ -518,6 +596,19 @@ pub fn commit_staged_file(
     staged: &Path,
     expected: Option<&Snapshot>,
     injector: Option<&dyn Injector>,
+) -> Result<()> {
+    let mut mutated = false;
+    commit_staged_file_inner(target, staged, expected, injector, &mut mutated)
+}
+
+/// `commit_staged_file` reporting whether the rename/copy landed, so callers
+/// never infer mutation from temp/target existence after the fact.
+fn commit_staged_file_inner(
+    target: &Path,
+    staged: &Path,
+    expected: Option<&Snapshot>,
+    injector: Option<&dyn Injector>,
+    mutated: &mut bool,
 ) -> Result<()> {
     validate_path_safety(target)?;
     let staged_bytes = std::fs::read(staged).map_err(|e| ConfigError::io(staged, e))?;
@@ -565,11 +656,14 @@ pub fn commit_staged_file(
         injector.inject(Point::AtomicReplace)?;
     }
     match std::fs::rename(staged, target) {
-        Ok(()) => {}
+        Ok(()) => {
+            *mutated = true;
+        }
         Err(e)
             if e.kind() == std::io::ErrorKind::CrossesDevices || e.raw_os_error() == Some(18) =>
         {
             std::fs::copy(staged, target).map_err(|copy_e| ConfigError::io(target, copy_e))?;
+            *mutated = true;
             remove_temp(staged);
         }
         Err(e) => return Err(ConfigError::io(target, e)),
@@ -1254,6 +1348,23 @@ pub struct Transaction {
     file_mode: Option<u32>,
     /// Mode per `Write`, keyed by the step's path; each one wins over `file_mode`.
     write_modes: HashMap<PathBuf, u32>,
+    /// A completed prepare pass; re-preparing would leak the first staging.
+    prepared: bool,
+    /// `CreateDir` targets that already existed at prepare: rollback keeps them.
+    pre_existing_dirs: HashSet<PathBuf>,
+    /// Prior targets of `Symlink` steps that replaced a link at prepare.
+    prior_symlink_targets: HashMap<PathBuf, PathBuf>,
+    /// Primaries absent at prepare; journal recovery may remove only these.
+    created_resources: Vec<PathBuf>,
+    /// Actual quarantine destinations keyed by source, recorded at commit.
+    quarantine_dests: HashMap<PathBuf, PathBuf>,
+    /// Whether the in-flight commit step has already mutated disk.
+    step_mutated: bool,
+    /// A mid-commit journal write failed: the on-disk journal is stale, so
+    /// it stays for startup recovery even after in-process rollback.
+    journal_failed: bool,
+    /// Physical creation path and target for each committed link (physical, target).
+    created_link_physical_paths: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Transaction {
@@ -1275,6 +1386,14 @@ impl Transaction {
             warnings: Vec::new(),
             file_mode: None,
             write_modes: HashMap::new(),
+            prepared: false,
+            pre_existing_dirs: HashSet::new(),
+            prior_symlink_targets: HashMap::new(),
+            created_resources: Vec::new(),
+            quarantine_dests: HashMap::new(),
+            step_mutated: false,
+            journal_failed: false,
+            created_link_physical_paths: Vec::new(),
         }
     }
 
@@ -1362,34 +1481,296 @@ impl Transaction {
         }
     }
 
-    /// Best-effort absolute resolution of a `Symlink` target for containment:
-    /// relative against the link's parent, canonicalized when it exists.
-    fn resolve_symlink_step_target(link: &Path, target: &Path) -> PathBuf {
+    fn symlink_follow_roots_display(&self) -> String {
+        self.symlink_follow_roots
+            .iter()
+            .map(|r| r.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    // Kernel semantics: expand each symlink component before applying `..`,
+    // or `linkdir/..` lexically collapses to an invented in-root path.
+    fn resolve_absolute_with_overlay(
+        &self,
+        absolute: &Path,
+        overlay: &HashMap<PathBuf, PathBuf>,
+        err_path: &Path,
+    ) -> Result<PathBuf> {
+        use std::collections::VecDeque;
+        use std::path::Component;
+
+        fn root_of(path: &Path) -> PathBuf {
+            let mut root = PathBuf::new();
+            for component in path.components() {
+                match component {
+                    Component::Prefix(prefix) => root.push(prefix.as_os_str()),
+                    Component::RootDir => root.push(component.as_os_str()),
+                    Component::Normal(_) | Component::CurDir | Component::ParentDir => break,
+                }
+            }
+            root
+        }
+        // `.` and `..` stand for CurDir/ParentDir; Normal names are never either.
+        let pending_of = |path: &Path| -> VecDeque<PathBuf> {
+            let mut pending = VecDeque::new();
+            for component in path.components() {
+                match component {
+                    Component::Normal(name) => pending.push_back(PathBuf::from(name)),
+                    Component::ParentDir => pending.push_back(PathBuf::from("..")),
+                    Component::CurDir => pending.push_back(PathBuf::from(".")),
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            pending
+        };
+
+        let mut resolved = root_of(absolute);
+        let mut pending = pending_of(absolute);
+        let mut hops = 0u32;
+        while let Some(component) = pending.pop_front() {
+            if component.as_os_str() == ".." {
+                resolved.pop();
+            } else if component.as_os_str() != "." {
+                resolved.push(&component);
+                // An overlay link wins over disk in this temporal view.
+                let link_target = if let Some(overlay_target) = overlay.get(&resolved) {
+                    Some(overlay_target.clone())
+                } else if matches!(
+                    std::fs::symlink_metadata(&resolved),
+                    Ok(meta) if meta.file_type().is_symlink()
+                ) {
+                    Some(std::fs::read_link(&resolved).map_err(|e| {
+                        ConfigError::symlink_follow_refused(
+                            err_path,
+                            format!("{} (unreadable symlink: {e})", resolved.display()),
+                            self.symlink_follow_roots_display(),
+                        )
+                    })?)
+                } else {
+                    None
+                };
+                let Some(link_target) = link_target else {
+                    continue;
+                };
+                hops = hops.saturating_add(1);
+                if hops > 40 {
+                    return Err(ConfigError::symlink_follow_refused(
+                        err_path,
+                        format!("{} (symlink loop or chain too long)", resolved.display()),
+                        self.symlink_follow_roots_display(),
+                    ));
+                }
+                resolved.pop();
+                if link_target.is_absolute() {
+                    resolved = root_of(&link_target);
+                }
+                let mut merged = pending_of(&link_target);
+                merged.append(&mut pending);
+                pending = merged;
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn resolve_symlink_step_target_with_overlay(
+        &self,
+        link: &Path,
+        target: &Path,
+        overlay: &HashMap<PathBuf, PathBuf>,
+    ) -> Result<PathBuf> {
         let absolute = if target.is_absolute() {
             target.to_path_buf()
         } else {
-            link.parent()
-                .map(|parent| parent.join(target))
-                .filter(|joined| joined.is_absolute())
-                .unwrap_or_else(|| target.to_path_buf())
+            match link.parent() {
+                Some(parent) if parent.is_absolute() => parent.join(target),
+                Some(parent) => std::env::current_dir()
+                    .map(|cwd| cwd.join(parent).join(target))
+                    .map_err(|e| ConfigError::io(Path::new("."), e))?,
+                None => std::env::current_dir()
+                    .map(|cwd| cwd.join(target))
+                    .map_err(|e| ConfigError::io(Path::new("."), e))?,
+            }
         };
-        if let Ok(canon) = std::fs::canonicalize(&absolute) {
-            return canon;
-        }
-        // The target usually does not exist yet; canonicalize its longest
-        // existing ancestor so symlinked temp roots compare equal.
-        let mut prefix = absolute.clone();
-        let mut tail = PathBuf::new();
-        while let Some(parent) = prefix.parent() {
-            if let Some(last) = prefix.file_name() {
-                tail = Path::new(last).join(tail);
+        self.resolve_absolute_with_overlay(&absolute, overlay, link)
+    }
+
+    fn resolve_path_with_overlay(
+        &self,
+        path: &Path,
+        overlay: &HashMap<PathBuf, PathBuf>,
+        err_path: &Path,
+    ) -> Result<PathBuf> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .map_err(|e| ConfigError::io(Path::new("."), e))?
+        };
+        self.resolve_absolute_with_overlay(&absolute, overlay, err_path)
+    }
+
+    fn resolve_parent_with_overlay(
+        &self,
+        link: &Path,
+        overlay: &HashMap<PathBuf, PathBuf>,
+    ) -> Result<PathBuf> {
+        match link.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                self.resolve_path_with_overlay(parent, overlay, link)
             }
-            prefix = parent.to_path_buf();
-            if let Ok(canon) = std::fs::canonicalize(&prefix) {
-                return canon.join(&tail);
+            _ => self.resolve_path_with_overlay(Path::new("."), overlay, link),
+        }
+    }
+
+    fn check_symlink_step_target_with_overlay(
+        &self,
+        link: &Path,
+        target: &Path,
+        overlay: &HashMap<PathBuf, PathBuf>,
+    ) -> Result<()> {
+        if self.symlink_follow_roots.is_empty() {
+            return Ok(());
+        }
+        let resolved = self.resolve_symlink_step_target_with_overlay(link, target, overlay)?;
+        if self.resolves_within_follow_roots(&resolved) {
+            Ok(())
+        } else {
+            Err(ConfigError::symlink_follow_refused(
+                link,
+                format!("{} (target {})", resolved.display(), target.display()),
+                self.symlink_follow_roots_display(),
+            ))
+        }
+    }
+
+    /// Live-disk check for post-commit rechecks: no overlay may mask disk.
+    fn check_symlink_step_target_live(&self, link: &Path, target: &Path) -> Result<()> {
+        self.check_symlink_step_target_with_overlay(link, target, &HashMap::new())
+    }
+
+    /// Verify a created link at its physical path, with its current target if swapped.
+    fn check_created_link_physical_live(&self, physical: &Path, target: &Path) -> Result<()> {
+        self.check_symlink_step_target_live(physical, target)?;
+        if matches!(
+            std::fs::symlink_metadata(physical),
+            Ok(meta) if meta.file_type().is_symlink()
+        ) && let Ok(current) = std::fs::read_link(physical)
+        {
+            self.check_symlink_step_target_live(physical, &current)?;
+        }
+        Ok(())
+    }
+
+    fn insert_simulated_link(
+        &self,
+        sim_links: &mut HashMap<PathBuf, PathBuf>,
+        link: &Path,
+        target: &Path,
+    ) -> Result<()> {
+        let absolute = if link.is_absolute() {
+            link.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| link.to_path_buf(), |cwd| cwd.join(link))
+        };
+        let spelled = lexical_normalize(&absolute);
+        let Some(file_name) = spelled.file_name() else {
+            sim_links.insert(spelled, target.to_path_buf());
+            return Ok(());
+        };
+        let phys_parent = self.resolve_parent_with_overlay(link, sim_links)?;
+        sim_links.insert(spelled.clone(), target.to_path_buf());
+        sim_links.insert(phys_parent.join(file_name), target.to_path_buf());
+        if let Some(parent) = spelled.parent() {
+            let canonical_parent = canonicalize_longest_prefix(parent);
+            sim_links.insert(canonical_parent.join(file_name), target.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// Physical creation path for a link entered under the roots, if it stays inside.
+    fn physical_creation_path(&self, link: &Path) -> Result<Option<PathBuf>> {
+        if self.symlink_follow_roots.is_empty() {
+            return Ok(None);
+        }
+        let Some(file_name) = link.file_name() else {
+            return Ok(None);
+        };
+        let parent_abs = match link.parent() {
+            Some(parent) if parent.is_absolute() => parent.to_path_buf(),
+            Some(parent) if !parent.as_os_str().is_empty() => std::env::current_dir()
+                .map_or_else(|_| parent.to_path_buf(), |cwd| cwd.join(parent)),
+            _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        let mut entered = false;
+        let mut prefix = PathBuf::new();
+        for component in parent_abs.components() {
+            prefix.push(component.as_os_str());
+            if self.resolves_within_follow_roots(&canonicalize_longest_prefix(&prefix)) {
+                entered = true;
             }
         }
-        absolute
+        if !entered {
+            return Ok(None);
+        }
+        let phys_parent = self.resolve_parent_with_overlay(link, &HashMap::new())?;
+        let physical = phys_parent.join(file_name);
+        if self.resolves_within_follow_roots(&phys_parent) {
+            Ok(Some(physical))
+        } else {
+            Err(ConfigError::symlink_follow_refused(
+                link,
+                format!("{} (physical creation path)", physical.display()),
+                self.symlink_follow_roots_display(),
+            ))
+        }
+    }
+
+    /// Refuse when a traversed prefix resolves outside the roots in this overlay view.
+    /// Prefixes above entry into a root are ignored.
+    fn check_intermediate_symlinks_with_overlay(
+        &self,
+        path: &Path,
+        overlay: &HashMap<PathBuf, PathBuf>,
+    ) -> Result<()> {
+        if self.symlink_follow_roots.is_empty() {
+            return Ok(());
+        }
+        let normalized = lexical_normalize(path);
+        let components: Vec<std::path::Component<'_>> = normalized.components().collect();
+        if components.is_empty() {
+            return Ok(());
+        }
+        let mut entered = false;
+        let mut prefix = PathBuf::new();
+        for component in components.iter().take(components.len() - 1) {
+            prefix.push(component.as_os_str());
+            if self.resolves_within_follow_roots(&canonicalize_longest_prefix(&prefix)) {
+                entered = true;
+            }
+            if !entered {
+                if let Ok(phys) = self.resolve_path_with_overlay(&prefix, overlay, path)
+                    && self.resolves_within_follow_roots(&phys)
+                {
+                    entered = true;
+                }
+                continue;
+            }
+            let phys = self.resolve_path_with_overlay(&prefix, overlay, path)?;
+            if !self.resolves_within_follow_roots(&phys) {
+                return Err(ConfigError::symlink_follow_refused(
+                    path,
+                    format!(
+                        "{} (intermediate symlink {} resolves outside)",
+                        phys.display(),
+                        prefix.display()
+                    ),
+                    self.symlink_follow_roots_display(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Invoke the attached injector, if any. Zero cost when `None`.
@@ -1436,6 +1817,12 @@ impl Transaction {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        journal.created_resources = Some(
+            self.created_resources
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        );
         journal.diagnostics.clone_from(&self.warnings);
         journal.write_to(&crate::journal::journal_path(&root, self.id.as_str()))?;
         self.journal_state = Some(journal);
@@ -1482,27 +1869,6 @@ impl Transaction {
             if matches!(step, FileAction::Write { .. }) {
                 self.symlink_follow_target(path)?;
             }
-            // A planned link may not point outside the declared roots.
-            if let FileAction::Symlink { link, target, .. } = step
-                && !self.symlink_follow_roots.is_empty()
-            {
-                let resolved = Self::resolve_symlink_step_target(link, target);
-                if !self.resolves_within_follow_roots(&resolved) {
-                    return Err(ConfigError::symlink_follow_refused(
-                        link,
-                        format!(
-                            "{} (planned target {})",
-                            resolved.display(),
-                            target.display()
-                        ),
-                        self.symlink_follow_roots
-                            .iter()
-                            .map(|r| r.to_string_lossy().into_owned())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    ));
-                }
-            }
             let key = path.to_string_lossy().into_owned();
             if !seen.insert(key.clone()) {
                 return Err(ConfigError::io(
@@ -1538,6 +1904,36 @@ impl Transaction {
                 seen_inodes.insert(inode, path.to_path_buf());
             }
         }
+        if !self.symlink_follow_roots.is_empty() {
+            // Commit-order view: each step sees disk plus links already committed.
+            let mut ordered: Vec<&FileAction> = self.steps.iter().collect();
+            ordered.sort_by_key(|step| step.sort_key());
+            let mut sim_links: HashMap<PathBuf, PathBuf> = HashMap::new();
+            for step in &ordered {
+                let path = step.primary_path();
+                self.check_intermediate_symlinks_with_overlay(path, &sim_links)?;
+                self.check_intermediate_symlinks_with_overlay(path, &HashMap::new())?;
+                if let FileAction::QuarantineMove { to, .. } = step {
+                    self.check_intermediate_symlinks_with_overlay(to, &sim_links)?;
+                    self.check_intermediate_symlinks_with_overlay(to, &HashMap::new())?;
+                }
+                if let FileAction::Symlink { link, target, .. } = step {
+                    self.check_symlink_step_target_with_overlay(link, target, &sim_links)?;
+                    self.insert_simulated_link(&mut sim_links, link, target)?;
+                }
+            }
+            // Final view: composed links must stay inside once every step lands.
+            for step in &ordered {
+                let path = step.primary_path();
+                self.check_intermediate_symlinks_with_overlay(path, &sim_links)?;
+                if let FileAction::QuarantineMove { to, .. } = step {
+                    self.check_intermediate_symlinks_with_overlay(to, &sim_links)?;
+                }
+                if let FileAction::Symlink { link, target, .. } = step {
+                    self.check_symlink_step_target_with_overlay(link, target, &sim_links)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1549,13 +1945,23 @@ impl Transaction {
     /// Back up foreign files, stage and parse-validate temps, record §4.2
     /// tokens, and retarget allowed-symlink Writes to their referents (MUT-02).
     pub fn prepare(&mut self) -> Result<()> {
+        // A second pass would stage a fresh set of temps and strand the
+        // first; `execute` after an explicit prepare is the normal shape.
+        if self.prepared {
+            return Ok(());
+        }
         self.validate_plan()?;
         self.sort_steps();
         self.apply_symlink_follow_retargeting()?;
         self.check_write_modes()?;
+
+        // Backup-time snapshots become the conflict tokens. Refreshing them
+        // after staging would adopt a foreign edit made inside prepare.
+        let snapshots = self.snapshot_targets();
+        self.record_prior_states(&snapshots);
+        self.expected_states.clone_from(&snapshots);
         self.write_journal(JournalPhase::Plan)?;
 
-        let snapshots = self.snapshot_targets();
         self.record_hardlink_warnings();
         self.back_up_foreign_targets(&snapshots)?;
         self.write_journal(JournalPhase::PrepareBackup)?;
@@ -1563,16 +1969,22 @@ impl Transaction {
         let staged_map = self.stage_all_writes()?;
         self.write_journal(JournalPhase::StageTemp)?;
 
-        // Tokens are recorded after staging, so staging-created parents are
-        // expected to exist; the window runs to each step's recheck.
-        self.expected_states.clear();
+        // The one staging side effect a token must absorb: a `CreateDir`
+        // target staging created as a write's parent directory.
         for step in &self.steps {
-            let path = step.primary_path().to_path_buf();
-            if self.expected_states.contains_key(&path) {
+            let FileAction::CreateDir { path } = step else {
                 continue;
+            };
+            let base_absent = snapshots.get(path).is_some_and(|snap| !snap.exists);
+            let staging_created = staged_map
+                .iter()
+                .any(|(target, _)| target != path && target.starts_with(path));
+            if base_absent && staging_created {
+                let current = snapshot(path);
+                if current.exists && current.is_dir {
+                    self.expected_states.insert(path.clone(), current);
+                }
             }
-            let snap = snapshot(&path);
-            self.expected_states.insert(path, snap);
         }
 
         let planned: HashMap<&Path, &Vec<u8>> = self
@@ -1596,7 +2008,45 @@ impl Transaction {
             }
         }
 
+        self.prepared = true;
         Ok(())
+    }
+
+    /// Prior-state facts rollback and journal recovery need, from the
+    /// backup-time snapshots: pre-existing dirs, replaced link targets,
+    /// and primaries this transaction creates rather than overwrites.
+    fn record_prior_states(&mut self, snapshots: &HashMap<PathBuf, Snapshot>) {
+        self.pre_existing_dirs.clear();
+        self.prior_symlink_targets.clear();
+        self.created_resources.clear();
+        for step in &self.steps {
+            let path = step.primary_path().to_path_buf();
+            let Some(snap) = snapshots.get(&path) else {
+                continue;
+            };
+            match step {
+                FileAction::CreateDir { .. } if snap.exists => {
+                    self.pre_existing_dirs.insert(path.clone());
+                }
+                FileAction::Symlink { link, .. } if snap.is_symlink => {
+                    if let Some(target) = &snap.symlink_target {
+                        self.prior_symlink_targets
+                            .insert(link.clone(), target.clone());
+                    }
+                }
+                _ => {}
+            }
+            if !snap.exists
+                && matches!(
+                    step,
+                    FileAction::Write { .. }
+                        | FileAction::CreateDir { .. }
+                        | FileAction::Symlink { .. }
+                )
+            {
+                self.created_resources.push(path);
+            }
+        }
     }
 
     /// Fresh snapshot of every step path for the backup-time conflict check.
@@ -1822,16 +2272,50 @@ impl Transaction {
                 break;
             };
             self.journal_completed.push(primary.clone());
-            self.write_journal(JournalPhase::Commit)?;
-            let res = self.commit_step(step_index, &mut write_index);
-            if let Err(e) = res {
-                // Compensate committed steps in reverse and retain the
-                // outcome: residuals reach the caller; the commit error wins.
+            // A journal failure here has committed nothing new, but the
+            // earlier steps still owe compensation before the error wins.
+            if let Err(e) = self.write_journal(JournalPhase::Commit) {
+                self.journal_failed = true;
                 let rollback = self.rollback_partial(&committed);
                 self.partial_rollback = Some(rollback);
                 return Err(e);
             }
+            self.step_mutated = false;
+            let res = self.commit_step(step_index, &mut write_index);
+            if let Err(e) = res {
+                // Compensate committed steps in reverse and retain the
+                // outcome: residuals reach the caller; the commit error wins.
+                // A step that failed after its mutation landed (parent sync,
+                // read-back) is compensated too; a pre-mutation refusal
+                // (conflict recheck) is not, so a foreign edit survives it.
+                let mut to_roll_back = committed.clone();
+                if self.step_mutated {
+                    to_roll_back.push(primary);
+                }
+
+                let rollback = self.rollback_partial(&to_roll_back);
+                self.partial_rollback = Some(rollback);
+                return Err(e);
+            }
             committed.push(primary);
+        }
+
+        // Re-resolve committed links on live disk before reporting success.
+        for step in &self.steps {
+            if let FileAction::Symlink { link, target, .. } = step
+                && let Err(e) = self.check_symlink_step_target_live(link, target)
+            {
+                let rollback = self.rollback_partial(&committed);
+                self.partial_rollback = Some(rollback);
+                return Err(e);
+            }
+        }
+        for (physical, target) in &self.created_link_physical_paths {
+            if let Err(e) = self.check_created_link_physical_live(physical, target) {
+                let rollback = self.rollback_partial(&committed);
+                self.partial_rollback = Some(rollback);
+                return Err(e);
+            }
         }
 
         for temp in &self.staged_temps {
@@ -1848,7 +2332,7 @@ impl Transaction {
 
     /// Commit one step; prelude injections (QAL-06 second/third file) feed the
     /// same error path so compensation still runs when they fire.
-    fn commit_step(&self, step_index: usize, write_index: &mut usize) -> Result<()> {
+    fn commit_step(&mut self, step_index: usize, write_index: &mut usize) -> Result<()> {
         let prelude = if step_index == 1 {
             self.inject(Point::SecondFile)
         } else if step_index == 2 {
@@ -1856,11 +2340,19 @@ impl Transaction {
         } else {
             Ok(())
         };
-        let Some(step) = self.steps.get(step_index) else {
+        let Some(step) = self.steps.get(step_index).cloned() else {
             return Ok(());
         };
         prelude?;
-        match step {
+        // Mutation-time checks use live disk only: future steps cannot mask it.
+        self.check_intermediate_symlinks_with_overlay(step.primary_path(), &HashMap::new())?;
+        if let FileAction::QuarantineMove { to, .. } = &step {
+            self.check_intermediate_symlinks_with_overlay(to, &HashMap::new())?;
+        }
+        if let FileAction::Symlink { link, target, .. } = &step {
+            self.check_symlink_step_target_live(link, target)?;
+        }
+        match &step {
             FileAction::CreateDir { path } => self.commit_create_dir(path),
             FileAction::Write { path, .. } => {
                 let temp_opt = self.staged_temps.get(*write_index).cloned();
@@ -1887,7 +2379,7 @@ impl Transaction {
         }
     }
 
-    fn commit_create_dir(&self, path: &Path) -> Result<()> {
+    fn commit_create_dir(&mut self, path: &Path) -> Result<()> {
         validate_path_safety(path)?;
         // A directory that appeared between prepare and commit is a foreign
         // change, not a satisfied precondition (§4.2).
@@ -1922,6 +2414,7 @@ impl Transaction {
             std::fs::create_dir_all(parent).map_err(|e| ConfigError::io(parent, e))?;
         }
         std::fs::create_dir_all(path).map_err(|e| ConfigError::io(path, e))?;
+        self.step_mutated = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1935,30 +2428,38 @@ impl Transaction {
         Ok(())
     }
 
-    fn commit_write(&self, target: &Path, staged: &Path) -> Result<()> {
+    fn commit_write(&mut self, target: &Path, staged: &Path) -> Result<()> {
         // Followed links must still resolve to their referents immediately
         // before any rename lands (MUT-02).
         self.recheck_followed_symlinks()?;
-        commit_staged_file(
+        let mut mutated = false;
+        let result = commit_staged_file_inner(
             target,
             staged,
             self.expected_states.get(target),
             self.injector.as_deref(),
-        )
+            &mut mutated,
+        );
+        if mutated {
+            self.step_mutated = true;
+        }
+        result
     }
 
     fn commit_symlink(
-        &self,
+        &mut self,
         link: &Path,
         target: &Path,
         expected_current: Option<PathBuf>,
     ) -> Result<()> {
         validate_path_safety(link)?;
+        let initial_physical_path = self.physical_creation_path(link)?;
         if let Some(parent) = link.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|e| ConfigError::io(parent, e))?;
         }
+        let physical_path = self.physical_creation_path(link)?.or(initial_physical_path);
         // Replace only when the link matches the expected owned target
         // (MUT-02/MUT-06) and has not changed since prepare (§4.2).
         if link.exists() || std::fs::symlink_metadata(link).is_ok() {
@@ -1996,7 +2497,8 @@ impl Transaction {
                         }
                     }
                 }
-                std::fs::remove_file(link).map_err(|e| ConfigError::io(link, e))?;
+                Self::remove_link_at(link).map_err(|e| ConfigError::io(link, e))?;
+                self.step_mutated = true;
             } else {
                 return Err(ConfigError::io(
                     link,
@@ -2039,17 +2541,21 @@ impl Transaction {
                     .map_err(|e| ConfigError::io(link, e))?;
             }
         }
+        if let Some(physical) = physical_path {
+            self.created_link_physical_paths
+                .push((physical, target.to_path_buf()));
+        }
+        self.step_mutated = true;
         self.inject(Point::ParentSync)?;
         sync_parent(link)?;
         Ok(())
     }
 
-    fn commit_remove_file(&self, path: &Path) -> Result<()> {
+    fn commit_remove_file(&mut self, path: &Path) -> Result<()> {
         // Removing a file that changed since prepare would destroy a
-        // foreign edit; abort instead (§4.2).
-        if let Some(expected) = self.expected_states.get(path)
-            && expected.exists
-        {
+        // foreign edit; abort instead (§4.2). No `exists` guard: a file
+        // appearing after prepare (expected absent) is a conflict too.
+        if let Some(expected) = self.expected_states.get(path) {
             let current = snapshot(path);
             if is_modified(expected, &current) {
                 return Err(ConfigError::concurrent_modification(
@@ -2062,18 +2568,18 @@ impl Transaction {
         if !path.exists() && std::fs::symlink_metadata(path).is_err() {
             return Ok(());
         }
-        std::fs::remove_file(path).map_err(|e| ConfigError::io(path, e))?;
+        Self::remove_link_at(path).map_err(|e| ConfigError::io(path, e))?;
+        self.step_mutated = true;
         self.inject(Point::ParentSync)?;
         sync_parent(path)?;
         Ok(())
     }
 
-    fn commit_quarantine_move(&self, from: &Path, to: &Path) -> Result<()> {
+    fn commit_quarantine_move(&mut self, from: &Path, to: &Path) -> Result<()> {
         // A file that changed since prepare would move a foreign edit out
-        // of reach; abort instead (§4.2).
-        if let Some(expected) = self.expected_states.get(from)
-            && expected.exists
-        {
+        // of reach; abort instead (§4.2). No `exists` guard: a source
+        // appearing after prepare is a conflict, not its to move.
+        if let Some(expected) = self.expected_states.get(from) {
             let current = snapshot(from);
             if is_modified(expected, &current) {
                 return Err(ConfigError::concurrent_modification(
@@ -2083,7 +2589,10 @@ impl Transaction {
                 ));
             }
         }
-        crate::quarantine::move_to_quarantine_with_dest(from, to, self.id.as_str())?;
+        let entry = crate::quarantine::move_to_quarantine_with_dest(from, to, self.id.as_str())?;
+        self.quarantine_dests
+            .insert(from.to_path_buf(), entry.quarantine_path);
+        self.step_mutated = true;
         Ok(())
     }
 
@@ -2157,6 +2666,91 @@ impl Transaction {
         Ok(self.rollback_with_filter(&committed))
     }
 
+    /// Remove the link itself; Windows wants `remove_dir` on a dir link.
+    fn remove_link_at(path: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink_dir()) {
+                return std::fs::remove_dir(path);
+            }
+        }
+        std::fs::remove_file(path)
+    }
+
+    /// Remove a path this transaction created; `true` when it is gone.
+    fn remove_created_path(path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+            Ok(meta) => {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    std::fs::remove_dir(path).is_ok()
+                } else {
+                    Self::remove_link_at(path).is_ok()
+                }
+            }
+        }
+    }
+
+    /// Recreate a replaced symlink at its prior target, link itself removed
+    /// first; `true` only when the link now carries that target.
+    fn recreate_symlink(link: &Path, target: &Path) -> bool {
+        if let Ok(meta) = std::fs::symlink_metadata(link)
+            && (!meta.file_type().is_symlink() || Self::remove_link_at(link).is_err())
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            if std::os::unix::fs::symlink(target, link).is_err() {
+                return false;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                link.parent()
+                    .map(|p| p.join(target))
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| target.to_path_buf())
+            };
+            let made = if resolved.is_dir() {
+                std::os::windows::fs::symlink_dir(&resolved, link)
+            } else {
+                std::os::windows::fs::symlink_file(&resolved, link)
+            };
+            if made.is_err() {
+                return false;
+            }
+        }
+        // Windows creation stored the resolved absolute form; accept it too.
+        std::fs::read_link(link).is_ok_and(|current| {
+            current == target
+                || link
+                    .parent()
+                    .is_some_and(|parent| parent.join(target) == current)
+        })
+    }
+
+    /// Move a quarantined entry back to its original path from the
+    /// destination recorded when its move committed.
+    fn move_back_quarantine(&self, from: &Path, dest: &Path) -> bool {
+        let entry = crate::quarantine::QuarantineEntry {
+            original_path: from.to_path_buf(),
+            quarantine_path: dest.to_path_buf(),
+            operation_id: self.id.as_str().to_owned(),
+            recoverable: true,
+            digest: None,
+            size: None,
+            same_filesystem: true,
+        };
+        crate::quarantine::restore_from_quarantine(&entry).is_ok()
+            && std::fs::symlink_metadata(from).is_ok()
+    }
+
     #[expect(
         clippy::excessive_nesting,
         reason = "rollback restores per-file with nested verification"
@@ -2169,8 +2763,59 @@ impl Transaction {
             .iter()
             .map(|e| (e.original_path.clone(), e))
             .collect();
+        let step_by_path: HashMap<PathBuf, &FileAction> = self
+            .steps
+            .iter()
+            .map(|step| (step.primary_path().to_path_buf(), step))
+            .collect();
 
         for path in committed.iter().rev() {
+            let step = step_by_path.get(path).copied();
+            // A replaced symlink rolls back to its prior target, not deletion.
+            if let Some(FileAction::Symlink { link, .. }) = step {
+                let prior = self.prior_symlink_targets.get(link).or_else(|| {
+                    self.expected_states
+                        .get(link)
+                        .and_then(|snap| snap.symlink_target.as_ref())
+                });
+                let restored = match prior {
+                    Some(prior_target) => Self::recreate_symlink(link, prior_target),
+                    None => Self::remove_created_path(link),
+                };
+                if restored {
+                    rolled_back.push(path.clone());
+                } else {
+                    residuals.push(path.clone());
+                }
+                continue;
+            }
+            // A directory that stood before prepare is never removed.
+            if let Some(FileAction::CreateDir { path: dir }) = step
+                && self.pre_existing_dirs.contains(dir)
+            {
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+                    rolled_back.push(path.clone());
+                } else {
+                    residuals.push(path.clone());
+                }
+                continue;
+            }
+            // A quarantined directory or symlink (no file backup) moves back
+            // from the destination recorded at commit.
+            if let Some(FileAction::QuarantineMove { from, .. }) = step
+                && !backup_map.contains_key(path)
+            {
+                let restored = match self.quarantine_dests.get(from) {
+                    Some(dest) => self.move_back_quarantine(from, dest),
+                    None => std::fs::symlink_metadata(path).is_ok(),
+                };
+                if restored {
+                    rolled_back.push(path.clone());
+                } else {
+                    residuals.push(path.clone());
+                }
+                continue;
+            }
             if let Some(entry) = backup_map.get(path) {
                 if !matches!(verify_backup(entry), Ok(true)) {
                     residuals.push(path.clone());
@@ -2197,28 +2842,13 @@ impl Transaction {
                     }
                     Err(_) => residuals.push(path.clone()),
                 }
+            } else if Self::remove_created_path(path) {
+                // No backup means a creation: remove it if it exists. A
+                // created directory goes through `remove_dir` in the helper;
+                // a pre-existing one was handled above and never reaches it.
+                rolled_back.push(path.clone());
             } else {
-                // No backup means a creation: remove it if it exists.
-                if path.exists() || std::fs::symlink_metadata(path).is_ok() {
-                    let meta_res = std::fs::symlink_metadata(path);
-                    if let Ok(meta) = meta_res {
-                        if meta.is_dir() {
-                            match std::fs::remove_dir(path) {
-                                Ok(()) => rolled_back.push(path.clone()),
-                                Err(_) => residuals.push(path.clone()),
-                            }
-                        } else {
-                            match std::fs::remove_file(path) {
-                                Ok(()) => rolled_back.push(path.clone()),
-                                Err(_) => residuals.push(path.clone()),
-                            }
-                        }
-                    } else {
-                        residuals.push(path.clone());
-                    }
-                } else {
-                    rolled_back.push(path.clone());
-                }
+                residuals.push(path.clone());
             }
         }
 
@@ -2274,9 +2904,12 @@ impl Transaction {
                     ));
                 }
                 // Nothing residual means the journal has nothing to recover;
-                // otherwise it stays for startup recovery.
+                // otherwise it stays for startup recovery. A failed journal
+                // write leaves the on-disk phase stale, so it stays too:
+                // recovery from recorded backups is idempotent.
                 if let Some(rollback) = &self.partial_rollback
                     && rollback.residuals.is_empty()
+                    && !self.journal_failed
                 {
                     self.clear_journal();
                 }
@@ -2423,6 +3056,10 @@ mod tests {
         OperationId::new("a/b").unwrap_err();
         OperationId::new("a\\b").unwrap_err();
         OperationId::new("a:b").unwrap_err();
+        OperationId::new(".").unwrap_err();
+        OperationId::new("..").unwrap_err();
+        OperationId::new("a\0b").unwrap_err();
+        OperationId::new("a\nb").unwrap_err();
         OperationId::new("ok-123").unwrap();
     }
 
@@ -2738,7 +3375,7 @@ mod tests {
     fn commit_failure_surfaces_intermediate_rollback_in_outcome() {
         let root = tmp_root();
         // A pre-existing non-empty directory: committed as a CreateDir step,
-        // but rollback cannot undo it with remove_dir.
+        // and rollback must preserve it (with its foreign file) untouched.
         let dir = root.join("preexisting-dir");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("foreign.txt"), b"foreign").unwrap();
@@ -2782,16 +3419,18 @@ mod tests {
             "rollback must restore the pre-transaction bytes"
         );
         assert!(
-            rollback.residuals.contains(&dir),
-            "the path rollback could not undo must be reported as residual: {rollback:?}"
+            rollback.rolled_back.contains(&dir),
+            "a pre-existing directory rolls back as preserved, not removed: {rollback:?}"
         );
         assert!(
-            outcome
-                .diagnostics_redacted
-                .iter()
-                .any(|d| d.contains(&dir.display().to_string())),
-            "residual paths must reach the diagnostics: {:?}",
-            outcome.diagnostics_redacted
+            rollback.residuals.is_empty(),
+            "nothing here is residual once the dir is preserved: {rollback:?}"
+        );
+        assert!(dir.is_dir(), "the pre-existing directory survives rollback");
+        assert_eq!(
+            std::fs::read(dir.join("foreign.txt")).unwrap(),
+            b"foreign",
+            "foreign content in the pre-existing directory survives"
         );
 
         drop(std::fs::remove_file(dir.join("foreign.txt")));
@@ -5943,5 +6582,1104 @@ mod tests {
         assert!(outcome.success, "{:?}", outcome.diagnostics_redacted);
         let mode = std::fs::metadata(&referent).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the mode stayed behind on the link's path");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_step_parent_dir_target_escaping_roots_is_refused() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let inner = root.join("root");
+        std::fs::create_dir_all(&inner).unwrap();
+        let txn = Transaction::new(
+            OperationId::new("op-link-dotdot").unwrap(),
+            vec![FileAction::Symlink {
+                link: inner.join("asset"),
+                target: PathBuf::from("../outside_missing"),
+                expected_current: None,
+            }],
+        )
+        .with_symlink_follow_roots(vec![inner.clone()]);
+        let err = txn.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "a `..` target leaving the root must be refused: {err:?}"
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_step_target_through_symlinked_prefix_dotdot_escaping_roots_is_refused() {
+        let base = tmp_root();
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.join("sub"), root.join("linkdir")).unwrap();
+        // `escaped` does not exist yet: lexical collapse would invent root/escaped.
+        let txn = Transaction::new(
+            OperationId::new("op-link-symlinked-dotdot").unwrap(),
+            vec![FileAction::Symlink {
+                link: root.join("asset"),
+                target: PathBuf::from("linkdir/../escaped"),
+                expected_current: None,
+            }],
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "a `..` after a symlinked prefix escaping the roots must be refused: {err:?}"
+        );
+        let mut txn_execute = Transaction::new(
+            OperationId::new("op-link-symlinked-dotdot-exec").unwrap(),
+            vec![FileAction::Symlink {
+                link: root.join("asset"),
+                target: PathBuf::from("linkdir/../escaped"),
+                expected_current: None,
+            }],
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let outcome = txn_execute.execute().unwrap();
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert!(
+            std::fs::symlink_metadata(root.join("asset")).is_err(),
+            "execute must not create the escaping link"
+        );
+        // The same escape to an existing referent is refused too.
+        std::fs::write(outside.join("escaped"), b"escaped").unwrap();
+        let txn_existing = Transaction::new(
+            OperationId::new("op-link-symlinked-dotdot-existing").unwrap(),
+            vec![FileAction::Symlink {
+                link: root.join("asset"),
+                target: PathBuf::from("linkdir/../escaped"),
+                expected_current: None,
+            }],
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn_existing.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "an existing escaped referent must be refused: {err:?}"
+        );
+        // A symlink loop in the target fails closed.
+        std::os::unix::fs::symlink("loop-b", root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", root.join("loop-b")).unwrap();
+        let txn_loop = Transaction::new(
+            OperationId::new("op-link-loop").unwrap(),
+            vec![FileAction::Symlink {
+                link: root.join("asset"),
+                target: PathBuf::from("loop-a/file"),
+                expected_current: None,
+            }],
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn_loop.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "a looping target must fail closed: {err:?}"
+        );
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_step_target_dotdot_staying_in_roots_succeeds() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::os::unix::fs::symlink(root.join("b"), root.join("a")).unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("linkdir")).unwrap();
+        // Plain `sub/../ok` and chained `linkdir/../ok` both land at root/ok.
+        for (id, link_name, target) in [
+            ("op-link-dotdot-ok", "asset-plain", "sub/../ok"),
+            ("op-link-dotdot-chain", "asset-chain", "linkdir/../ok"),
+        ] {
+            let mut txn = Transaction::new(
+                OperationId::new(id).unwrap(),
+                vec![FileAction::Symlink {
+                    link: root.join(link_name),
+                    target: PathBuf::from(target),
+                    expected_current: None,
+                }],
+            )
+            .with_symlink_follow_roots(vec![root.clone()]);
+            assert!(
+                txn.validate_plan().is_ok(),
+                "target {target} stays in roots"
+            );
+            let outcome = txn.execute().unwrap();
+            assert!(outcome.success, "{:?}", outcome.diagnostics_redacted);
+            assert_eq!(
+                std::fs::read_link(root.join(link_name)).unwrap(),
+                PathBuf::from(target)
+            );
+        }
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct SwapRedirectorLink {
+        link: PathBuf,
+        swapped: Mutex<bool>,
+    }
+
+    #[cfg(unix)]
+    impl Injector for SwapRedirectorLink {
+        fn inject(&self, point: Point) -> Result<()> {
+            if point != Point::ParentSync {
+                return Ok(());
+            }
+            let mut swapped = match self.swapped.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if *swapped
+                || !matches!(
+                    std::fs::symlink_metadata(&self.link),
+                    Ok(meta) if meta.file_type().is_symlink()
+                )
+            {
+                return Ok(());
+            }
+            *swapped = true;
+            std::fs::remove_file(&self.link).map_err(|e| ConfigError::io(&self.link, e))?;
+            std::os::unix::fs::symlink(".", &self.link)
+                .map_err(|e| ConfigError::io(&self.link, e))?;
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn composed_symlink_plan_escaping_through_planned_redirector_is_refused() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(base.join("escaped"), b"outside").unwrap();
+        let steps = vec![
+            FileAction::Symlink {
+                link: root.join("a"),
+                target: PathBuf::from("b/../escaped"),
+                expected_current: None,
+            },
+            FileAction::Symlink {
+                link: root.join("b"),
+                target: PathBuf::from("."),
+                expected_current: None,
+            },
+        ];
+        let txn = Transaction::new(
+            OperationId::new("op-composed-escape").unwrap(),
+            steps.clone(),
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "composed escape must be refused at plan time: {err:?}"
+        );
+        let mut txn_execute =
+            Transaction::new(OperationId::new("op-composed-escape-exec").unwrap(), steps)
+                .with_symlink_follow_roots(vec![root.clone()]);
+        let outcome = txn_execute.execute().unwrap();
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert!(
+            outcome
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("symlink follow refused")),
+            "execute must refuse as a symlink escape: {:?}",
+            outcome.diagnostics_redacted
+        );
+        assert!(
+            std::fs::symlink_metadata(root.join("a")).is_err()
+                && std::fs::symlink_metadata(root.join("b")).is_err(),
+            "neither composed link may be left behind"
+        );
+        assert_eq!(std::fs::read(base.join("escaped")).unwrap(), b"outside");
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn composed_symlink_loop_is_refused_at_plan_time() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let txn = Transaction::new(
+            OperationId::new("op-composed-loop").unwrap(),
+            vec![
+                FileAction::Symlink {
+                    link: root.join("a"),
+                    target: PathBuf::from("b"),
+                    expected_current: None,
+                },
+                FileAction::Symlink {
+                    link: root.join("b"),
+                    target: PathBuf::from("a"),
+                    expected_current: None,
+                },
+            ],
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "a planned symlink loop must fail closed: {err:?}"
+        );
+        assert!(std::fs::symlink_metadata(root.join("a")).is_err());
+        assert!(std::fs::symlink_metadata(root.join("b")).is_err());
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn composed_valid_symlink_plan_still_succeeds() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("file"), b"inside").unwrap();
+        let mut txn = Transaction::new(
+            OperationId::new("op-composed-valid").unwrap(),
+            vec![
+                FileAction::Symlink {
+                    link: root.join("a"),
+                    target: PathBuf::from("b/file"),
+                    expected_current: None,
+                },
+                FileAction::Symlink {
+                    link: root.join("b"),
+                    target: PathBuf::from("sub"),
+                    expected_current: None,
+                },
+            ],
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        txn.validate_plan().unwrap();
+        let outcome = txn.execute().unwrap();
+        assert!(outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert_eq!(
+            std::fs::read_link(root.join("a")).unwrap(),
+            PathBuf::from("b/file")
+        );
+        assert_eq!(
+            std::fs::read_link(root.join("b")).unwrap(),
+            PathBuf::from("sub")
+        );
+        assert_eq!(std::fs::read(root.join("a")).unwrap(), b"inside");
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn composed_write_through_planned_escaping_link_is_refused() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(base.join("escaped"), b"outside").unwrap();
+        let txn = Transaction::new(
+            OperationId::new("op-composed-write-through").unwrap(),
+            vec![
+                FileAction::Write {
+                    path: root.join("x").join("file.json"),
+                    content: b"{}".to_vec(),
+                    kind: DocumentKind::StrictJson,
+                },
+                FileAction::Symlink {
+                    link: root.join("x"),
+                    target: PathBuf::from("b/../escaped"),
+                    expected_current: None,
+                },
+                FileAction::Symlink {
+                    link: root.join("b"),
+                    target: PathBuf::from("."),
+                    expected_current: None,
+                },
+            ],
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "a write through a planned escaping link must be refused: {err:?}"
+        );
+        assert!(std::fs::symlink_metadata(root.join("x")).is_err());
+        assert!(std::fs::symlink_metadata(root.join("b")).is_err());
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_order_planned_repair_does_not_mask_live_escape() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("a")).unwrap();
+        let steps = vec![
+            FileAction::Symlink {
+                link: root.join("0"),
+                target: PathBuf::from("a"),
+                expected_current: None,
+            },
+            FileAction::Symlink {
+                link: root.join("0").join("c"),
+                target: PathBuf::from("."),
+                expected_current: None,
+            },
+            FileAction::Symlink {
+                link: root.join("a"),
+                target: PathBuf::from("sub"),
+                expected_current: None,
+            },
+        ];
+        let txn = Transaction::new(
+            OperationId::new("op-commit-order-mask").unwrap(),
+            steps.clone(),
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "a step committing before the repair must see the live escape: {err:?}"
+        );
+        let mut txn_execute = Transaction::new(
+            OperationId::new("op-commit-order-mask-exec").unwrap(),
+            steps,
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let outcome = txn_execute.execute().unwrap();
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert!(
+            std::fs::symlink_metadata(base.join("c")).is_err(),
+            "no link may be created outside the root"
+        );
+        assert_eq!(
+            std::fs::read_link(root.join("a")).unwrap(),
+            PathBuf::from("..")
+        );
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_order_write_under_planned_repair_does_not_escape() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("a")).unwrap();
+        let steps = vec![
+            FileAction::Symlink {
+                link: root.join("0"),
+                target: PathBuf::from("a"),
+                expected_current: None,
+            },
+            FileAction::Write {
+                path: root.join("0").join("c").join("file"),
+                content: b"{}".to_vec(),
+                kind: DocumentKind::StrictJson,
+            },
+            FileAction::Symlink {
+                link: root.join("a"),
+                target: PathBuf::from("sub"),
+                expected_current: None,
+            },
+        ];
+        let txn = Transaction::new(
+            OperationId::new("op-commit-order-write").unwrap(),
+            steps.clone(),
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "a write committing before the repair must see the live escape: {err:?}"
+        );
+        let mut txn_execute = Transaction::new(
+            OperationId::new("op-commit-order-write-exec").unwrap(),
+            steps,
+        )
+        .with_symlink_follow_roots(vec![root]);
+        let outcome = txn_execute.execute().unwrap();
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert!(
+            std::fs::symlink_metadata(base.join("c")).is_err(),
+            "staging must not create a directory outside the root"
+        );
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_planned_link_escape_is_refused_at_plan_time() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let steps = vec![
+            FileAction::Symlink {
+                link: root.join("a"),
+                target: PathBuf::from("sub"),
+                expected_current: None,
+            },
+            FileAction::Symlink {
+                link: root.join("a").join("b"),
+                target: PathBuf::from(".."),
+                expected_current: None,
+            },
+            FileAction::Symlink {
+                link: root.join("a").join("b").join("c"),
+                target: PathBuf::from("../../escaped"),
+                expected_current: None,
+            },
+        ];
+        let txn = Transaction::new(
+            OperationId::new("op-nested-planned-escape").unwrap(),
+            steps.clone(),
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "a nested planned link must be caught at plan time: {err:?}"
+        );
+        let mut txn_execute = Transaction::new(
+            OperationId::new("op-nested-planned-escape-exec").unwrap(),
+            steps,
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let outcome = txn_execute.execute().unwrap();
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert!(std::fs::symlink_metadata(root.join("a")).is_err());
+        assert!(std::fs::symlink_metadata(base.join("escaped")).is_err());
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_then_use_in_commit_order_succeeds() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("file"), b"inside").unwrap();
+        std::os::unix::fs::symlink("..", root.join("a")).unwrap();
+        let mut txn = Transaction::new(
+            OperationId::new("op-repair-then-use").unwrap(),
+            vec![
+                FileAction::Symlink {
+                    link: root.join("a"),
+                    target: PathBuf::from("sub"),
+                    expected_current: None,
+                },
+                FileAction::Symlink {
+                    link: root.join("z"),
+                    target: PathBuf::from("a/file"),
+                    expected_current: None,
+                },
+            ],
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        txn.validate_plan().unwrap();
+        let outcome = txn.execute().unwrap();
+        assert!(outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert_eq!(
+            std::fs::read_link(root.join("a")).unwrap(),
+            PathBuf::from("sub")
+        );
+        assert_eq!(
+            std::fs::read_link(root.join("z")).unwrap(),
+            PathBuf::from("a/file")
+        );
+        assert_eq!(std::fs::read(root.join("z")).unwrap(), b"inside");
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirector_swapped_in_during_commit_is_caught_by_post_commit_recheck() {
+        let base = tmp_root();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(base.join("escaped"), b"outside").unwrap();
+        let injector = Arc::new(SwapRedirectorLink {
+            link: root.join("b"),
+            swapped: Mutex::new(false),
+        });
+        let swapped_probe = Arc::clone(&injector);
+        let mut txn = Transaction::new(
+            OperationId::new("op-composed-swap").unwrap(),
+            vec![
+                FileAction::Symlink {
+                    link: root.join("a"),
+                    target: PathBuf::from("b/../escaped"),
+                    expected_current: None,
+                },
+                FileAction::Symlink {
+                    link: root.join("b"),
+                    target: PathBuf::from("sub"),
+                    expected_current: None,
+                },
+            ],
+        )
+        .with_symlink_follow_roots(vec![root.clone()])
+        .with_injector(injector);
+        let outcome = txn.execute().unwrap();
+        let swapped = match swapped_probe.swapped.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        assert!(swapped, "the injector must have swapped the redirector");
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert!(
+            outcome
+                .diagnostics_redacted
+                .iter()
+                .any(|d| d.contains("symlink follow refused")),
+            "post-commit recheck must refuse the swapped escape: {:?}",
+            outcome.diagnostics_redacted
+        );
+        assert!(
+            std::fs::symlink_metadata(root.join("a")).is_err()
+                && std::fs::symlink_metadata(root.join("b")).is_err(),
+            "rollback must leave neither escaping link behind"
+        );
+        assert_eq!(std::fs::read(base.join("escaped")).unwrap(), b"outside");
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_through_intermediate_symlink_escaping_roots_is_refused() {
+        let base = tmp_root();
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linkdir")).unwrap();
+        let txn = Transaction::new(
+            OperationId::new("op-intermediate-link").unwrap(),
+            vec![FileAction::Write {
+                path: root.join("linkdir").join("file.json"),
+                content: b"{}".to_vec(),
+                kind: DocumentKind::StrictJson,
+            }],
+        )
+        .with_symlink_follow_roots(vec![root.clone()]);
+        let err = txn.validate_plan().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::SymlinkFollowRefused { .. }),
+            "an intermediate link out of the roots must be refused: {err:?}"
+        );
+        assert!(!outside.join("file.json").exists());
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn post_rename_failure_rolls_back_the_mutated_step_too() {
+        for point in [Point::ParentSync, Point::ReadBackVerify] {
+            let root = tmp_root();
+            std::fs::create_dir_all(&root).unwrap();
+            let a = root.join("a.json");
+            let b = root.join("b.json");
+            let c = root.join("c.json");
+            std::fs::write(&a, b"{\"a\":1}").unwrap();
+            std::fs::write(&b, b"{\"b\":1}").unwrap();
+            std::fs::write(&c, b"{\"c\":1}").unwrap();
+            let mut txn = Transaction::new(
+                OperationId::new("op-post-rename").unwrap(),
+                vec![
+                    FileAction::Write {
+                        path: a.clone(),
+                        content: b"{\"a\":2}".to_vec(),
+                        kind: DocumentKind::StrictJson,
+                    },
+                    FileAction::Write {
+                        path: b.clone(),
+                        content: b"{\"b\":2}".to_vec(),
+                        kind: DocumentKind::StrictJson,
+                    },
+                    FileAction::Write {
+                        path: c.clone(),
+                        content: b"{\"c\":2}".to_vec(),
+                        kind: DocumentKind::StrictJson,
+                    },
+                ],
+            )
+            .with_injector(FailAtPoint::new(point, 2));
+            let outcome = txn.execute().unwrap();
+            assert!(!outcome.success, "{point} failure on step 2 must fail");
+            assert_eq!(
+                std::fs::read(&a).unwrap(),
+                b"{\"a\":1}",
+                "{point}: step 1 rolled back"
+            );
+            assert_eq!(
+                std::fs::read(&b).unwrap(),
+                b"{\"b\":1}",
+                "{point}: mutated step 2 rolled back"
+            );
+            assert_eq!(
+                std::fs::read(&c).unwrap(),
+                b"{\"c\":1}",
+                "{point}: step 3 never landed"
+            );
+            drop(std::fs::remove_dir_all(&root));
+        }
+    }
+
+    #[derive(Debug)]
+    struct EditTargetAndDeleteStagedAtRecheck {
+        root: PathBuf,
+        target: PathBuf,
+        calls: Mutex<usize>,
+    }
+
+    impl Injector for EditTargetAndDeleteStagedAtRecheck {
+        fn inject(&self, point: Point) -> Result<()> {
+            if point != Point::ConflictRecheck {
+                return Ok(());
+            }
+            let mut calls = match self.calls.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *calls = calls.saturating_add(1);
+            if *calls == 2 {
+                std::fs::write(&self.target, b"{\"b\":99}")
+                    .map_err(|e| ConfigError::io(&self.target, e))?;
+                let entries =
+                    std::fs::read_dir(&self.root).map_err(|e| ConfigError::io(&self.root, e))?;
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".tmp.b.json.")
+                    {
+                        let staged = entry.path();
+                        std::fs::remove_file(&staged).map_err(|e| ConfigError::io(&staged, e))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn vanished_staged_temp_does_not_turn_pre_mutation_conflict_into_mutated_step() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.json");
+        let b = root.join("b.json");
+        std::fs::write(&a, b"{\"a\":1}").unwrap();
+        std::fs::write(&b, b"{\"b\":1}").unwrap();
+        let injector = Arc::new(EditTargetAndDeleteStagedAtRecheck {
+            root: root.path().to_path_buf(),
+            target: b.clone(),
+            calls: Mutex::new(0),
+        });
+        let mut txn = Transaction::new(
+            OperationId::new("op-vanished-temp").unwrap(),
+            vec![
+                FileAction::Write {
+                    path: a.clone(),
+                    content: b"{\"a\":2}".to_vec(),
+                    kind: DocumentKind::StrictJson,
+                },
+                FileAction::Write {
+                    path: b.clone(),
+                    content: b"{\"b\":2}".to_vec(),
+                    kind: DocumentKind::StrictJson,
+                },
+            ],
+        )
+        .with_injector(injector);
+        let outcome = txn.execute().unwrap();
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert_eq!(
+            std::fs::read(&a).unwrap(),
+            b"{\"a\":1}",
+            "the committed step still rolls back"
+        );
+        assert_eq!(
+            std::fs::read(&b).unwrap(),
+            b"{\"b\":99}",
+            "a pre-mutation refusal must not restore over the foreign edit"
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn mid_commit_journal_failure_after_step_one_rolls_it_back() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let jroot = root.join(".superai").join("journal");
+        let a = root.join("a.json");
+        let b = root.join("b.json");
+        std::fs::write(&a, b"{\"a\":1}").unwrap();
+        std::fs::write(&b, b"{\"b\":1}").unwrap();
+        // JournalCommit calls: commit start (1), step 1 (2), step 2 (3).
+        let mut txn = Transaction::new(
+            OperationId::new("op-journal-mid-commit").unwrap(),
+            vec![
+                FileAction::Write {
+                    path: a.clone(),
+                    content: b"{\"a\":2}".to_vec(),
+                    kind: DocumentKind::StrictJson,
+                },
+                FileAction::Write {
+                    path: b.clone(),
+                    content: b"{\"b\":2}".to_vec(),
+                    kind: DocumentKind::StrictJson,
+                },
+            ],
+        )
+        .with_journal(jroot)
+        .with_injector(FailAtPoint::new(Point::JournalCommit, 3));
+        let outcome = txn.execute().unwrap();
+        assert!(!outcome.success);
+        assert_eq!(
+            std::fs::read(&a).unwrap(),
+            b"{\"a\":1}",
+            "step 1 must be compensated when the step-2 journal write fails"
+        );
+        assert_eq!(std::fs::read(&b).unwrap(), b"{\"b\":1}");
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_symlink_is_restored_to_its_prior_target_on_rollback() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.json");
+        std::fs::write(&a, b"{\"a\":1}").unwrap();
+        let old_referent = root.join("old.json");
+        let new_referent = root.join("new.json");
+        std::fs::write(&old_referent, b"old").unwrap();
+        std::fs::write(&new_referent, b"new").unwrap();
+        let link = root.join("asset");
+        std::os::unix::fs::symlink(&old_referent, &link).unwrap();
+        // Write commits (ParentSync 1), the symlink lands and its parent
+        // sync fails (ParentSync 2): both steps must roll back.
+        let mut txn = Transaction::new(
+            OperationId::new("op-link-restore").unwrap(),
+            vec![
+                FileAction::Write {
+                    path: a.clone(),
+                    content: b"{\"a\":2}".to_vec(),
+                    kind: DocumentKind::StrictJson,
+                },
+                FileAction::Symlink {
+                    link: link.clone(),
+                    target: new_referent,
+                    expected_current: None,
+                },
+            ],
+        )
+        .with_injector(FailAtPoint::new(Point::ParentSync, 2));
+        let outcome = txn.execute().unwrap();
+        assert!(!outcome.success);
+        assert_eq!(std::fs::read(&a).unwrap(), b"{\"a\":1}");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            old_referent,
+            "the original symlink target must be recreated, not deleted"
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn create_dir_on_preexisting_empty_dir_is_preserved_on_rollback() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("already-there");
+        std::fs::create_dir(&dir).unwrap();
+        let a = root.join("a.json");
+        let mut txn = Transaction::new(
+            OperationId::new("op-createdir-preexisting").unwrap(),
+            vec![
+                FileAction::CreateDir { path: dir.clone() },
+                FileAction::Write {
+                    path: a.clone(),
+                    content: b"{}".to_vec(),
+                    kind: DocumentKind::StrictJson,
+                },
+            ],
+        )
+        .with_injector(FailAtPoint::new(Point::ParentSync, 1));
+        let outcome = txn.execute().unwrap();
+        assert!(!outcome.success);
+        assert!(
+            dir.is_dir(),
+            "a pre-existing directory must survive rollback"
+        );
+        assert!(!a.exists(), "the mutated creation is removed by rollback");
+        let rollback = outcome.rollback.expect("rollback reported");
+        assert!(rollback.rolled_back.contains(&dir), "{rollback:?}");
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn quarantine_move_of_a_directory_is_restored_from_quarantine_on_rollback() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.json");
+        std::fs::write(&a, b"{\"a\":1}").unwrap();
+        let r = root.join("r.json");
+        std::fs::write(&r, b"{\"r\":1}").unwrap();
+        let src_dir = root.join("moved-dir");
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::write(src_dir.join("sub").join("leaf.txt"), b"leaf").unwrap();
+        let op = "op-quarantine-restore";
+        let qdest = crate::quarantine::quarantine_dir(op)
+            .unwrap()
+            .join("moved-dir");
+        // Sorted order: Write, QuarantineMove, RemoveFile. ParentSync 1 is
+        // the write; ParentSync 2 fails the removal after it landed.
+        let mut txn = Transaction::new(
+            OperationId::new(op).unwrap(),
+            vec![
+                FileAction::Write {
+                    path: a.clone(),
+                    content: b"{\"a\":2}".to_vec(),
+                    kind: DocumentKind::StrictJson,
+                },
+                FileAction::QuarantineMove {
+                    from: src_dir.clone(),
+                    to: qdest.clone(),
+                },
+                FileAction::RemoveFile { path: r.clone() },
+            ],
+        )
+        .with_injector(FailAtPoint::new(Point::ParentSync, 2));
+        let outcome = txn.execute().unwrap();
+        assert!(!outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert_eq!(std::fs::read(&a).unwrap(), b"{\"a\":1}");
+        assert_eq!(
+            std::fs::read(&r).unwrap(),
+            b"{\"r\":1}",
+            "the removed file is restored"
+        );
+        assert!(
+            src_dir.is_dir(),
+            "the quarantined directory must move back, not strand in quarantine"
+        );
+        assert_eq!(
+            std::fs::read(src_dir.join("sub").join("leaf.txt")).unwrap(),
+            b"leaf"
+        );
+        assert!(
+            std::fs::symlink_metadata(&qdest).is_err(),
+            "the quarantine copy was moved back, not copied"
+        );
+        drop(std::fs::remove_dir_all(&root));
+        drop(std::fs::remove_dir_all(
+            crate::quarantine::quarantine_dir(op).unwrap(),
+        ));
+    }
+
+    #[test]
+    fn remove_file_appearing_after_prepare_is_a_conflict_not_a_deletion() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("victim.json");
+        let mut txn = Transaction::new(
+            OperationId::new("op-remove-appeared").unwrap(),
+            vec![FileAction::RemoveFile {
+                path: target.clone(),
+            }],
+        );
+        txn.prepare().unwrap();
+        std::fs::write(&target, b"foreign").unwrap();
+        let err = txn.commit().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::ConcurrentModification { .. }),
+            "expected ConcurrentModification, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+        drop(std::fs::remove_dir_all(&root));
+
+        // Same shape through QuarantineMove: a source appearing after
+        // prepare is refused, never moved into quarantine.
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("appeared.json");
+        let dest = crate::quarantine::quarantine_dir("op-quarantine-appeared")
+            .unwrap()
+            .join("appeared.json");
+        let mut txn = Transaction::new(
+            OperationId::new("op-quarantine-appeared").unwrap(),
+            vec![FileAction::QuarantineMove {
+                from: source.clone(),
+                to: dest,
+            }],
+        );
+        txn.prepare().unwrap();
+        std::fs::write(&source, b"foreign").unwrap();
+        let err = txn.commit().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::ConcurrentModification { .. }),
+            "expected ConcurrentModification, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"foreign");
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn double_prepare_stages_once_and_execute_reuses_it() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("a.json");
+        std::fs::write(&target, b"{\"a\":1}").unwrap();
+        let mut txn = Transaction::new(
+            OperationId::new("op-double-prepare").unwrap(),
+            vec![FileAction::Write {
+                path: target.clone(),
+                content: b"{\"a\":2}".to_vec(),
+                kind: DocumentKind::StrictJson,
+            }],
+        );
+        txn.prepare().unwrap();
+        let staged_once = txn.staged_temps.clone();
+        let backup_count = txn.backups.len();
+        txn.prepare().unwrap();
+        assert_eq!(
+            txn.staged_temps, staged_once,
+            "second prepare must not restage"
+        );
+        assert_eq!(txn.backups.len(), backup_count);
+        let temps_on_disk = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+            .count();
+        assert_eq!(
+            temps_on_disk,
+            staged_once.len(),
+            "no leaked first-pass temp"
+        );
+        let outcome = txn.execute().unwrap();
+        assert!(outcome.success, "{:?}", outcome.diagnostics_redacted);
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"a\":2}");
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[derive(Debug)]
+    struct EditTargetAtTempWrite {
+        target: PathBuf,
+    }
+
+    impl Injector for EditTargetAtTempWrite {
+        fn inject(&self, point: Point) -> Result<()> {
+            if point == Point::TempWrite {
+                std::fs::write(&self.target, b"foreign edit during staging")
+                    .map_err(|e| ConfigError::io(&self.target, e))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn foreign_edit_during_staging_is_not_adopted_as_the_token() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("a.json");
+        std::fs::write(&target, b"{\"a\":1}").unwrap();
+        let editor = Arc::new(EditTargetAtTempWrite {
+            target: target.clone(),
+        });
+        let mut txn = Transaction::new(
+            OperationId::new("op-staging-toctou").unwrap(),
+            vec![FileAction::Write {
+                path: target.clone(),
+                content: b"{\"a\":2}".to_vec(),
+                kind: DocumentKind::StrictJson,
+            }],
+        )
+        .with_injector(editor);
+        let outcome = txn.execute().unwrap();
+        assert!(
+            !outcome.success,
+            "the staging-window edit must conflict at commit"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"foreign edit during staging",
+            "the foreign edit is preserved, never overwritten"
+        );
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn staged_temp_failure_leaves_no_temp_behind() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("a.cfg");
+        std::fs::write(&target, b"old").unwrap();
+        for point in [Point::TempWrite, Point::TempFlush] {
+            let injector = FailAtPoint::new(point, 1);
+            let res = stage_temp_file(&target, b"secret bytes", Some(injector.as_ref()));
+            assert!(res.is_err(), "failure at {point} must surface");
+            let temps = std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+                .count();
+            assert_eq!(temps, 0, "failure at {point} leaked a staged temp");
+        }
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_temp_is_owner_only_while_bytes_land() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+        #[derive(Debug)]
+        struct ModeAtFlush {
+            dir: PathBuf,
+            seen: Mutex<Vec<u32>>,
+        }
+        impl Injector for ModeAtFlush {
+            fn inject(&self, point: Point) -> Result<()> {
+                if point != Point::TempFlush {
+                    return Ok(());
+                }
+                let Ok(entries) = std::fs::read_dir(&self.dir) else {
+                    return Ok(());
+                };
+                for entry in entries.flatten() {
+                    let is_temp = entry.file_name().to_string_lossy().starts_with(".tmp.");
+                    if is_temp
+                        && let Ok(meta) = std::fs::metadata(entry.path())
+                        && let Ok(mut seen) = self.seen.lock()
+                    {
+                        seen.push(meta.permissions().mode() & 0o777);
+                    }
+                }
+                Ok(())
+            }
+        }
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("kept.cfg");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let probe = ModeAtFlush {
+            dir: root.path().to_path_buf(),
+            seen: Mutex::new(Vec::new()),
+        };
+        let temp = stage_temp_file(&target, b"new secret", Some(&probe)).unwrap();
+        assert_eq!(
+            *probe.seen.lock().unwrap(),
+            vec![0o600],
+            "bytes must land while the temp is owner-only, not at the final 0o644"
+        );
+        let final_mode = std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(final_mode, 0o644, "the final mode lands after the sync");
+        drop(std::fs::remove_file(temp));
+        drop(std::fs::remove_dir_all(&root));
     }
 }

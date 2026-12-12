@@ -113,11 +113,154 @@ fn rollback_logged(transaction: &mut Transaction, op_id: &str) {
     }
 }
 
-fn resolve_config_path(instance: &Instance, adapter: &dyn Adapter) -> PathBuf {
+fn config_kind_for(adapter_kind: crate::adapter::DocumentKind) -> DocumentKind {
+    match adapter_kind {
+        crate::adapter::DocumentKind::Jsonc => DocumentKind::JsonC,
+        crate::adapter::DocumentKind::Toml => DocumentKind::Toml,
+        crate::adapter::DocumentKind::Yaml => DocumentKind::Yaml,
+        _ => DocumentKind::StrictJson,
+    }
+}
+
+/// Set `value` at `segments` in a TOML table, creating parent tables and
+/// preserving the decor of an existing leaf.
+fn set_toml_path(table: &mut toml_edit::Table, segments: &[String], value: &Value) -> Result<()> {
+    let Some((first, rest)) = segments.split_first() else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        let mut item = crate::toml_convert::json_value_to_toml_lenient(value);
+        if let Some(existing) = table.get_mut(first.as_str()) {
+            // A value's decor holds the trailing comment on its line; carry
+            // it onto the new value instead of discarding it with the old.
+            if let (toml_edit::Item::Value(old_value), toml_edit::Item::Value(new_value)) =
+                (&*existing, &mut item)
+            {
+                *new_value.decor_mut() = old_value.decor().clone();
+            }
+            *existing = item;
+        } else {
+            table.insert(first.as_str(), item);
+        }
+        return Ok(());
+    }
+    if table.get(first.as_str()).is_none() {
+        table.insert(
+            first.as_str(),
+            toml_edit::Item::Table(toml_edit::Table::new()),
+        );
+    }
+    match table.get_mut(first.as_str()) {
+        Some(toml_edit::Item::Table(child)) => set_toml_path(child, rest, value),
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
+            set_inline_path(inline, rest, value)
+        }
+        _ => Err(CoreError::Validation {
+            field: "patches.selector".to_owned(),
+            reason: format!(
+                "selector `{}` crosses a non-table value in the toml config",
+                segments.join(".")
+            ),
+        }),
+    }
+}
+
+fn set_inline_path(
+    inline: &mut toml_edit::InlineTable,
+    segments: &[String],
+    value: &Value,
+) -> Result<()> {
+    let Some((first, rest)) = segments.split_first() else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        match crate::toml_convert::json_value_to_toml_lenient(value) {
+            toml_edit::Item::Value(v) => {
+                inline.insert(first.as_str(), v);
+            }
+            toml_edit::Item::Table(t) => {
+                inline.insert(first.as_str(), t.into_inline_table().into());
+            }
+            toml_edit::Item::None | toml_edit::Item::ArrayOfTables(_) => {
+                inline.remove(first.as_str());
+            }
+        }
+        return Ok(());
+    }
+    if inline.get(first.as_str()).is_none() {
+        inline.insert(
+            first.as_str(),
+            toml_edit::Value::InlineTable(toml_edit::InlineTable::new()),
+        );
+    }
+    match inline.get_mut(first.as_str()) {
+        Some(toml_edit::Value::InlineTable(child)) => set_inline_path(child, rest, value),
+        _ => Err(CoreError::Validation {
+            field: "patches.selector".to_owned(),
+            reason: format!(
+                "selector `{}` crosses a non-table value in the toml config",
+                segments.join(".")
+            ),
+        }),
+    }
+}
+
+/// Remove `segments` from a TOML table; a missing key is a no-op.
+fn remove_toml_path(table: &mut toml_edit::Table, segments: &[String]) {
+    let Some((first, rest)) = segments.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        table.remove(first.as_str());
+        return;
+    }
+    match table.get_mut(first.as_str()) {
+        Some(toml_edit::Item::Table(child)) => remove_toml_path(child, rest),
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
+            remove_inline_path(inline, rest);
+        }
+        _ => {}
+    }
+}
+
+fn remove_inline_path(inline: &mut toml_edit::InlineTable, segments: &[String]) {
+    let Some((first, rest)) = segments.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        inline.remove(first.as_str());
+        return;
+    }
+    if let Some(toml_edit::Value::InlineTable(child)) = inline.get_mut(first.as_str()) {
+        remove_inline_path(child, rest);
+    }
+}
+
+/// Apply one auto-applicable edit to a TOML document in place, so comments
+/// and unmodelled keys the value view cannot see survive the update.
+fn apply_toml_edit(doc: &mut toml_edit::DocumentMut, edit: &Edit) -> Result<()> {
+    let Some(segments) = selector_to_path(&edit.selector) else {
+        return Err(CoreError::Validation {
+            field: "patches.selector".to_owned(),
+            reason: format!("selector `{}` invalid for toml apply", edit.selector),
+        });
+    };
+    if let Some(value) = &edit.to {
+        set_toml_path(doc.as_table_mut(), &segments, value)
+    } else {
+        remove_toml_path(doc.as_table_mut(), &segments);
+        Ok(())
+    }
+}
+
+fn resolve_config_path(instance: &Instance, adapter: &dyn Adapter) -> (PathBuf, DocumentKind) {
     let surfaces = adapter.config_surfaces();
     for surface in &surfaces {
         if surface.id.contains("settings") {
-            return crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
+            return (
+                crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id),
+                config_kind_for(surface.kind),
+            );
         }
     }
     // Harnesses whose primary document is not settings.json (codex's
@@ -134,36 +277,38 @@ fn resolve_config_path(instance: &Instance, adapter: &dyn Adapter) -> PathBuf {
             crate::adapter::SurfaceOwnership::UserEditable
                 | crate::adapter::SurfaceOwnership::SuperaiCreated
         ) {
-            return crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
+            return (
+                crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id),
+                config_kind_for(surface.kind),
+            );
         }
     }
-    instance.config_root.as_path().join("settings.json")
+    (
+        instance.config_root.as_path().join("settings.json"),
+        DocumentKind::StrictJson,
+    )
 }
 
-/// Load the local map for a three-way merge, or refuse honestly (DOC-05):
-/// unparseable or non-object bytes must not become an empty map; typed
-/// lossy-write error.
-fn load_local_map(path: &Path) -> Result<Map<String, Value>> {
-    let not_mergeable = || {
-        CoreError::Config(superai_config::ConfigError::LossyWrite {
-            path: path.to_path_buf(),
-            format: "jsonc",
-        })
-    };
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
-                return Ok(Map::new());
-            }
-            match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Object(m)) => Ok(m),
-                Ok(_) | Err(_) => Err(not_mergeable()),
+/// Load the local map for a three-way merge in the surface's own format:
+/// unparseable or non-object bytes must not become an empty map.
+fn load_local_map(path: &Path, kind: DocumentKind) -> Result<Map<String, Value>> {
+    match kind {
+        DocumentKind::StrictJson => superai_config::json::load(path).map_err(CoreError::Config),
+        DocumentKind::JsonC => superai_config::jsonc::load(path).map_err(CoreError::Config),
+        DocumentKind::Yaml => superai_config::yaml::load(path).map_err(CoreError::Config),
+        DocumentKind::Toml => {
+            let doc = superai_config::toml_file::load(path).map_err(CoreError::Config)?;
+            match crate::toml_convert::document_to_value(&doc) {
+                Value::Object(map) => Ok(map),
+                _ => Err(CoreError::Config(superai_config::ConfigError::LossyWrite {
+                    path: path.to_path_buf(),
+                    format: "toml",
+                })),
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(e) => Err(CoreError::Config(superai_config::ConfigError::Io {
+        _ => Err(CoreError::Config(superai_config::ConfigError::LossyWrite {
             path: path.to_path_buf(),
-            source: e,
+            format: "jsonc",
         })),
     }
 }
@@ -743,9 +888,9 @@ pub fn apply_update_with_catalog_digests(
                 ),
             })?;
 
-    let config_path = resolve_config_path(fresh_instance, adapter);
+    let (config_path, config_kind) = resolve_config_path(fresh_instance, adapter);
     let snap_before = snapshot(&config_path);
-    let local_map = load_local_map(&config_path)?;
+    let local_map = load_local_map(&config_path, config_kind)?;
 
     let preview = preview_three_way(base, new, &local_map);
     if !preview.conflicts.is_empty() {
@@ -775,31 +920,117 @@ pub fn apply_update_with_catalog_digests(
 
     // Apply edits through the document engine (DOC-02): owned keys are
     // the patch selectors, expected_old the observed `from`, parents created.
+    // A TOML surface edits its document in place instead, so comments and
+    // unmodelled keys survive; every other kind serializes its own format.
     let owned_keys: Vec<String> = base
         .patches
         .iter()
         .chain(new.patches.iter())
         .map(|p| p.selector.clone())
         .collect();
-    let mut new_value = Value::Object(local_map);
-    for edit in &preview.auto_applicable {
-        let op = edit_to_engine_operation(edit, &owned_keys)?;
-        executor::apply_to_value(&config_path, &mut new_value, &op).map_err(CoreError::Config)?;
-    }
-    let Value::Object(new_local_map) = new_value else {
-        return Err(CoreError::Validation {
-            field: "config".to_owned(),
-            reason: "config root ceased to be an object during edit application".to_owned(),
-        });
+    // A no-op update leaves an existing file's bytes untouched, so comments
+    // in YAML/JSONC/TOML survive byte-for-byte.
+    let new_content: Option<Vec<u8>> = if config_kind == DocumentKind::Toml {
+        if preview.auto_applicable.is_empty() && snap_before.exists {
+            None
+        } else {
+            let mut doc =
+                superai_config::toml_file::load(&config_path).map_err(CoreError::Config)?;
+            for edit in &preview.auto_applicable {
+                apply_toml_edit(&mut doc, edit)?;
+            }
+            Some(doc.to_string().into_bytes())
+        }
+    } else {
+        let local_before = local_map.clone();
+        let mut new_value = Value::Object(local_map);
+        for edit in &preview.auto_applicable {
+            let op = edit_to_engine_operation(edit, &owned_keys)?;
+            executor::apply_to_value(&config_path, &mut new_value, &op)
+                .map_err(CoreError::Config)?;
+        }
+        let Value::Object(new_local_map) = new_value else {
+            return Err(CoreError::Validation {
+                field: "config".to_owned(),
+                reason: "config root ceased to be an object during edit application".to_owned(),
+            });
+        };
+        let changed = new_local_map != local_before;
+        if !changed && snap_before.exists {
+            None
+        } else {
+            Some(match config_kind {
+                DocumentKind::JsonC => {
+                    // DOC-05: a file carrying comments or trailing commas is
+                    // never rewritten into comment-free JSON.
+                    let text = match std::fs::read_to_string(&config_path) {
+                        Ok(text) => text,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                        Err(source) => {
+                            return Err(CoreError::Config(superai_config::ConfigError::Io {
+                                path: config_path.clone(),
+                                source,
+                            }));
+                        }
+                    };
+                    if superai_config::jsonc::strip_jsonc(&text) != text {
+                        return Err(CoreError::Config(superai_config::ConfigError::LossyWrite {
+                            path: config_path.clone(),
+                            format: "jsonc",
+                        }));
+                    }
+                    let mut text = serde_json::to_string_pretty(&Value::Object(new_local_map))
+                        .map_err(|e| CoreError::SchemaValidation {
+                            path: config_path.clone(),
+                            details: format!("serialize new config failed: {e}"),
+                        })?;
+                    text.push('\n');
+                    text.into_bytes()
+                }
+                DocumentKind::Yaml => {
+                    let text = match std::fs::read_to_string(&config_path) {
+                        Ok(text) => text,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                        Err(source) => {
+                            return Err(CoreError::Config(superai_config::ConfigError::Io {
+                                path: config_path.clone(),
+                                source,
+                            }));
+                        }
+                    };
+                    let commented = text
+                        .lines()
+                        .any(|line| line.trim_start().starts_with('#') || line.contains(" #"));
+                    if changed && commented {
+                        return Err(CoreError::Config(superai_config::ConfigError::LossyWrite {
+                            path: config_path.clone(),
+                            format: "yaml",
+                        }));
+                    }
+                    let mut text =
+                        yaml_serde::to_string(&Value::Object(new_local_map)).map_err(|e| {
+                            CoreError::SchemaValidation {
+                                path: config_path.clone(),
+                                details: format!("serialize new config failed: {e}"),
+                            }
+                        })?;
+                    if !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.into_bytes()
+                }
+                _ => {
+                    let mut text = serde_json::to_string_pretty(&Value::Object(new_local_map))
+                        .map_err(|e| CoreError::SchemaValidation {
+                            path: config_path.clone(),
+                            details: format!("serialize new config failed: {e}"),
+                        })?;
+                    text.push('\n');
+                    text.into_bytes()
+                }
+            })
+        }
     };
-
-    let mut new_bytes_serialized = serde_json::to_string_pretty(&Value::Object(new_local_map))
-        .map_err(|e| CoreError::SchemaValidation {
-            path: config_path.clone(),
-            details: format!("serialize new config failed: {e}"),
-        })?;
-    new_bytes_serialized.push('\n');
-    let new_content = new_bytes_serialized.into_bytes();
 
     let op_id_str = crate::registry::unique_operation_string("op");
     let tx_op_id = superai_config::transaction::OperationId::new(&op_id_str).map_err(|e| {
@@ -810,12 +1041,13 @@ pub fn apply_update_with_catalog_digests(
     })?;
 
     let mut steps: Vec<FileAction> = Vec::new();
-    steps.push(FileAction::Write {
-        path: config_path.clone(),
-        content: new_content.clone(),
-        kind: DocumentKind::StrictJson,
-    });
-
+    if let Some(content) = &new_content {
+        steps.push(FileAction::Write {
+            path: config_path.clone(),
+            content: content.clone(),
+            kind: config_kind,
+        });
+    }
     // Wrapper regeneration when the template changes its env/args and the
     // instance carries a wrapper.
     if !preview.wrapper_changes.is_empty()
@@ -894,7 +1126,7 @@ pub fn apply_update_with_catalog_digests(
             if has_verify_failure {
                 quarantine_target(&config_path, &op_id_str);
                 if !quarantined.contains(&config_path) {
-                    quarantined.push(config_path.clone());
+                    quarantined.push(config_path);
                 }
             }
         }
@@ -910,11 +1142,15 @@ pub fn apply_update_with_catalog_digests(
     // digest of the content this transaction just wrote.
     let snap_after = snapshot(&config_path);
     if is_modified(&snap_before, &snap_after) && snap_after.digest.is_some() {
-        let expected_digest = {
-            use std::collections::hash_map::DefaultHasher;
-            let mut hasher = DefaultHasher::new();
-            new_content.hash(&mut hasher);
-            format!("{:016x}", hasher.finish())
+        let expected_digest = match &new_content {
+            Some(content) => {
+                use std::collections::hash_map::DefaultHasher;
+                let mut hasher = DefaultHasher::new();
+                content.hash(&mut hasher);
+                format!("{:016x}", hasher.finish())
+            }
+            // Nothing was written, so the digest before the transaction stands.
+            None => snap_before.digest.unwrap_or_default(),
         };
         if snap_after.digest.as_deref() != Some(expected_digest.as_str()) {
             rollback_logged(&mut transaction, &op_id_str);
@@ -1896,6 +2132,188 @@ mod tests {
         drop(std::fs::remove_dir_all(&tmp));
     }
 
+    fn goose_template(version: &str, model: &str) -> Template {
+        let mut tmpl = minimal_template(version, vec![patch("key:GOOSE_MODEL", json!(model))]);
+        tmpl.harness = HarnessId::new("goose").unwrap();
+        tmpl.digest = "b".repeat(64);
+        tmpl
+    }
+
+    fn goose_instance(config_root: &Path, version: &str) -> Instance {
+        Instance {
+            id: crate::ids::InstanceId::new("tpl-goose-001").unwrap(),
+            name: crate::ids::InstanceName::new("goose-one").unwrap(),
+            harness: HarnessId::new("goose").unwrap(),
+            config_root: AbsolutePath::from_path(config_root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: Some(TemplateRef {
+                name: TemplateId::new("claude-glm").unwrap(),
+                version: TemplateVersion::new(version).unwrap(),
+            }),
+            created_at: "2026-08-26T00:00:00Z".to_owned(),
+            adapter_revision: "0.1.0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn apply_noop_update_preserves_commented_yaml_byte_for_byte() {
+        let tmp = crate::test_util::temp_dir_unique("tpl-update-yaml-noop");
+        let registry_path = tmp.join("instances.json");
+        let config_root = tmp.join("goose");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let config_path = config_root.join("config.yaml");
+        let seed = "# user comment\nGOOSE_PROVIDER: openai # trailing\nGOOSE_MODEL: glm-4\nforeignKey: keep-me\n";
+        std::fs::write(&config_path, seed).unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+
+        let base = goose_template("1.1.0", "glm-4");
+        let new = goose_template("1.2.0", "glm-4");
+        let base_bytes = serde_json::to_vec(&base).unwrap();
+        let new_bytes = serde_json::to_vec(&new).unwrap();
+
+        let instance = goose_instance(&config_root, "1.1.0");
+        let mut registry = Registry::default();
+        registry.insert(instance.clone()).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::goose::GooseAdapter::new().unwrap();
+        let outcome = apply_update(
+            &instance,
+            &registry_path,
+            &base,
+            &new,
+            &base_bytes,
+            &new_bytes,
+            &adapter,
+        )
+        .unwrap();
+        assert!(outcome.registry_updated, "{outcome:?}");
+        assert!(outcome.applied.is_empty(), "{outcome:?}");
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            before,
+            "a no-op update must not rewrite the commented yaml"
+        );
+        let registry_after = Registry::load(&registry_path).unwrap();
+        let inst = registry_after.get_by_id("tpl-goose-001").unwrap();
+        assert_eq!(inst.template.as_ref().unwrap().version.as_str(), "1.2.0");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn apply_changing_update_refuses_commented_yaml() {
+        let tmp = crate::test_util::temp_dir_unique("tpl-update-yaml-change");
+        let registry_path = tmp.join("instances.json");
+        let config_root = tmp.join("goose");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let config_path = config_root.join("config.yaml");
+        let seed = "# user comment\nGOOSE_MODEL: glm-4\nforeignKey: keep-me\n";
+        std::fs::write(&config_path, seed).unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+
+        let base = goose_template("1.1.0", "glm-4");
+        let new = goose_template("1.2.0", "glm-4.5");
+        let base_bytes = serde_json::to_vec(&base).unwrap();
+        let new_bytes = serde_json::to_vec(&new).unwrap();
+
+        let instance = goose_instance(&config_root, "1.1.0");
+        let mut registry = Registry::default();
+        registry.insert(instance.clone()).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::goose::GooseAdapter::new().unwrap();
+        let result = apply_update(
+            &instance,
+            &registry_path,
+            &base,
+            &new,
+            &base_bytes,
+            &new_bytes,
+            &adapter,
+        );
+        match result {
+            Err(CoreError::Config(superai_config::ConfigError::LossyWrite { format, .. })) => {
+                assert_eq!(format, "yaml");
+            }
+            other => panic!("expected LossyWrite, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        let registry_after = Registry::load(&registry_path).unwrap();
+        let inst = registry_after.get_by_id("tpl-goose-001").unwrap();
+        assert_eq!(inst.template.as_ref().unwrap().version.as_str(), "1.1.0");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn apply_noop_update_preserves_commented_jsonc_byte_for_byte() {
+        let tmp = crate::test_util::temp_dir_unique("tpl-update-jsonc-noop");
+        let registry_path = tmp.join("instances.json");
+        let config_root = tmp.join(".claude-jsonc-noop");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let config_path = config_root.join("settings.json");
+        let jsonc =
+            "{\n  // user comment\n  \"model\": \"glm-4\",\n  \"foreignKey\": \"keep\",\n}\n";
+        std::fs::write(&config_path, jsonc).unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+
+        let mut base_tmpl = minimal_template("1.1.0", vec![patch("key:model", json!("glm-4"))]);
+        let mut new_tmpl = minimal_template("1.2.0", vec![patch("key:model", json!("glm-4"))]);
+        base_tmpl.digest = "a".repeat(64);
+        new_tmpl.digest = "b".repeat(64);
+        let base_bytes = serde_json::to_vec(&base_tmpl).unwrap();
+        let new_bytes = serde_json::to_vec(&new_tmpl).unwrap();
+
+        let instance = Instance {
+            id: crate::ids::InstanceId::new("test-instance-jsonc-noop").unwrap(),
+            name: crate::ids::InstanceName::new("work").unwrap(),
+            harness: HarnessId::new("claude-code").unwrap(),
+            config_root: AbsolutePath::from_path(&config_root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: Some(TemplateRef {
+                name: TemplateId::new("claude-glm").unwrap(),
+                version: TemplateVersion::new("1.1.0").unwrap(),
+            }),
+            created_at: "2026-08-26T00:00:00Z".to_owned(),
+            adapter_revision: crate::adapter::ADAPTER_REVISION.to_owned(),
+        };
+        let mut registry = Registry::default();
+        registry.insert(instance.clone()).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let outcome = apply_update(
+            &instance,
+            &registry_path,
+            &base_tmpl,
+            &new_tmpl,
+            &base_bytes,
+            &new_bytes,
+            &adapter,
+        )
+        .unwrap();
+        assert!(outcome.registry_updated, "{outcome:?}");
+        assert!(outcome.applied.is_empty(), "{outcome:?}");
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            before,
+            "a no-op update must not rewrite the commented jsonc"
+        );
+        let registry_after = Registry::load(&registry_path).unwrap();
+        let inst = registry_after
+            .get_by_id("test-instance-jsonc-noop")
+            .unwrap();
+        assert_eq!(inst.template.as_ref().unwrap().version.as_str(), "1.2.0");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
     #[test]
     fn apply_failure_due_to_digest_retains_old() {
         let tmp = crate::test_util::temp_dir_unique("tpl-update");
@@ -2065,7 +2483,7 @@ mod tests {
             return;
         }
         assert!(
-            load_local_map(&path).is_err(),
+            load_local_map(&path, DocumentKind::StrictJson).is_err(),
             "an unreadable local config must not become an empty merge base"
         );
         drop(std::fs::remove_dir_all(&dir));
@@ -2077,7 +2495,7 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, b"[1, 2, 3]\n").unwrap();
         assert!(
-            load_local_map(&path).is_err(),
+            load_local_map(&path, DocumentKind::StrictJson).is_err(),
             "a sequence-root local config must not become an empty merge base"
         );
         drop(std::fs::remove_dir_all(&dir));
@@ -2105,12 +2523,149 @@ mod tests {
         };
         assert_eq!(
             resolve_config_path(&instance, &adapter),
-            config_root.join("config.toml"),
+            (config_root.join("config.toml"), DocumentKind::Toml),
             "a TOML harness must not resolve a settings.json it never reads"
         );
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    #[test]
+    fn apply_update_to_existing_toml_writes_toml_and_preserves_decor() {
+        let tmp = crate::test_util::temp_dir_unique("tpl-update-toml-present");
+        let registry_path = tmp.join("instances.json");
+        let config_root = tmp.join("codex");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let config_path = config_root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "# user comment\nmodel = \"glm-4\" # pinned\ncustom_key = \"keep-me\"\n\n[foreign]\nx = 1\n",
+        )
+        .unwrap();
+
+        let mut base = minimal_template("1.1.0", vec![patch("key:model", json!("glm-4"))]);
+        base.harness = HarnessId::new("codex-cli").unwrap();
+        let mut new = minimal_template("1.2.0", vec![patch("key:model", json!("glm-4.5"))]);
+        new.harness = HarnessId::new("codex-cli").unwrap();
+        new.digest = "b".repeat(64);
+        let base_bytes = serde_json::to_vec(&base).unwrap();
+        let new_bytes = serde_json::to_vec(&new).unwrap();
+
+        let instance = Instance {
+            id: crate::ids::InstanceId::new("tpl-toml-001").unwrap(),
+            name: crate::ids::InstanceName::new("toml-one").unwrap(),
+            harness: HarnessId::new("codex-cli").unwrap(),
+            config_root: AbsolutePath::from_path(&config_root).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: Isolation::RelocatedRoot,
+            origin: InstanceOrigin::Created,
+            ownership: Ownership::SuperaiCreated,
+            template: Some(TemplateRef {
+                name: TemplateId::new("claude-glm").unwrap(),
+                version: TemplateVersion::new("1.1.0").unwrap(),
+            }),
+            created_at: "2026-08-26T00:00:00Z".to_owned(),
+            adapter_revision: "0.1.0".to_owned(),
+        };
+        let mut registry = Registry::default();
+        registry.insert(instance.clone()).unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let outcome = apply_update(
+            &instance,
+            &registry_path,
+            &base,
+            &new,
+            &base_bytes,
+            &new_bytes,
+            &adapter,
+        )
+        .unwrap();
+        assert!(outcome.registry_updated, "{outcome:?}");
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            text.parse::<toml_edit::DocumentMut>().is_ok(),
+            "written config.toml must parse as TOML, got: {text}"
+        );
+        assert!(!text.trim_start().starts_with('{'), "not JSON: {text}");
+        assert!(text.contains("# user comment"), "comment lost: {text}");
+        assert!(text.contains("custom_key = \"keep-me\""), "got: {text}");
+        assert!(text.contains("[foreign]"), "got: {text}");
+        assert!(text.contains("model = \"glm-4.5\""), "got: {text}");
+        assert!(
+            text.contains("model = \"glm-4.5\" # pinned"),
+            "trailing comment on the patched line lost: {text}"
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn apply_update_creates_toml_for_missing_or_empty_config_toml() {
+        for (label, seed) in [("missing", None), ("empty", Some(""))] {
+            let tmp = crate::test_util::temp_dir_unique(&format!("tpl-update-toml-{label}"));
+            let registry_path = tmp.join("instances.json");
+            let config_root = tmp.join("codex");
+            std::fs::create_dir_all(&config_root).unwrap();
+            let config_path = config_root.join("config.toml");
+            if let Some(seed) = seed {
+                std::fs::write(&config_path, seed).unwrap();
+            }
+
+            let mut base = minimal_template("1.1.0", vec![]);
+            base.harness = HarnessId::new("codex-cli").unwrap();
+            let mut new = minimal_template("1.2.0", vec![patch("key:model", json!("glm-4.5"))]);
+            new.harness = HarnessId::new("codex-cli").unwrap();
+            new.digest = "b".repeat(64);
+            let base_bytes = serde_json::to_vec(&base).unwrap();
+            let new_bytes = serde_json::to_vec(&new).unwrap();
+
+            let instance = Instance {
+                id: crate::ids::InstanceId::new("tpl-toml-002").unwrap(),
+                name: crate::ids::InstanceName::new("toml-two").unwrap(),
+                harness: HarnessId::new("codex-cli").unwrap(),
+                config_root: AbsolutePath::from_path(&config_root).unwrap(),
+                binary: None,
+                wrapper: None,
+                isolation: Isolation::RelocatedRoot,
+                origin: InstanceOrigin::Created,
+                ownership: Ownership::SuperaiCreated,
+                template: Some(TemplateRef {
+                    name: TemplateId::new("claude-glm").unwrap(),
+                    version: TemplateVersion::new("1.1.0").unwrap(),
+                }),
+                created_at: "2026-08-26T00:00:00Z".to_owned(),
+                adapter_revision: "0.1.0".to_owned(),
+            };
+            let mut registry = Registry::default();
+            registry.insert(instance.clone()).unwrap();
+            registry.store(&registry_path).unwrap();
+
+            let adapter = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+            let outcome = apply_update(
+                &instance,
+                &registry_path,
+                &base,
+                &new,
+                &base_bytes,
+                &new_bytes,
+                &adapter,
+            )
+            .unwrap();
+            assert!(outcome.registry_updated, "{label}: {outcome:?}");
+            let text = std::fs::read_to_string(&config_path).unwrap();
+            assert!(
+                text.parse::<toml_edit::DocumentMut>().is_ok(),
+                "{label}: written config.toml must parse as TOML, got: {text}"
+            );
+            assert!(
+                !text.trim_start().starts_with('{'),
+                "{label}: not JSON: {text}"
+            );
+            assert!(text.contains("model = \"glm-4.5\""), "{label}: got: {text}");
+            drop(std::fs::remove_dir_all(&tmp));
+        }
+    }
     fn instance_at(config_root: &Path, harness: &str) -> Instance {
         Instance {
             id: crate::ids::InstanceId::new("resolve-path-001").unwrap(),
@@ -2150,7 +2705,7 @@ mod tests {
         for (adapter, expected) in adapters.iter().zip(expected.iter()) {
             let instance = instance_at(&config_root, adapter.id().as_str());
             assert_eq!(
-                resolve_config_path(&instance, adapter.as_ref()),
+                resolve_config_path(&instance, adapter.as_ref()).0,
                 *expected,
                 "{}",
                 adapter.id()

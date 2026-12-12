@@ -1911,6 +1911,27 @@ fn value_at<'a>(root: &'a Value, selector: &str) -> Option<&'a Value> {
     Some(current)
 }
 
+/// Every key and string value under `value`, so a model slug listed in a
+/// provider entry can be recognized without the provider's definition.
+fn collect_strings(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                out.extend(collect_strings(item));
+            }
+        }
+        Value::Object(map) => {
+            for (key, child) in map {
+                out.push(key.clone());
+                out.extend(collect_strings(child));
+            }
+        }
+        _ => {}
+    }
+    out
+}
 /// The keys of `map` that `kept` accepts, as a `keeps` line shows them.
 fn kept_keys(map: Option<&serde_json::Map<String, Value>>, kept: impl Fn(&str) -> bool) -> String {
     kept_names(
@@ -2127,17 +2148,19 @@ fn env_model_slots(adapter: &dyn Adapter, model_owned: bool) -> impl Iterator<It
     )
 }
 
-/// Build the operations (and redacted edit descriptions) for a change.
+/// Build the operations for a change; `removed_models` (the removed provider's
+/// declared ids) let a slug default match the removed provider by model.
 #[expect(
     clippy::excessive_nesting,
     reason = "per-strategy lifecycle planning branches"
 )]
 #[expect(clippy::too_many_lines, reason = "strategy table is deliberate")]
-fn plan_change(
+fn plan_change_with_removed_models(
     instance: &Instance,
     adapter: &dyn Adapter,
     change: &ProviderChange<'_>,
     surfaces: &[ConfigSurface],
+    removed_models: &[String],
 ) -> Result<ChangePlan> {
     let (surface, strategy) = target_surface(surfaces, adapter)?;
     let owned_keys = surface.owned_selectors.clone();
@@ -2569,6 +2592,19 @@ fn plan_change(
                     RenderStrategy::ProviderMap => &["model"],
                     _ => &[],
                 };
+                // Kimi's default_model is a model slug, not a provider id: it references
+                // the removed provider by write record, entry strings, or declared models.
+                let removed_default_writer = strategy == RenderStrategy::ProvidersTable
+                    && crate::provider_writes::load(instance).is_ok_and(|(record, _)| {
+                        record.writes.iter().any(|write| {
+                            write.surface == surface.id
+                                && write.selector == "default_model"
+                                && write.provider.eq_ignore_ascii_case(provider_id.as_str())
+                        })
+                    });
+                let entry_strings: Vec<String> = value_at(&current, &entry_selector)
+                    .map(collect_strings)
+                    .unwrap_or_default();
                 for selector in default_provider_selectors {
                     if !owned(selector) {
                         continue;
@@ -2577,25 +2613,61 @@ fn plan_change(
                     let references_removed = value.and_then(Value::as_str).is_some_and(|v| {
                         v == provider_id.as_str()
                             || v.starts_with(&format!("{}/", provider_id.as_str()))
+                            || (strategy == RenderStrategy::ProvidersTable
+                                && (removed_default_writer
+                                    || entry_strings.iter().any(|s| s == v)
+                                    || removed_models.iter().any(|m| m == v)))
                     });
                     if references_removed {
                         match reassign_to {
                             Some(next) => {
-                                let new_value = if matches!(strategy, RenderStrategy::ProviderMap) {
-                                    let model =
-                                        next.defaults.default_model.as_deref().unwrap_or_default();
-                                    Value::String(match map_model(next, "default model", model) {
-                                        Ok(model) => model,
-                                        Err(reason) => {
-                                            return Err(map_refused(
-                                                adapter,
-                                                "remove_provider",
-                                                reason,
-                                            ));
-                                        }
-                                    })
-                                } else {
-                                    Value::String(next.id.to_string())
+                                let new_value = match strategy {
+                                    RenderStrategy::ProviderMap => {
+                                        let Some(model) = next
+                                            .defaults
+                                            .default_model
+                                            .as_deref()
+                                            .filter(|m| !m.trim().is_empty())
+                                        else {
+                                            return Err(CoreError::Validation {
+                                                field: "reassign_to".to_owned(),
+                                                reason: format!(
+                                                    "reassignment provider `{}` declares no default model for `model`",
+                                                    next.id
+                                                ),
+                                            });
+                                        };
+                                        Value::String(
+                                            match map_model(next, "default model", model) {
+                                                Ok(model) => model,
+                                                Err(reason) => {
+                                                    return Err(map_refused(
+                                                        adapter,
+                                                        "remove_provider",
+                                                        reason,
+                                                    ));
+                                                }
+                                            },
+                                        )
+                                    }
+                                    RenderStrategy::ProvidersTable => {
+                                        let Some(model) = next
+                                            .defaults
+                                            .default_model
+                                            .as_deref()
+                                            .filter(|m| !m.trim().is_empty())
+                                        else {
+                                            return Err(CoreError::Validation {
+                                                field: "reassign_to".to_owned(),
+                                                reason: format!(
+                                                    "reassignment provider `{}` declares no default model for `default_model`",
+                                                    next.id
+                                                ),
+                                            });
+                                        };
+                                        Value::String(model.to_owned())
+                                    }
+                                    _ => Value::String(next.id.to_string()),
                                 };
                                 diff.changed(selector, value, &new_value);
                                 ops.push(set_op(selector, new_value, owned_keys.clone()));
@@ -2608,6 +2680,24 @@ fn plan_change(
                             }
                         }
                     }
+                }
+                // Codex selects by provider id and model slug together: a
+                // hand-on moves both, or `model` dangles on the old provider.
+                if strategy == RenderStrategy::ModelProvidersTable
+                    && owned("model")
+                    && value_at(&current, "model_provider").and_then(Value::as_str)
+                        == Some(provider_id.as_str())
+                    && let Some(next) = reassign_to
+                    && let Some(model) = next
+                        .defaults
+                        .default_model
+                        .as_deref()
+                        .filter(|m| !m.trim().is_empty())
+                    && value_at(&current, "model").and_then(Value::as_str) != Some(model)
+                {
+                    let new_value = Value::String(model.to_owned());
+                    diff.changed("model", value_at(&current, "model"), &new_value);
+                    ops.push(set_op("model", new_value, owned_keys.clone()));
                 }
                 if strategy == RenderStrategy::ZedOpenAiCompatible
                     && (owned("agent") || owned("agent.default_model"))
@@ -2734,18 +2824,30 @@ fn plan_change(
                         if let Some(fact) =
                             file_fact.filter(|fact| fact.path == CODEX_MODEL_CATALOG_FILE)
                         {
-                            match catalog_file_digest(instance.config_root.as_path()) {
-                                Some(digest) if digest == fact.digest => {
-                                    diff.lines.push(format!(
-                                        "{CODEX_MODEL_CATALOG_FILE}: (removed)"
-                                    ));
-                                    extra_removes
-                                        .push(CODEX_MODEL_CATALOG_FILE.to_owned());
+                            // A backed-up user catalog goes back, not away.
+                            match catalog_unwire_action(
+                                "model_catalog_json",
+                                &fact,
+                                pointer_ours,
+                                instance.config_root.as_path(),
+                            ) {
+                                CatalogUnwire::Restore(bytes) => {
+                                    diff.lines
+                                        .push(format!("{CODEX_MODEL_CATALOG_FILE}: (put back)"));
+                                    extra_writes.push(ExtraWrite {
+                                        relative_path: CODEX_MODEL_CATALOG_FILE.to_owned(),
+                                        content: bytes,
+                                        kind: DocumentKind::Json,
+                                        record_selector: Some("model_catalog_json".to_owned()),
+                                    });
                                 }
-                                Some(_) => warnings.push(format!(
-                                    "`{CODEX_MODEL_CATALOG_FILE}`: changed since superai wrote it; left as it is"
-                                )),
-                                None => {}
+                                CatalogUnwire::Remove => {
+                                    diff.lines
+                                        .push(format!("{CODEX_MODEL_CATALOG_FILE}: (removed)"));
+                                    extra_removes.push(CODEX_MODEL_CATALOG_FILE.to_owned());
+                                }
+                                CatalogUnwire::Warn(warning) => warnings.push(warning),
+                                CatalogUnwire::Nothing => {}
                             }
                         }
                     }
@@ -2759,7 +2861,7 @@ fn plan_change(
     // The parsed value cannot show an inline table, so the writer is asked
     // too: a preview then reports a change the commit would refuse.
     if surface.kind == DocumentKind::Toml {
-        let mut doc = load_toml_document(&path)?;
+        let (mut doc, _) = load_toml_document(&path)?;
         apply_ops_to_toml(&mut doc, &ops)?;
     }
     Ok(ChangePlan {
@@ -3233,12 +3335,29 @@ pub fn preview_provider_change(
     adapter: &dyn Adapter,
     change: &ProviderChange<'_>,
 ) -> ProviderChangePreview {
+    preview_provider_change_with_removed_models(instance, adapter, change, &[])
+}
+
+/// Preview with the removed provider's declared model ids, for callers that
+/// resolved its definition (a slug default matches by model id then).
+pub(crate) fn preview_provider_change_with_removed_models(
+    instance: &Instance,
+    adapter: &dyn Adapter,
+    change: &ProviderChange<'_>,
+    removed_models: &[String],
+) -> ProviderChangePreview {
     let surfaces = adapter.config_surfaces();
     let surface_id = target_surface(&surfaces, adapter).map(|(s, _)| s.id);
     match surface_id {
         Ok(surface_id) => {
             let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface_id);
-            match plan_change(instance, adapter, change, &surfaces) {
+            match plan_change_with_removed_models(
+                instance,
+                adapter,
+                change,
+                &surfaces,
+                removed_models,
+            ) {
                 Ok(plan) => {
                     let extra_files = joined_extra_paths(
                         instance.config_root.as_path(),
@@ -3390,7 +3509,9 @@ fn set_inline_leaf(
 
 /// The TOML document at `path`; a missing or blank file is an empty document.
 /// A read error propagates, so the file is never silently rewritten.
-fn load_toml_document(path: &std::path::Path) -> Result<toml_edit::DocumentMut> {
+fn load_toml_document(
+    path: &std::path::Path,
+) -> Result<(toml_edit::DocumentMut, superai_config::snapshot::Snapshot)> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -3401,9 +3522,17 @@ fn load_toml_document(path: &std::path::Path) -> Result<toml_edit::DocumentMut> 
             }));
         }
     };
-    Ok(match bytes.as_deref() {
+    let snapshot = match bytes.as_deref() {
+        Some(bytes) => superai_config::snapshot::snapshot_with_bytes(path, bytes),
+        None => superai_config::snapshot::snapshot(path),
+    };
+    let doc = match bytes.as_deref() {
         Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
-            let text = String::from_utf8_lossy(bytes);
+            let text = String::from_utf8(bytes.to_vec()).map_err(|e| CoreError::Parse {
+                path: path.to_path_buf(),
+                kind: "toml".to_owned(),
+                message: format!("invalid utf-8: {e}"),
+            })?;
             text.parse::<toml_edit::DocumentMut>()
                 .map_err(|e| CoreError::Parse {
                     path: path.to_path_buf(),
@@ -3412,7 +3541,8 @@ fn load_toml_document(path: &std::path::Path) -> Result<toml_edit::DocumentMut> 
                 })?
         }
         _ => toml_edit::DocumentMut::new(),
-    })
+    };
+    Ok((doc, snapshot))
 }
 
 /// Write `value` at the dotted `key`, creating the parent tables.
@@ -3498,6 +3628,61 @@ fn expect_unchanged_toml(doc: &toml_edit::DocumentMut, op: &EngineOperation) -> 
     })
 }
 
+/// Remove `segments` from `table`; a missing segment is a no-op, a scalar
+/// crossing refuses like the set path does.
+fn remove_toml_key(table: &mut toml_edit::Table, segments: &[&str], full_key: &str) -> Result<()> {
+    let Some((first, rest)) = segments.split_first() else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        table.remove(first);
+        return Ok(());
+    }
+    let Some(item) = table.get_mut(first) else {
+        return Ok(());
+    };
+    match item {
+        toml_edit::Item::Table(child) => remove_toml_key(child, rest, full_key),
+        toml_edit::Item::Value(toml_edit::Value::InlineTable(inline)) => {
+            remove_inline_key(inline, rest, full_key)
+        }
+        _ => Err(CoreError::UnsupportedOperation {
+            harness: "toml".to_owned(),
+            operation: "provider_render".to_owned(),
+            reason: format!(
+                "dotted key `{full_key}` crosses a non-table value; refusing the removal"
+            ),
+        }),
+    }
+}
+
+/// Remove `segments` from an inline table; missing segments are no-ops.
+fn remove_inline_key(
+    inline: &mut toml_edit::InlineTable,
+    segments: &[&str],
+    full_key: &str,
+) -> Result<()> {
+    let Some((first, rest)) = segments.split_first() else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        inline.remove(first);
+        return Ok(());
+    }
+    let Some(value) = inline.get_mut(first) else {
+        return Ok(());
+    };
+    match value {
+        toml_edit::Value::InlineTable(child) => remove_inline_key(child, rest, full_key),
+        _ => Err(CoreError::UnsupportedOperation {
+            harness: "toml".to_owned(),
+            operation: "provider_render".to_owned(),
+            reason: format!(
+                "dotted key `{full_key}` crosses a non-table value; refusing the removal"
+            ),
+        }),
+    }
+}
 /// Apply engine Set/Merge/Remove operations to a TOML document in place,
 /// preserving decor of untouched keys.
 fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) -> Result<()> {
@@ -3543,19 +3728,7 @@ fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) 
                     continue;
                 };
                 let segments: Vec<&str> = key.split('.').collect();
-                let Some((last, parents)) = segments.split_last() else {
-                    continue;
-                };
-                let Some(table) = ensure_table(doc.as_table_mut(), parents) else {
-                    return Err(CoreError::UnsupportedOperation {
-                        harness: "toml".to_owned(),
-                        operation: "provider_render".to_owned(),
-                        reason: format!(
-                            "dotted key `{key}` crosses a non-table value; refusing the removal"
-                        ),
-                    });
-                };
-                table.remove(last);
+                remove_toml_key(doc.as_table_mut(), &segments, key)?;
             }
             _ => {
                 return Err(CoreError::UnsupportedOperation {
@@ -3569,20 +3742,24 @@ fn apply_ops_to_toml(doc: &mut toml_edit::DocumentMut, ops: &[EngineOperation]) 
     Ok(())
 }
 
-/// The bytes `ops` leave `path` with, read fresh; TOML goes through
-/// `toml_edit` so decor survives. An absent file is a fresh document.
+/// Bytes `ops` leave `path` with, read fresh (TOML via `toml_edit`, decor survives);
+/// the snapshot describes the bytes read, so a foreign edit since refuses.
 #[expect(clippy::excessive_nesting, reason = "per-kind serialization branches")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "per-kind parse, gate and serialize branches"
+)]
 fn render_surface_bytes(
     path: &std::path::Path,
     kind: DocumentKind,
     ops: &[EngineOperation],
     harness: &str,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, superai_config::snapshot::Snapshot)> {
     match kind {
         DocumentKind::Toml => {
-            let mut doc = load_toml_document(path)?;
+            let (mut doc, snapshot) = load_toml_document(path)?;
             apply_ops_to_toml(&mut doc, ops)?;
-            Ok(doc.to_string().into_bytes())
+            Ok((doc.to_string().into_bytes(), snapshot))
         }
         DocumentKind::Json | DocumentKind::Jsonc | DocumentKind::Yaml => {
             // Absent file means a fresh document; a read error must not be
@@ -3597,46 +3774,41 @@ fn render_surface_bytes(
                     }));
                 }
             };
-            let mut value = match kind {
-                DocumentKind::Json => {
-                    let bytes = existing.as_deref().unwrap_or_default();
-                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
-                        Value::Object(serde_json::Map::new())
-                    } else {
-                        serde_json::from_slice::<Value>(bytes).map_err(|e| CoreError::Parse {
-                            path: path.to_path_buf(),
-                            kind: "json".to_owned(),
-                            message: e.to_string(),
-                        })?
-                    }
-                }
-                DocumentKind::Jsonc => {
-                    let bytes = existing.as_deref().unwrap_or_default();
-                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
-                        Value::Object(serde_json::Map::new())
-                    } else {
-                        match serde_json::from_slice::<Value>(bytes) {
-                            Ok(value) => value,
-                            Err(_) => {
-                                return Err(CoreError::Config(ConfigError::LossyWrite {
-                                    path: path.to_path_buf(),
-                                    format: "jsonc",
-                                }));
+            let snapshot = match existing.as_deref() {
+                Some(bytes) => superai_config::snapshot::snapshot_with_bytes(path, bytes),
+                None => superai_config::snapshot::snapshot(path),
+            };
+            let bytes = existing.as_deref().unwrap_or_default();
+            let blank = bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace);
+            let parse_failed = |kind_name: &str, message: String| CoreError::Parse {
+                path: path.to_path_buf(),
+                kind: kind_name.to_owned(),
+                message,
+            };
+            let mut value = if blank {
+                Value::Object(serde_json::Map::new())
+            } else {
+                match kind {
+                    DocumentKind::Json => {
+                        superai_config::json::load_value(path).map_err(|e| match e {
+                            ConfigError::Json { source, .. } => {
+                                parse_failed("json", source.to_string())
                             }
-                        }
-                    }
-                }
-                _ => {
-                    let bytes = existing.as_deref().unwrap_or_default();
-                    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
-                        Value::Object(serde_json::Map::new())
-                    } else {
-                        yaml_serde::from_slice::<Value>(bytes).map_err(|e| CoreError::Parse {
-                            path: path.to_path_buf(),
-                            kind: "yaml".to_owned(),
-                            message: e.to_string(),
+                            other => CoreError::Config(other),
                         })?
                     }
+                    DocumentKind::Jsonc => {
+                        std::str::from_utf8(bytes)
+                            .map_err(|e| parse_failed("jsonc", format!("invalid utf-8: {e}")))?;
+                        superai_config::jsonc::load_value(path).map_err(|e| match e {
+                            ConfigError::Json { source, .. } => {
+                                parse_failed("jsonc", source.to_string())
+                            }
+                            other => CoreError::Config(other),
+                        })?
+                    }
+                    _ => yaml_serde::from_slice::<Value>(bytes)
+                        .map_err(|e| parse_failed("yaml", e.to_string()))?,
                 }
             };
             if !value.is_object() {
@@ -3650,17 +3822,39 @@ fn render_surface_bytes(
                     message: "document root is not an object; refusing the rewrite".to_owned(),
                 });
             }
+            let original = value.clone();
             for op in ops {
                 superai_config::executor::apply_to_value(path, &mut value, op)
                     .map_err(CoreError::Config)?;
             }
+            // No value change: hand back the bytes as read, since
+            // re-serializing would drop comments for nothing.
+            if value == original && !blank {
+                return Ok((bytes.to_vec(), snapshot));
+            }
+            if kind == DocumentKind::Jsonc && !blank {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| parse_failed("jsonc", format!("invalid utf-8: {e}")))?;
+                if superai_config::jsonc::strip_jsonc(text) != text {
+                    return Err(CoreError::Config(ConfigError::LossyWrite {
+                        path: path.to_path_buf(),
+                        format: "jsonc",
+                    }));
+                }
+            }
             if kind == DocumentKind::Yaml {
-                yaml_serde::to_string(&value)
-                    .map(String::into_bytes)
-                    .map_err(|e| CoreError::SchemaValidation {
+                if value != original && yaml_has_comment(&String::from_utf8_lossy(bytes)) {
+                    return Err(CoreError::Config(ConfigError::LossyWrite {
+                        path: path.to_path_buf(),
+                        format: "yaml",
+                    }));
+                }
+                let text =
+                    yaml_serde::to_string(&value).map_err(|e| CoreError::SchemaValidation {
                         path: path.to_path_buf(),
                         details: format!("yaml serialize failed: {e}"),
-                    })
+                    })?;
+                Ok((text.into_bytes(), snapshot))
             } else {
                 let mut text = serde_json::to_string_pretty(&value).map_err(|e| {
                     CoreError::SchemaValidation {
@@ -3669,7 +3863,7 @@ fn render_surface_bytes(
                     }
                 })?;
                 text.push('\n');
-                Ok(text.into_bytes())
+                Ok((text.into_bytes(), snapshot))
             }
         }
         _ => Err(CoreError::UnsupportedOperation {
@@ -3680,6 +3874,11 @@ fn render_surface_bytes(
     }
 }
 
+/// Whether YAML text carries a comment a re-serialization would drop.
+fn yaml_has_comment(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.trim_start().starts_with('#') || line.contains(" #"))
+}
 /// A surface write that landed, with the transaction that made it so it can
 /// be taken back whole.
 struct Written {
@@ -3765,7 +3964,20 @@ fn write_transaction(
     actions: Vec<FileAction>,
     options: &ProviderChangeOptions,
     error_path: PathBuf,
+    expected: Option<&superai_config::snapshot::Snapshot>,
 ) -> Result<Written> {
+    // The surface bytes were read to render; a foreign edit since that read
+    // refuses the write instead of being clobbered.
+    if let Some(expected) = expected {
+        let current = superai_config::snapshot::snapshot(&expected.path);
+        if superai_config::snapshot::is_modified(expected, &current) {
+            return Err(CoreError::ConcurrentModification {
+                path: expected.path.clone(),
+                expected: expected.digest.clone().unwrap_or_default(),
+                actual: current.digest.unwrap_or_default(),
+            });
+        }
+    }
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -3877,6 +4089,32 @@ pub fn commit_provider_change(
     change: &ProviderChange<'_>,
     options: &ProviderChangeOptions,
 ) -> Result<ProviderChangeOutcome> {
+    commit_provider_change_inner(instance, adapter, change, options, &[])
+}
+
+/// Commit with the removed provider's declared model ids, for callers that
+/// resolved its definition (a slug default matches by model id then).
+pub(crate) fn commit_provider_change_with_removed_models(
+    instance: &Instance,
+    adapter: &dyn Adapter,
+    change: &ProviderChange<'_>,
+    options: &ProviderChangeOptions,
+    removed_models: &[String],
+) -> Result<ProviderChangeOutcome> {
+    commit_provider_change_inner(instance, adapter, change, options, removed_models)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one commit flow: plan, render, transact, record"
+)]
+fn commit_provider_change_inner(
+    instance: &Instance,
+    adapter: &dyn Adapter,
+    change: &ProviderChange<'_>,
+    options: &ProviderChangeOptions,
+    removed_models: &[String],
+) -> Result<ProviderChangeOutcome> {
     let ChangePlan {
         ops,
         diff,
@@ -3885,7 +4123,13 @@ pub fn commit_provider_change(
         surface,
         extra_writes,
         extra_removes,
-    } = plan_change(instance, adapter, change, &adapter.config_surfaces())?;
+    } = plan_change_with_removed_models(
+        instance,
+        adapter,
+        change,
+        &adapter.config_surfaces(),
+        removed_models,
+    )?;
     if ops.is_empty() && extra_writes.is_empty() && extra_removes.is_empty() {
         return Err(CoreError::Validation {
             field: "provider_change".to_owned(),
@@ -3894,8 +4138,10 @@ pub fn commit_provider_change(
     }
     let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
     let mut actions: Vec<FileAction> = Vec::new();
+    let mut expected_snapshot: Option<superai_config::snapshot::Snapshot> = None;
     if !ops.is_empty() {
-        let new_bytes = render_surface_bytes(&path, kind, &ops, adapter.id().as_str())?;
+        let (new_bytes, snapshot) = render_surface_bytes(&path, kind, &ops, adapter.id().as_str())?;
+        expected_snapshot = Some(snapshot);
         actions.push(FileAction::Write {
             path: path.clone(),
             content: new_bytes,
@@ -3923,8 +4169,14 @@ pub fn commit_provider_change(
         &extra_removes,
     );
     let catalog_removed = !extra_removes.is_empty();
-    let mut written =
-        write_transaction("provider-change", instance, actions, options, path.clone())?;
+    let mut written = write_transaction(
+        "provider-change",
+        instance,
+        actions,
+        options,
+        path.clone(),
+        expected_snapshot.as_ref(),
+    )?;
     // The record is a second file, outside the transaction: when it cannot be
     // written the write goes back where the file still holds it; the error says which stands.
     let removed = match change {
@@ -4185,7 +4437,13 @@ impl Restore {
                 continue;
             }
             self.diff.lines.push(format!("{path}: (removed)"));
-            let op = remove_op(path, self.owned_keys.clone())
+            // The container was verified empty above, so it owns its own
+            // removal; the executor requires exact-or-descendant ownership.
+            let mut owned_keys = self.owned_keys.clone();
+            if !owned_keys.iter().any(|key| key == path) {
+                owned_keys.push(path.to_owned());
+            }
+            let op = remove_op(path, owned_keys)
                 .with_expected_old(left)
                 .with_redaction_policy(RedactionPolicy::Full);
             self.apply(op)?;
@@ -4429,7 +4687,7 @@ fn plan_unwire(
     }
     restore.prune(&emptied)?;
     if surface.kind == DocumentKind::Toml {
-        let mut doc = load_toml_document(&restore.path)?;
+        let (mut doc, _) = load_toml_document(&restore.path)?;
         apply_ops_to_toml(&mut doc, &restore.ops)?;
     }
     Ok(UnwirePlan {
@@ -4535,9 +4793,11 @@ pub(crate) fn commit_unwire_provider(
         &plan.extra_removes,
     );
     let mut actions: Vec<FileAction> = Vec::new();
+    let mut expected_snapshot: Option<superai_config::snapshot::Snapshot> = None;
     if !plan.ops.is_empty() {
-        let new_bytes =
+        let (new_bytes, snapshot) =
             render_surface_bytes(&plan.path, plan.kind, &plan.ops, adapter.id().as_str())?;
+        expected_snapshot = Some(snapshot);
         actions.push(FileAction::Write {
             path: plan.path.clone(),
             content: new_bytes,
@@ -4565,6 +4825,7 @@ pub(crate) fn commit_unwire_provider(
         actions,
         options,
         plan.path.clone(),
+        expected_snapshot.as_ref(),
     )?;
     let forgot = crate::provider_writes::forget(instance, |write| plan.restored.contains(write));
     if let Err(error) = forgot {
@@ -4955,9 +5216,267 @@ mod tests {
         assert!(!text.contains("model_providers.glm-rm"), "got: {text}");
         assert!(text.contains("[model_providers.openai]"));
         assert!(text.contains("model_provider = \"openai\""));
+        assert!(
+            text.contains("model = \"model-a\""),
+            "the hand-on moves `model` to the next provider's default too: {text}"
+        );
+        assert!(!text.contains("glm-4.5"), "no dangling old model: {text}");
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// Kimi's `default_model` holds a model slug: removing its writer
+    /// without a hand-on dangles, and a hand-on writes the next slug.
+    #[test]
+    fn kimi_removal_hands_on_the_default_model_slug() {
+        let dir = tmp_dir("kimi-hand-on");
+        let adapter = crate::adapters::kimi_code::KimiCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "kimi-code", "hand-on");
+        let mut old = universal_provider("old-prov");
+        old.defaults.default_model = Some("old-model".to_owned());
+        old.model_list[0].id = "old-model".to_owned();
+        commit_add(&instance, &adapter, &old);
+        let config = instance.config_root.as_path().join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            text.contains("default_model = \"old-model\""),
+            "got: {text}"
+        );
+
+        let removed = ProviderId::new("old-prov").unwrap();
+        let err = commit_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::RemoveProvider {
+                provider_id: &removed,
+                reassign_to: None,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("dangling default"),
+            "slug hand-on must be detected: {err}"
+        );
+
+        let mut next = universal_provider("next-prov");
+        next.defaults.default_model = Some("next-model".to_owned());
+        next.model_list[0].id = "next-model".to_owned();
+        commit_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::RemoveProvider {
+                provider_id: &removed,
+                reassign_to: Some(&next),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            text.contains("default_model = \"next-model\""),
+            "got: {text}"
+        );
+        assert!(
+            !text.contains("default_model = \"next-prov\""),
+            "a provider id is not a kimi default_model: {text}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn render_surface_bytes_keeps_commented_yaml_on_a_noop_change() {
+        let dir = tmp_dir("yaml-render-noop");
+        let path = dir.join("config.yaml");
+        let seed = "# user comment\nmodel: glm-4 # pinned\n";
+        std::fs::write(&path, seed).unwrap();
+        let owned = vec!["model".to_owned()];
+
+        let (bytes, _) = render_surface_bytes(
+            &path,
+            DocumentKind::Yaml,
+            &[set_op("model", serde_json::json!("glm-4"), owned.clone())],
+            "goose",
+        )
+        .unwrap();
+        assert_eq!(
+            bytes,
+            seed.as_bytes(),
+            "a no-change render must keep the commented bytes"
+        );
+
+        let err = render_surface_bytes(
+            &path,
+            DocumentKind::Yaml,
+            &[set_op("model", serde_json::json!("glm-4.5"), owned)],
+            "goose",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CoreError::Config(ConfigError::LossyWrite { format: "yaml", .. })
+            ),
+            "{err}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A provider-map hand-on to a provider with no default model refuses
+    /// instead of writing `<next>/`.
+    #[test]
+    fn provider_map_removal_refuses_a_model_less_reassign() {
+        let dir = tmp_dir("map-hand-on");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "hand-on");
+        commit_add(&instance, &adapter, &universal_provider("old-prov"));
+        let config = instance.config_root.as_path().join("opencode.json");
+        let before = std::fs::read_to_string(&config).unwrap();
+        assert!(before.contains("\"old-prov/model-a\""), "got: {before}");
+
+        let mut next = universal_provider("next-prov");
+        next.defaults.default_model = None;
+        let err = commit_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("old-prov").unwrap(),
+                reassign_to: Some(&next),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no default model"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removing the selected Codex provider for a model-less one puts the
+    /// user's pre-existing catalog back instead of deleting it.
+    #[test]
+    fn codex_removal_restores_the_backed_up_user_catalog() {
+        let dir = tmp_dir("codex-remove-restore");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "restore");
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        let user_catalog = b"{\"user\":true}\n";
+        std::fs::write(&catalog_path, user_catalog).unwrap();
+        commit_add(&instance, &cx, &universal_provider("a-prov"));
+        assert_ne!(std::fs::read(&catalog_path).unwrap(), user_catalog.to_vec());
+
+        let mut next = universal_provider("b-prov");
+        next.model_list = Vec::new();
+        commit_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("a-prov").unwrap(),
+                reassign_to: Some(&next),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&catalog_path).unwrap(),
+            user_catalog.to_vec(),
+            "the backed-up user catalog is restored, not deleted"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removing a missing nested TOML key inserts no empty parent tables;
+    /// removing inside an inline table works.
+    #[test]
+    fn toml_removal_of_missing_keys_is_a_noop_and_inline_removal_works() {
+        let mut doc = "a = 1\n".parse::<toml_edit::DocumentMut>().unwrap();
+        apply_ops_to_toml(&mut doc, &[remove_op("x.y.z", Vec::new())]).unwrap();
+        assert_eq!(doc.to_string(), "a = 1\n", "no empty tables inserted");
+
+        let mut doc = "[a]\nb = 1\n".parse::<toml_edit::DocumentMut>().unwrap();
+        apply_ops_to_toml(&mut doc, &[remove_op("a.c.d", Vec::new())]).unwrap();
+        assert_eq!(doc.to_string(), "[a]\nb = 1\n");
+
+        let mut doc = "point = { x = 1, y = 2 }\n"
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        apply_ops_to_toml(&mut doc, &[remove_op("point.x", Vec::new())]).unwrap();
+        let value = crate::toml_convert::document_to_value(&doc);
+        assert_eq!(value["point"], serde_json::json!({"y": 2}));
+
+        let mut doc = "a = { b = { c = 1, d = 2 } }\n"
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        apply_ops_to_toml(&mut doc, &[remove_op("a.b.c", Vec::new())]).unwrap();
+        let value = crate::toml_convert::document_to_value(&doc);
+        assert_eq!(value["a"]["b"], serde_json::json!({"d": 2}));
+    }
+
+    #[test]
+    fn toml_load_rejects_invalid_utf8() {
+        let dir = tmp_dir("toml-utf8");
+        let instance = instance_in(&dir, "codex-cli", "utf8");
+        let path = instance.config_root.as_path().join("config.toml");
+        std::fs::write(&path, [0xff, 0xfe, b'a', b' ', b'=', b' ', b'1', b'\n']).unwrap();
+        let err = load_toml_document(&path).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("utf-8"),
+            "got: {err}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A surface edited between render and commit refuses the write.
+    #[test]
+    fn write_transaction_refuses_a_surface_changed_since_render() {
+        let dir = tmp_dir("commit-conflict");
+        let instance = instance_in(&dir, "codex-cli", "conflict");
+        let path = instance.config_root.as_path().join("config.toml");
+        std::fs::write(&path, "model = \"a\"\n").unwrap();
+        let rendered = superai_config::snapshot::snapshot(&path);
+        std::fs::write(&path, "model = \"foreign\"\n").unwrap();
+        let actions = vec![FileAction::Write {
+            path: path.clone(),
+            content: b"model = \"b\"\n".to_vec(),
+            kind: EngineKind::Toml,
+        }];
+        let Err(err) = write_transaction(
+            "provider-change",
+            &instance,
+            actions,
+            &ProviderChangeOptions::default(),
+            path.clone(),
+            Some(&rendered),
+        ) else {
+            panic!("a stale snapshot must refuse the write");
+        };
+        assert!(
+            matches!(err, CoreError::ConcurrentModification { .. }),
+            "got: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "model = \"foreign\"\n"
+        );
+
+        let fresh = superai_config::snapshot::snapshot(&path);
+        write_transaction(
+            "provider-change",
+            &instance,
+            vec![FileAction::Write {
+                path: path.clone(),
+                content: b"model = \"b\"\n".to_vec(),
+                kind: EngineKind::Toml,
+            }],
+            &ProviderChangeOptions::default(),
+            path.clone(),
+            Some(&fresh),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "model = \"b\"\n");
+        drop(std::fs::remove_dir_all(&dir));
+    }
     #[test]
     fn switch_default_model_validates_catalog_and_writes_role() {
         let dir = tmp_dir("switch-model");
@@ -7831,7 +8350,7 @@ wire_api = "chat"
         let as_read = load_surface_value(&settings, DocumentKind::Jsonc)
             .unwrap()
             .unwrap();
-        let plan = plan_change(
+        let plan = plan_change_with_removed_models(
             &instance,
             &adapter,
             &ProviderChange::RemoveProvider {
@@ -7839,6 +8358,7 @@ wire_api = "chat"
                 reassign_to: None,
             },
             &adapter.config_surfaces(),
+            &[],
         )
         .unwrap();
         let pin = plan
@@ -8954,13 +9474,14 @@ wire_api = "chat"
         .unwrap();
         let provider = listed_provider("list-prov");
         let surfaces = adapter.config_surfaces();
-        let plan = plan_change(
+        let plan = plan_change_with_removed_models(
             &instance,
             &adapter,
             &ProviderChange::SyncModelList {
                 provider: &provider,
             },
             &surfaces,
+            &[],
         )
         .unwrap();
         assert_eq!(plan.ops.len(), 1, "one merge carries the whole list");
@@ -9616,13 +10137,14 @@ wire_api = "chat"
                 .expect("one item op per listed model")
         };
         let plan = || {
-            plan_change(
+            plan_change_with_removed_models(
                 &instance,
                 &zed,
                 &ProviderChange::AddOrUpdate {
                     provider: &zed_provider("list-prov"),
                 },
                 &zed.config_surfaces(),
+                &[],
             )
             .unwrap()
         };
@@ -10794,7 +11316,14 @@ wire_api = "chat"
         );
         assert_eq!(preview.redacted_fields, ["openAiApiKey"]);
         crate::abuse::assert_no_sentinel_in_debug(&preview, "the removal preview");
-        let plan = plan_change(&instance, &cline, &removal, &cline.config_surfaces()).unwrap();
+        let plan = plan_change_with_removed_models(
+            &instance,
+            &cline,
+            &removal,
+            &cline.config_surfaces(),
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             addressed(&plan.ops),
             ["openAiBaseUrl", "openAiModelId"],
@@ -10965,7 +11494,7 @@ wire_api = "chat"
         let instance = instance_in(&dir, "cline", "stale");
         let seeded = seeded_cline(crate::abuse::SENTINEL);
         let providers = seed_cline(&instance, &seeded);
-        let plan = plan_change(
+        let plan = plan_change_with_removed_models(
             &instance,
             &cline,
             &ProviderChange::RemoveProvider {
@@ -10973,6 +11502,7 @@ wire_api = "chat"
                 reassign_to: None,
             },
             &cline.config_surfaces(),
+            &[],
         )
         .unwrap();
         let [url_removal, model_removal] = plan.ops.as_slice() else {
@@ -11064,7 +11594,14 @@ wire_api = "chat"
             expected,
             "the provider, the endpoint and the key stay"
         );
-        let plan = plan_change(&instance, &cline, &switch, &cline.config_surfaces()).unwrap();
+        let plan = plan_change_with_removed_models(
+            &instance,
+            &cline,
+            &switch,
+            &cline.config_surfaces(),
+            &[],
+        )
+        .unwrap();
         assert_eq!(addressed(&plan.ops), ["openAiModelId"]);
 
         let list = ProviderChange::SyncModelList {

@@ -218,6 +218,9 @@ impl Usd {
     /// per-token conversion stays exact.
     pub fn parse_rate_per_mtok(text: &str) -> CostResult<Self> {
         let rate = Self::parse(text)?;
+        if rate.picos < 0 {
+            return Err(CostError::MalformedDecimal { text: echo(text) });
+        }
         if rate.picos % TOKENS_PER_MILLION != 0 {
             return Err(CostError::DecimalTooPrecise { text: echo(text) });
         }
@@ -1110,6 +1113,9 @@ fn event_cost(rates: &ModelRates, event: &UsageEvent) -> CostResult<Option<Usd>>
         let Some(tokens) = tokens else {
             return Ok(Some(Usd::ZERO));
         };
+        if tokens == 0 {
+            return Ok(Some(Usd::ZERO));
+        }
         let Some(rate) = rate else {
             return Ok(None);
         };
@@ -1225,7 +1231,7 @@ impl PricingCache {
     /// Read the cache fresh from disk; `None` when missing, corrupt, or
     /// oversized (the cap binds the read itself, not a prior stat).
     pub fn load(&self) -> Option<CachedRates> {
-        let file = File::open(&self.path).ok()?;
+        let file = open_regular_file(&self.path)?;
         let mut bytes = Vec::new();
         let mut capped = file.take(MAX_CACHE_FILE_BYTES as u64 + 1);
         capped.read_to_end(&mut bytes).ok()?;
@@ -1289,7 +1295,7 @@ impl PricingCache {
 
     fn last_attempt_second(&self) -> Option<i64> {
         let mut bytes = Vec::new();
-        let mut capped = File::open(self.attempt_marker_path()).ok()?.take(64);
+        let mut capped = open_regular_file(&self.attempt_marker_path())?.take(64);
         capped.read_to_end(&mut bytes).ok()?;
         std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
     }
@@ -1340,33 +1346,99 @@ fn atomic_replace(target: &Path, bytes: &[u8]) -> CostResult<()> {
     std::fs::create_dir_all(parent).map_err(|e| CostError::CacheIo {
         reason: format!("create {}: {e}", parent.display()),
     })?;
-    let temp = parent.join(format!(
-        ".{name}.tmp-{}-{}",
-        next_temp_token(),
-        std::process::id()
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|e| CostError::CacheIo {
-            reason: format!("create temp {}: {e}", temp.display()),
-        })?;
-    let write_result = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(&temp, target));
-    if let Err(e) = write_result {
-        if let Err(cleanup) = std::fs::remove_file(&temp) {
-            return Err(CostError::CacheIo {
-                reason: format!("store failed: {e}; temp cleanup also failed: {cleanup}"),
-            });
+    // The temp is dropped before rename and before any error-path remove:
+    // Windows refuses both under an open handle.
+    for _ in 0..16 {
+        let temp = parent.join(format!(
+            ".{name}.tmp-{}-{}",
+            next_temp_token(),
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        return Err(CostError::CacheIo {
-            reason: format!("store failed: {e}"),
-        });
+        let mut file = match options.open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(CostError::CacheIo {
+                    reason: format!("create temp {}: {error}", temp.display()),
+                });
+            }
+        };
+        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = write_result {
+            return Err(remove_temp(&temp, format!("store failed: {error}")));
+        }
+        match std::fs::rename(&temp, target) {
+            Ok(()) => {
+                #[cfg(unix)]
+                sync_parent(parent)?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Err(cleanup) = std::fs::remove_file(&temp) {
+                    return Err(CostError::CacheIo {
+                        reason: format!(
+                            "store failed: {error}; temp cleanup also failed: {cleanup}"
+                        ),
+                    });
+                }
+            }
+            Err(error) => {
+                return Err(remove_temp(&temp, format!("store failed: {error}")));
+            }
+        }
     }
-    Ok(())
+    Err(CostError::CacheIo {
+        reason: "store failed: temp name kept colliding".to_owned(),
+    })
+}
+
+fn remove_temp(temp: &Path, reason: String) -> CostError {
+    match std::fs::remove_file(temp) {
+        Ok(()) => CostError::CacheIo { reason },
+        Err(cleanup) => CostError::CacheIo {
+            reason: format!("{reason}; temp cleanup also failed: {cleanup}"),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent(parent: &Path) -> CostResult<()> {
+    let dir = File::open(parent).map_err(|e| CostError::CacheIo {
+        reason: format!("open parent {}: {e}", parent.display()),
+    })?;
+    dir.sync_all().map_err(|e| CostError::CacheIo {
+        reason: format!("sync parent {}: {e}", parent.display()),
+    })
+}
+
+/// Open only a regular file: `symlink_metadata` never follows, so links,
+/// FIFOs, and devices are refused before open can block or burn the cap.
+fn open_regular_file(path: &Path) -> Option<File> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened.dev() || meta.ino() != opened.ino() {
+            return None;
+        }
+    }
+    Some(file)
 }
 
 /// Bounded catalog fetch over core's shared client (https-only, redirects

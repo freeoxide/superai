@@ -2,7 +2,7 @@
 //! swap in through a locked, backed-up, verified transaction; external edits reconcile, never overwrite.
 
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -155,10 +155,21 @@ pub fn launch_app(
     instruction: &LaunchInstruction,
     timeout: std::time::Duration,
 ) -> Result<LaunchOutcome> {
+    let mut env = instruction.env_vars.clone();
+    // A bare executable resolves only from an explicit PATH under clear_env.
+    let bare = !Path::new(&instruction.executable).is_absolute()
+        && !instruction.executable.contains('/')
+        && !instruction.executable.contains('\\');
+    if bare
+        && !env.iter().any(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        && let Some(path) = std::env::var_os("PATH")
+    {
+        env.push(("PATH".to_owned(), path.to_string_lossy().into_owned()));
+    }
     let opts = crate::process::ExecuteOpts {
         timeout: Some(timeout),
         clear_env: true,
-        env: instruction.env_vars.clone(),
+        env,
         cwd: instruction.working_dir.as_ref().map(PathBuf::from),
         redact: true,
         ..crate::process::ExecuteOpts::default()
@@ -218,13 +229,33 @@ struct LockFile {
     pid: u32,
     harness: String,
     acquired_at: String,
+    // Ours set this; files without it are legacy plants judged by live pid.
+    #[serde(default)]
+    os_locked: bool,
 }
 
-/// Exclusive activation lock (INS-10). Create-new semantics: a live holder
-/// is a typed conflict; a provably-dead pid recovers exactly once, never guessed.
+/// Exclusive activation lock (INS-10), held by an OS file lock on a stable
+/// lockfile path: a live holder is a typed conflict, a crash frees the lock.
 #[derive(Debug)]
 pub struct ActivationLock {
     path: PathBuf,
+    file: std::fs::File,
+}
+
+const MAX_LOCK_BYTES: u64 = 64 * 1024;
+
+fn read_lock_bytes(file: &mut std::fs::File) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return bytes;
+    }
+    match std::io::Read::by_ref(file)
+        .take(MAX_LOCK_BYTES + 1)
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) => bytes,
+        Err(_) => Vec::new(),
+    }
 }
 
 impl ActivationLock {
@@ -235,81 +266,98 @@ impl ActivationLock {
             reason: format!("cannot create {}: {e}", dir.display()),
         })?;
         let path = dir.join(LOCK_FILE_NAME);
-        if Self::try_create(&path, harness)? {
-            return Ok(Self { path });
-        }
-        if lock_is_stale(&path) {
-            // NotFound means another acquirer cleared the stale file first.
-            if let Err(e) = std::fs::remove_file(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(CoreError::Validation {
-                    field: "activation_lock".to_owned(),
-                    reason: format!("cannot remove stale lockfile {}: {e}", path.display()),
-                });
-            }
-            if Self::try_create(&path, harness)? {
-                return Ok(Self { path });
-            }
-        }
-        let holder_pid = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<LockFile>(&b).ok())
-            .map(|l| l.pid);
-        Err(CoreError::ActivationLockHeld { path, holder_pid })
-    }
-
-    fn try_create(path: &Path, harness: &str) -> Result<bool> {
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_file()
         {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            return Err(CoreError::Validation {
+                field: "activation_lock".to_owned(),
+                reason: format!("lockfile {} is not a regular file", path.display()),
+            });
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(|e| CoreError::Validation {
+            field: "activation_lock".to_owned(),
+            reason: format!("cannot open lockfile {}: {e}", path.display()),
+        })?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Windows mandatory locking denies other handles read access, so no pid is reported there.
+                #[cfg(not(windows))]
+                let holder_pid = serde_json::from_slice::<LockFile>(&read_lock_bytes(&mut file))
+                    .ok()
+                    .map(|lock| lock.pid);
+                #[cfg(windows)]
+                let holder_pid: Option<u32> = None;
+                return Err(CoreError::ActivationLockHeld { path, holder_pid });
+            }
             Err(e) => {
                 return Err(CoreError::Validation {
                     field: "activation_lock".to_owned(),
-                    reason: format!("cannot open lockfile {}: {e}", path.display()),
+                    reason: format!("cannot lock lockfile {}: {e:?}", path.display()),
                 });
             }
-        };
+        }
+        if let Ok(existing) = serde_json::from_slice::<LockFile>(&read_lock_bytes(&mut file))
+            && !existing.os_locked
+            && (existing.pid == std::process::id()
+                || (cfg!(target_os = "linux") && pid_is_alive(existing.pid)))
+        {
+            if let Err(e) = file.unlock() {
+                eprintln!(
+                    "superai-core: lockfile unlock failed for {}: {e}",
+                    path.display()
+                );
+            }
+            return Err(CoreError::ActivationLockHeld {
+                path,
+                holder_pid: Some(existing.pid),
+            });
+        }
         let lock = LockFile {
             pid: std::process::id(),
             harness: harness.to_owned(),
             acquired_at: now_iso8601(),
+            os_locked: true,
         };
         let body = serde_json::to_vec(&lock).map_err(|e| CoreError::Validation {
             field: "activation_lock".to_owned(),
             reason: format!("cannot serialize lockfile: {e}"),
         })?;
-        file.write_all(&body).map_err(|e| CoreError::Validation {
+        let write_err = |e: std::io::Error| CoreError::Validation {
             field: "activation_lock".to_owned(),
             reason: format!("cannot write lockfile {}: {e}", path.display()),
-        })?;
-        Ok(true)
+        };
+        file.set_len(0).map_err(write_err)?;
+        file.seek(SeekFrom::Start(0)).map_err(write_err)?;
+        file.write_all(&body).map_err(write_err)?;
+        file.flush().map_err(write_err)?;
+        file.sync_all().map_err(write_err)?;
+        Ok(Self { path, file })
     }
 }
 
 impl Drop for ActivationLock {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_file(&self.path) {
+        // Truncate while held and keep the path: unlinking splits inodes.
+        if let Err(e) = self.file.set_len(0) {
             eprintln!(
                 "superai-core: lockfile cleanup failed for {}: {e}",
                 self.path.display()
             );
         }
-    }
-}
-
-fn lock_is_stale(path: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
-        return true;
-    };
-    match serde_json::from_slice::<LockFile>(&bytes) {
-        Ok(lock) => lock.pid != std::process::id() && !pid_is_alive(lock.pid),
-        Err(_) => true,
+        if let Err(e) = self.file.unlock() {
+            eprintln!(
+                "superai-core: lockfile unlock failed for {}: {e}",
+                self.path.display()
+            );
+        }
     }
 }
 
@@ -1055,6 +1103,7 @@ mod tests {
                 pid: std::process::id(),
                 harness: "zcode".to_owned(),
                 acquired_at: now_iso8601(),
+                os_locked: false,
             })
             .unwrap(),
         )
@@ -1087,11 +1136,54 @@ mod tests {
         let dir = tmp_dir("act-lock-corrupt");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(LOCK_FILE_NAME), b"corrupt-not-json").unwrap();
-        assert!(lock_is_stale(&dir.join(LOCK_FILE_NAME)));
         let lock = ActivationLock::acquire(&dir, "zcode").unwrap();
         assert!(dir.join(LOCK_FILE_NAME).exists());
         drop(lock);
-        assert!(!dir.join(LOCK_FILE_NAME).exists(), "lock released on drop");
+        // The path stays (no unlink race); the lock is free for the next holder.
+        assert!(dir.join(LOCK_FILE_NAME).exists(), "stable lockfile path");
+        let lock = ActivationLock::acquire(&dir, "zcode").unwrap();
+        drop(lock);
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn zero_byte_lockfile_recovers_and_a_live_lock_blocks_a_second_acquire() {
+        let dir = tmp_dir("act-lock-zero");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LOCK_FILE_NAME), b"").unwrap();
+        let lock = ActivationLock::acquire(&dir, "zcode").unwrap();
+        let err = ActivationLock::acquire(&dir, "zcode").unwrap_err();
+        match err {
+            CoreError::ActivationLockHeld { path, holder_pid } => {
+                assert!(path.ends_with(LOCK_FILE_NAME));
+                #[cfg(not(windows))]
+                assert_eq!(holder_pid, Some(std::process::id()));
+                // Windows mandatory locking denies other handles read access, so no pid is reported there.
+                #[cfg(windows)]
+                assert_eq!(holder_pid, None);
+            }
+            other => panic!("expected ActivationLockHeld, got {other:?}"),
+        }
+        drop(lock);
+        let lock = ActivationLock::acquire(&dir, "zcode").unwrap();
+        drop(lock);
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_lockfile_is_refused_without_truncating_its_target() {
+        let dir = tmp_dir("act-lock-symlink");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        fs::write(&target, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(LOCK_FILE_NAME)).unwrap();
+        let err = ActivationLock::acquire(&dir, "zcode").unwrap_err();
+        assert!(
+            format!("{err}").contains("not a regular file"),
+            "expected regular-file refusal, got {err}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"keep-me");
         drop(fs::remove_dir_all(&dir));
     }
 
@@ -1114,16 +1206,17 @@ mod tests {
                 pid: u32::MAX,
                 harness: "zcode".to_owned(),
                 acquired_at: now_iso8601(),
+                os_locked: false,
             })
             .unwrap(),
         )
         .unwrap();
-        assert!(lock_is_stale(&dir.join(LOCK_FILE_NAME)));
-
         let lock = ActivationLock::acquire(&dir, "zcode").unwrap();
         assert!(dir.join(LOCK_FILE_NAME).exists());
         drop(lock);
-        assert!(!dir.join(LOCK_FILE_NAME).exists());
+        assert!(dir.join(LOCK_FILE_NAME).exists(), "stable lockfile path");
+        let lock = ActivationLock::acquire(&dir, "zcode").unwrap();
+        drop(lock);
         drop(fs::remove_dir_all(&dir));
     }
 

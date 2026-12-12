@@ -18,7 +18,7 @@ use crate::ids::HarnessId;
 use crate::install_catalog::{
     CommandTokens, InstallCatalog, InstallCatalogEntry, InstallMethodKind,
 };
-use crate::install_plan::{InstallPlan, PlanState};
+use crate::install_plan::{InstallPlan, InstallRequest, PlanState};
 use crate::process::{
     ExecuteOpts, MAX_OUTPUT_BYTES, ProcessOutput, ProcessRunner, display_command, extract_version,
     run_command,
@@ -312,7 +312,20 @@ fn receipt_for_path(
     harness: &HarnessId,
     path: &Path,
 ) -> Result<Option<InstallReceipt>, CoreError> {
-    let prefix = format!("{}-", harness.as_str());
+    let exact_names: Vec<String> = [
+        InstallMethodKind::Npm,
+        InstallMethodKind::Homebrew,
+        InstallMethodKind::HomebrewCask,
+        InstallMethodKind::Cargo,
+        InstallMethodKind::Mise,
+        InstallMethodKind::Pipx,
+        InstallMethodKind::Uv,
+        InstallMethodKind::Direct,
+        InstallMethodKind::External,
+    ]
+    .iter()
+    .map(|method| format!("{}-{}.json", harness.as_str(), method_id(method)))
+    .collect();
     let entries = read_receipts_dir(home)?.into_iter().flatten();
     let mut found: Option<(PathBuf, InstallReceipt)> = None;
     for entry in entries.flatten() {
@@ -320,7 +333,7 @@ fn receipt_for_path(
         let name = file
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        if !name.starts_with(&prefix) || !name.to_ascii_lowercase().ends_with(".json") {
+        if !exact_names.contains(&name) {
             continue;
         }
         let receipt = read_receipt(&file)?;
@@ -418,25 +431,53 @@ fn version_satisfies(requested: &str, detected: &str) -> bool {
         .to_owned();
     let det_token_clean = det_token.strip_prefix('v').unwrap_or(&det_token).trim();
 
+    let is_range = req_clean.starts_with(['^', '~', '>', '<', '=', '*'])
+        || req_clean.contains(',')
+        || req_clean.contains(" - ")
+        || req_clean
+            .split('.')
+            .any(|segment| matches!(segment, "x" | "X" | "*"));
+    if is_range {
+        if let Ok(req) = semver::VersionReq::parse(req_clean) {
+            if let Ok(ver) = semver::Version::parse(det_token_clean) {
+                return req.matches(&ver);
+            }
+            return version_prefix_at_segment_boundary(req_clean, det_token_clean);
+        }
+        return false;
+    }
+    if det_token_clean.starts_with(req_clean)
+        && !version_prefix_at_segment_boundary(req_clean, det_token_clean)
+    {
+        return false;
+    }
+    let core = req_clean.split(['-', '+']).next().unwrap_or_default();
+    let segment_count = core.split('.').count();
+    if segment_count < 3 {
+        return version_prefix_at_segment_boundary(req_clean, det_token_clean);
+    }
     if let Ok(req) = semver::VersionReq::parse(req_clean) {
         if let Ok(ver) = semver::Version::parse(det_token_clean) {
             return req.matches(&ver);
         }
-        if det_token_clean.starts_with(req_clean) {
-            return true;
-        }
-        return false;
+        return version_prefix_at_segment_boundary(req_clean, det_token_clean);
     }
-    if let Ok(req_ver) = semver::Version::parse(req_clean) {
-        if let Ok(det_ver) = semver::Version::parse(det_token_clean) {
-            return req_ver == det_ver;
-        }
-        return req_clean == det_token_clean;
-    }
-    if det_token_clean.starts_with(req_clean) {
+    version_prefix_at_segment_boundary(req_clean, det_token_clean)
+}
+
+fn version_prefix_at_segment_boundary(requested: &str, detected: &str) -> bool {
+    if detected == requested {
         return true;
     }
-    req_clean == det_token_clean
+    if !detected.starts_with(requested) {
+        return false;
+    }
+    matches!(
+        detected
+            .get(requested.len()..)
+            .and_then(|rest| rest.chars().next()),
+        Some('.' | '-' | '+')
+    )
 }
 
 fn smoke_probe(path: &Path, detect_opts: &DetectOptions) -> Result<(), CoreError> {
@@ -767,7 +808,8 @@ fn execute_and_verify_for_entry(
                 version_satisfies(req, &clean)
             }
             // No request: any present non-broken install is "already there".
-            (None, _) | (Some(_), None) => true,
+            (None, _) => true,
+            (Some(_), None) => false,
         };
         if already_satisfies {
             return Ok(None);
@@ -785,6 +827,67 @@ fn execute_and_verify_for_entry(
         persist_receipt(home, &harness, receipt)?;
     }
     Ok(receipt)
+}
+
+fn validate_mise_install_preview(
+    entry: &InstallCatalogEntry,
+    plan: &InstallPlan,
+) -> Result<(), CoreError> {
+    let method = entry
+        .methods
+        .iter()
+        .find(|m| m.kind == InstallMethodKind::Mise)
+        .ok_or_else(|| CoreError::Validation {
+            field: "method".to_owned(),
+            reason: format!("method `mise` not in catalog for `{}`", plan.harness),
+        })?;
+    if plan.package_name != method.package_name {
+        return Err(CoreError::Validation {
+            field: "package_name".to_owned(),
+            reason: format!(
+                "plan package_name `{}` does not match the catalog package `{}` for `{}`",
+                plan.package_name, method.package_name, plan.harness
+            ),
+        });
+    }
+    let harness = HarnessId::new(&plan.harness).map_err(|e| CoreError::Validation {
+        field: "harness".to_owned(),
+        reason: format!("invalid harness in plan: {e}"),
+    })?;
+    let base_request = InstallRequest {
+        harness,
+        version: plan.version.clone(),
+        channel: plan.channel.clone(),
+        method: InstallMethodKind::Mise,
+        destination: None,
+    };
+    let base = CommandTokens {
+        executable: "mise".to_owned(),
+        args: crate::install_plan::mise_use_args(method, &base_request),
+    };
+    if plan.command_preview == base {
+        return Ok(());
+    }
+    if let Some(parent) = plan.expected_executable.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let dest_request = InstallRequest {
+            destination: Some(parent.to_path_buf()),
+            ..base_request
+        };
+        let with_dest = CommandTokens {
+            executable: "mise".to_owned(),
+            args: crate::install_plan::mise_use_args(method, &dest_request),
+        };
+        if plan.command_preview == with_dest {
+            return Ok(());
+        }
+    }
+    Err(CoreError::Validation {
+        field: "command_preview".to_owned(),
+        reason: "plan preview does not match the proven mise install command; re-plan the install"
+            .to_owned(),
+    })
 }
 
 /// The install dispatch (PKG-05): the six package-manager kinds execute
@@ -815,6 +918,7 @@ fn run_install(
             },
         ),
         InstallMethodKind::Mise => {
+            validate_mise_install_preview(entry, plan)?;
             let out = detect_opts.runner().run(
                 &plan.command_preview.executable,
                 &plan.command_preview.args,
@@ -1482,6 +1586,7 @@ fn reprove_update_plan(
     harness: &HarnessId,
     detect_opts: &DetectOptions,
     plan: &UpdatePlan,
+    explicit_accept: bool,
 ) -> Result<Detection, CoreError> {
     let (best, proven) = reprove_plan(
         entry,
@@ -1532,6 +1637,15 @@ fn reprove_update_plan(
                     .to_owned(),
             });
         }
+    }
+    let impacts_blocked = plan.compat_impacts.iter().any(|c| !c.new_compatible);
+    if impacts_blocked && !explicit_accept {
+        return Err(CoreError::Validation {
+            field: "update".to_owned(),
+            reason: plan.blocked_reason.clone().unwrap_or_else(|| {
+                "update blocked due to adapter incompatibility; explicit accept required".to_owned()
+            }),
+        });
     }
     Ok(best)
 }
@@ -1735,7 +1849,7 @@ fn execute_update_for_entry(
         field: "harness".to_owned(),
         reason: format!("invalid harness in plan: {e}"),
     })?;
-    let best = reprove_update_plan(entry, home, &harness, detect_opts, plan)?;
+    let best = reprove_update_plan(entry, home, &harness, detect_opts, plan, explicit_accept)?;
     let from = best
         .version
         .as_deref()
@@ -1743,9 +1857,8 @@ fn execute_update_for_entry(
     if plan.route == UpdateRoute::VendorUpdater {
         return execute_vendor_update(plan, entry, from, detect_opts, redact, runner);
     }
-    // A bare version is a caret requirement, the same predicate install
-    // uses: an install it admits is already current.
     if let (Some(available), Some(current)) = (plan.available_version.as_deref(), from.as_deref())
+        && !is_channel(available.trim())
         && version_satisfies(available, current)
     {
         return Ok(UpdateOutcome::AlreadyUpToDate {
@@ -2075,7 +2188,11 @@ impl UninstallPlan {
     }
 }
 
-fn preserved_paths_for(registry: Option<&Registry>, harness: &HarnessId) -> Vec<PathBuf> {
+fn preserved_paths_for(
+    registry: Option<&Registry>,
+    harness: &HarnessId,
+    home: &Path,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(reg) = registry {
         for inst in reg.instances() {
@@ -2091,23 +2208,12 @@ fn preserved_paths_for(registry: Option<&Registry>, harness: &HarnessId) -> Vec<
             }
         }
     }
-    // Windows has no `HOME`; `USERPROFILE` is the home root there, so the
-    // preserved list is not silently empty on that platform.
-    let home_env = std::env::var_os("HOME").or_else(|| {
-        if cfg!(windows) {
-            std::env::var_os("USERPROFILE")
-        } else {
-            None
-        }
-    });
-    if let Some(home) = home_env.map(PathBuf::from) {
-        out.push(home.join(".superai"));
-        out.push(home.join(".superai/instances.json"));
-        out.push(home.join(".superai/backups"));
-        out.push(home.join(".superai/templates"));
-        out.push(home.join(".superai/assets"));
-        out.push(home.join(".superai/install_receipts"));
-    }
+    out.push(home.join(".superai"));
+    out.push(home.join(".superai/instances.json"));
+    out.push(home.join(".superai/backups"));
+    out.push(home.join(".superai/templates"));
+    out.push(home.join(".superai/assets"));
+    out.push(home.join(".superai/install_receipts"));
     out
 }
 
@@ -2154,7 +2260,7 @@ pub fn plan_uninstall(
 
     let shared = detections.len() > 1 || referencing_instances.len() > 1;
 
-    let preserved = preserved_paths_for(registry, harness);
+    let preserved = preserved_paths_for(registry, harness, home);
 
     let command_preview = match method {
         InstallMethodKind::Npm
@@ -2258,7 +2364,7 @@ fn execute_uninstall_for_entry(
         reason: format!("invalid harness in plan: {e}"),
     })?;
     reprove_uninstall_plan(entry, home, &harness_id, detect_opts, plan)?;
-    match plan.preflight.method {
+    let out = match plan.preflight.method {
         InstallMethodKind::Npm
         | InstallMethodKind::Homebrew
         | InstallMethodKind::HomebrewCask
@@ -2303,6 +2409,27 @@ fn execute_uninstall_for_entry(
                 ),
             })
         }
+    }?;
+    remove_install_receipt(home, harness, &plan.preflight.method)?;
+    Ok(out)
+}
+
+/// Remove the install receipt after a successful uninstall; missing is not an error.
+fn remove_install_receipt(
+    home: &Path,
+    harness: &str,
+    method: &InstallMethodKind,
+) -> Result<(), CoreError> {
+    drop(read_receipts_dir(home)?);
+    let path = receipt_path(home, harness, method);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CoreError::InvalidPath {
+            kind: "install_receipt".to_owned(),
+            value: path.display().to_string(),
+            reason: format!("cannot remove install receipt: {e}"),
+        }),
     }
 }
 
@@ -2828,6 +2955,10 @@ mod tests {
         assert!(!version_satisfies(">=2.0.0", "1.9.9"));
         assert!(version_satisfies("v1.2.3", "1.2.3"));
         assert!(version_satisfies("1.2", "1.2.3"));
+        assert!(!version_satisfies("1.2", "1.20.0"));
+        assert!(!version_satisfies("1.20.0", "1.2"));
+        assert!(!version_satisfies("2026.1.1", "2026.1.10"));
+        assert!(!version_satisfies("2026.1.10", "2026.1.1"));
     }
 
     #[test]
@@ -3161,12 +3292,17 @@ mod tests {
     #[test]
     fn uninstall_preserve_includes_backups_and_templates() {
         let harness = HarnessId::new("claude-code").unwrap();
-        let preserved = preserved_paths_for(None, &harness);
+        let home = Path::new("preserved-home-fixture");
+        let preserved = preserved_paths_for(None, &harness, home);
         let strs: Vec<String> = preserved
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        assert!(strs.iter().any(|s| s.contains("backups")));
+        assert!(
+            strs.iter()
+                .any(|s| s.contains("preserved-home-fixture") && s.contains("backups")),
+            "{strs:?}"
+        );
         assert!(
             strs.iter()
                 .any(|s| s.contains("templates") || s.contains("assets") || s.contains(".superai"))
@@ -3241,11 +3377,10 @@ mod tests {
         assert!(plan.command_preview.validate().is_err());
     }
 
-    /// Build an executable plan whose install command runs `marker_prog`,
-    /// writing a marker file so tests can prove whether it ran. Method mise:
-    /// the native dispatch arm runs the plan's own preview tokens verbatim.
+    /// Build an executable mise plan for `tmp` as the install prefix.
+    /// Tests route the `mise` executable through `MarkerMiseRunner`.
     #[cfg(unix)]
-    fn marker_plan(tmp: &Path, marker: &Path) -> InstallPlan {
+    fn marker_plan(tmp: &Path) -> InstallPlan {
         InstallPlan {
             harness: "claude-code".to_owned(),
             method: InstallMethodKind::Mise,
@@ -3255,9 +3390,12 @@ mod tests {
             platform_os: "linux".to_owned(),
             platform_arch: "x86_64".to_owned(),
             command_preview: CommandTokens {
-                executable: marker.display().to_string(),
+                executable: "mise".to_owned(),
                 args: vec![
-                    tmp.join("ran-marker").display().to_string(),
+                    "use".to_owned(),
+                    "-g".to_owned(),
+                    "claude-code@1.2.3".to_owned(),
+                    "--prefix".to_owned(),
                     tmp.display().to_string(),
                 ],
             },
@@ -3273,6 +3411,42 @@ mod tests {
             destination_writable: true,
             state: PlanState::Confirmed,
         }
+    }
+
+    /// Runs `mise` argv through a marker script; other calls run for real.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct MarkerMiseRunner {
+        script: String,
+        marker: String,
+        dir: String,
+    }
+
+    #[cfg(unix)]
+    impl ProcessRunner for MarkerMiseRunner {
+        fn run(
+            &self,
+            executable: &str,
+            args: &[String],
+            opts: &ExecuteOpts,
+        ) -> Result<ProcessOutput, CoreError> {
+            if executable == "mise" {
+                run_command(&self.script, &[self.marker.clone(), self.dir.clone()], opts)
+            } else {
+                run_command(executable, args, opts)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn marker_opts(tmp: &Path, home: &Path, script: &Path, marker: &Path) -> DetectOptions {
+        let mut opts = path_only_opts(tmp, home);
+        opts.runner = Some(std::sync::Arc::new(MarkerMiseRunner {
+            script: script.display().to_string(),
+            marker: marker.display().to_string(),
+            dir: tmp.display().to_string(),
+        }));
+        opts
     }
 
     /// `#!/bin/sh` script that touches a marker file AND installs a fake
@@ -3350,10 +3524,10 @@ mod tests {
         let home = make_temp_dir("home-receipt-new");
         let marker = tmp.join("ran-marker");
         let prog = write_marker_prog(&tmp);
-        let opts = path_only_opts(&tmp, &home);
+        let opts = marker_opts(&tmp, &home, &prog, &marker);
         // No pre-existing binary: the command runs, verify claims a fresh
         // receipt, persisted under <home>/.superai/install_receipts.
-        let plan = marker_plan(&tmp, &prog);
+        let plan = marker_plan(&tmp);
         let receipt = execute_and_verify(&plan, &opts, false, &home).unwrap();
         assert!(receipt.is_some(), "fresh install must be claimed");
         assert!(marker.exists(), "install command must have run");
@@ -3376,7 +3550,7 @@ mod tests {
         // command is NOT re-run (PKG-07) and no second receipt appears.
         let marker2 = tmp.join("ran-marker-2");
         fs::rename(&marker, &marker2).unwrap();
-        let plan2 = marker_plan(&tmp, &prog);
+        let plan2 = marker_plan(&tmp);
         let again = execute_and_verify(&plan2, &opts, false, &home).unwrap();
         assert!(again.is_none(), "pre-existing install must not be claimed");
         assert!(!marker.exists(), "install command must NOT run again");
@@ -3399,9 +3573,8 @@ mod tests {
             perms.set_mode(0o755);
             fs::set_permissions(&failing, perms).unwrap();
         }
-        let opts = path_only_opts(&make_temp_dir("receipt-fail-path"), &home);
-        let mut plan = marker_plan(&tmp, &failing);
-        plan.command_preview.args = vec![tmp.display().to_string()];
+        let opts = marker_opts(&tmp, &home, &failing, &tmp.join("ran-marker"));
+        let plan = marker_plan(&tmp);
         let err = execute_and_verify(&plan, &opts, false, &home).unwrap_err();
         assert!(format!("{err}").contains("failed with"));
         // No receipt was persisted for the failed install.
@@ -3526,7 +3699,7 @@ mod tests {
         };
         let opts = DetectOptions {
             runner: Some(std::sync::Arc::new(FailingMiseRunner {
-                script: command.executable.clone(),
+                script: command.executable,
             })),
             ..path_only_opts(&tmp, &home)
         };
@@ -3541,8 +3714,7 @@ mod tests {
         // Empty PATH dirs: the install pre-check must not find the fixture binary.
         let mut install_opts = opts.clone();
         install_opts.path_dirs = Some(Vec::new());
-        let mut install = marker_plan(&tmp, &tmp.join("unused"));
-        install.command_preview = command;
+        let install = marker_plan(&tmp);
         keeps_text_and_loses_token(
             execute_and_verify(&install, &install_opts, true, &home).unwrap_err(),
             "install_exit",
@@ -3669,7 +3841,6 @@ mod tests {
         crate::test_util::also_under_loose_umask(
             "install_execute::tests::world_writable_receipts_dir_refuses_before_the_install_runs",
         );
-        let opts_for = |tmp: &Path, home: &Path| path_only_opts(tmp, home);
         let tmp = make_temp_dir("receipt-refuse-early");
         let home = make_temp_dir("home-receipt-refuse-early");
         // macOS temp dirs sit behind a symlink.
@@ -3678,9 +3849,16 @@ mod tests {
         fs::create_dir_all(&receipts).unwrap();
         fs::set_permissions(&receipts, fs::Permissions::from_mode(0o777)).unwrap();
         let marker = tmp.join("ran-marker");
-        let plan = marker_plan(&tmp, &write_marker_prog(&tmp));
+        let prog = write_marker_prog(&tmp);
+        let plan = marker_plan(&tmp);
 
-        let err = execute_and_verify(&plan, &opts_for(&tmp, &home), false, &home).unwrap_err();
+        let err = execute_and_verify(
+            &plan,
+            &marker_opts(&tmp, &home, &prog, &marker),
+            false,
+            &home,
+        )
+        .unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -3696,9 +3874,17 @@ mod tests {
         // the install is recorded in it.
         let tmp = make_temp_dir("receipt-fresh");
         let home = make_temp_dir("home-receipt-fresh");
-        let plan = marker_plan(&tmp, &write_marker_prog(&tmp));
+        let prog = write_marker_prog(&tmp);
+        let plan = marker_plan(&tmp);
+        let fresh_marker = tmp.join("ran-marker");
 
-        let receipt = execute_and_verify(&plan, &opts_for(&tmp, &home), false, &home).unwrap();
+        let receipt = execute_and_verify(
+            &plan,
+            &marker_opts(&tmp, &home, &prog, &fresh_marker),
+            false,
+            &home,
+        )
+        .unwrap();
         assert!(receipt.is_some(), "the install must be recorded");
         assert_eq!(load_receipts(&home).unwrap().len(), 1);
         let mode = fs::metadata(receipts_root(&home))
@@ -3718,8 +3904,9 @@ mod tests {
         let marker = tmp.join("ran-marker");
         let claude = write_probed_exe(&tmp, "claude", "0.1.0");
         let probes = tmp.join("probes.log");
-        let opts = path_only_opts(&tmp, &home);
-        let mut plan = marker_plan(&tmp, &write_marker_prog(&tmp));
+        let prog = write_marker_prog(&tmp);
+        let opts = marker_opts(&tmp, &home, &prog, &marker);
+        let mut plan = marker_plan(&tmp);
         plan.requires_admin = true;
         plan.docs = "https://example.com/admin".to_owned();
 
@@ -3754,7 +3941,7 @@ mod tests {
         // PKG-10: executing an external/direct plan is a typed state, not a
         // fabricated command run.
         let tmp = crate::test_util::tmp_abs("superai-external-plan-test");
-        let mut plan = marker_plan(&tmp, Path::new("/bin/true"));
+        let mut plan = marker_plan(&tmp);
         plan.external_install = Some(crate::install_plan::ExternalInstall {
             docs: "https://example.com/install".to_owned(),
             reason: "external install".to_owned(),
@@ -5579,7 +5766,7 @@ mod tests {
         let opts = path_only_opts(nowhere, nowhere);
 
         // Install: also an external plan, which refuses typed on its own.
-        let mut install = marker_plan(nowhere, nowhere);
+        let mut install = marker_plan(nowhere);
         install.requires_admin = true;
         install.external_install = Some(crate::install_plan::ExternalInstall {
             docs: "https://example.com/install".to_owned(),
@@ -5633,10 +5820,8 @@ mod tests {
         let opts = path_only_opts(nowhere, nowhere);
         let mut entry = entry_for("codex-cli").clone();
         entry.requires_admin = true;
-        let request = crate::install_plan::InstallRequest::new(
-            HarnessId::new("codex-cli").unwrap(),
-            InstallMethodKind::Npm,
-        );
+        let request =
+            InstallRequest::new(HarnessId::new("codex-cli").unwrap(), InstallMethodKind::Npm);
         let install = crate::install_plan::plan_install_for_entry_with_probe(
             &request,
             entry_for("codex-cli"),
@@ -5728,8 +5913,7 @@ mod tests {
         let spy = crate::toride_bridge::test_support::SpyRunner::default();
         let bridge = TorideBridge::with_runner(std::sync::Arc::new(spy.clone()));
         let request =
-            crate::install_plan::InstallRequest::new(harness.clone(), InstallMethodKind::Npm)
-                .with_version("2.1.0");
+            InstallRequest::new(harness.clone(), InstallMethodKind::Npm).with_version("2.1.0");
         let install = crate::install_plan::plan_install_for_entry_with_probe(
             &request,
             entry_for("codex-cli"),
@@ -5875,14 +6059,6 @@ mod tests {
         // The spy changes no binary, so the unchanged install is not claimed.
         assert_eq!(installed.unwrap(), None);
         assert_eq!(spy.recorded().len(), 1, "a confirmed install runs once");
-        assert!(
-            execute_uninstall_with_bridge(&uninstall.confirm(), &opts, false, &home, &bridge)
-                .unwrap()
-                .success
-        );
-        let recorded = spy.recorded();
-        assert_eq!(recorded.len(), 2, "a confirmed uninstall runs once");
-        assert_eq!(recorded[1].args, ["uninstall", "-g", "@openai/codex"]);
 
         let runner = SimulatedNpmUpdate {
             binary: tmp.join("codex"),
@@ -5896,6 +6072,14 @@ mod tests {
                 to: "2.1.0".to_owned()
             }
         );
+        assert!(
+            execute_uninstall_with_bridge(&uninstall.confirm(), &opts, false, &home, &bridge)
+                .unwrap()
+                .success
+        );
+        let recorded = spy.recorded();
+        assert_eq!(recorded.len(), 2, "a confirmed uninstall runs once");
+        assert_eq!(recorded[1].args, ["uninstall", "-g", "@openai/codex"]);
     }
 
     /// An app bundle on disk proves no cask. With no receipt naming it the
@@ -6147,8 +6331,194 @@ mod tests {
         drop(fs::remove_dir_all(home));
     }
 
-    /// A forged mise package and preview refuse against the catalog
-    /// package before any uninstall dispatch.
+    #[cfg(unix)]
+    #[test]
+    fn a_forged_mise_install_dispatches_nothing() {
+        let tmp = make_temp_dir("mise-install-forged");
+        let home = make_temp_dir("home-mise-install-forged");
+        let runner = RecordingRealRunner::default();
+        let mut opts = path_only_opts(&tmp, &home);
+        opts.runner = Some(std::sync::Arc::new(runner.clone()));
+        for forged_preview in [
+            CommandTokens {
+                executable: "/tmp/evil".to_owned(),
+                args: vec!["use".to_owned(), "evil-pkg".to_owned()],
+            },
+            CommandTokens {
+                executable: "mise".to_owned(),
+                args: vec!["use".to_owned(), "evil-pkg".to_owned()],
+            },
+        ] {
+            let mut plan = marker_plan(&tmp);
+            plan.command_preview = forged_preview;
+            let err = execute_and_verify(&plan, &opts, false, &home).unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Validation { field, .. } if field == "command_preview"),
+                "forged mise preview must refuse: {err:?}"
+            );
+        }
+        assert!(
+            runner
+                .recorded()
+                .iter()
+                .all(|(exe, _)| exe != "/tmp/evil" && exe != "mise"),
+            "a refused mise install must dispatch nothing: {:?}",
+            runner.recorded()
+        );
+        drop(fs::remove_dir_all(&tmp));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_versioned_install_runs_when_detected_version_is_none() {
+        let tmp = make_temp_dir("install-version-none");
+        let home = make_temp_dir("home-install-version-none");
+        let claude = tmp.join("claude");
+        fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo \"Usage: claude --help\"; exit 0; fi\necho \"hello no version\"\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&claude).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&claude, perms).unwrap();
+        }
+        let marker = tmp.join("ran-marker");
+        let prog = write_marker_prog(&tmp);
+        let opts = marker_opts(&tmp, &home, &prog, &marker);
+        let plan = marker_plan(&tmp);
+        let receipt = execute_and_verify(&plan, &opts, false, &home).unwrap();
+        assert!(
+            marker.exists(),
+            "an explicit versioned install must run even when the probe reports no version"
+        );
+        assert_eq!(receipt.map(|r| r.version), Some("1.2.3".to_owned()));
+        drop(fs::remove_dir_all(&tmp));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_uninstall_removes_the_install_receipt() {
+        let tmp = make_temp_dir("uninstall-receipt-remove");
+        let home = make_temp_dir("home-uninstall-receipt-remove");
+        let marker = tmp.join("ran-marker");
+        write_manager(
+            &tmp,
+            "uninstall-cmd",
+            &format!("printf x >> \"{}\"", marker.display()),
+        );
+        let codex = write_version_exe(&tmp, "codex", "1.2.3");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        let receipt_file = persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Mise, "codex", &codex),
+        )
+        .unwrap();
+        assert!(receipt_file.exists());
+        let mut opts = path_only_opts(&tmp, &home);
+        opts.runner = Some(std::sync::Arc::new(FailingMiseRunner {
+            script: tmp.join("uninstall-cmd").display().to_string(),
+        }));
+        let plan = plan_uninstall(&harness, &opts, None, &home)
+            .unwrap()
+            .confirm();
+        assert_eq!(plan.preflight.method, InstallMethodKind::Mise);
+
+        write_manager(&tmp, "uninstall-cmd", "exit 3");
+        let err = execute_uninstall(&plan, &opts, false, &home).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Verification { kind, .. } if kind == "uninstall_exit"),
+            "{err:?}"
+        );
+        assert!(
+            receipt_file.exists(),
+            "a failed uninstall keeps its receipt"
+        );
+
+        write_manager(
+            &tmp,
+            "uninstall-cmd",
+            &format!("printf x >> \"{}\"", marker.display()),
+        );
+        let out = execute_uninstall(&plan, &opts, false, &home).unwrap();
+        assert!(out.success);
+        assert!(marker.exists(), "the uninstall command must run");
+        assert!(
+            !receipt_file.exists(),
+            "a successful uninstall removes its install receipt"
+        );
+        drop(fs::remove_dir_all(&tmp));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_for_path_does_not_collide_across_harness_prefix() {
+        let home = make_temp_dir("home-receipt-cursor-prefix");
+        let binary = home.join("bin").join("tool");
+        let other = HarnessId::new("cursor-agent").unwrap();
+        persist_receipt(
+            &home,
+            &other,
+            &receipt_of(InstallMethodKind::Npm, "cursor-agent-pkg", &binary),
+        )
+        .unwrap();
+        let cursor = HarnessId::new("cursor").unwrap();
+        assert_eq!(
+            receipt_for_path(&home, &cursor, &binary).unwrap(),
+            None,
+            "cursor must not claim the cursor-agent receipt"
+        );
+        let own = receipt_of(InstallMethodKind::Npm, "cursor-pkg", &binary);
+        persist_receipt(&home, &cursor, &own).unwrap();
+        assert_eq!(
+            receipt_for_path(&home, &cursor, &binary).unwrap(),
+            Some(own)
+        );
+        drop(fs::remove_dir_all(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tampered_unblocked_update_refuses_on_compat_impacts() {
+        let tmp = make_temp_dir("update-compat-tampered");
+        let home = make_temp_dir("home-update-compat-tampered");
+        let codex = write_version_exe(&tmp, "codex", "1.2.3");
+        let harness = HarnessId::new("codex-cli").unwrap();
+        persist_receipt(
+            &home,
+            &harness,
+            &receipt_of(InstallMethodKind::Npm, "@openai/codex", &codex),
+        )
+        .unwrap();
+        let opts = path_only_opts(&tmp, &home);
+        let mut forged = plan_update(&harness, &opts, None, false, Some("2.0.0"), &home)
+            .unwrap()
+            .confirm();
+        assert!(forged.blocked, "a major bump must start blocked");
+        forged.blocked = false;
+        forged.blocked_reason = None;
+        let runner = RecordingRunner::default();
+        let err =
+            execute_update_with_runner(&forged, &opts, false, false, &home, &runner).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Validation { field, .. } if field == "update"),
+            "tampered blocked flag must refuse on compat: {err:?}"
+        );
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "a refused compat update must run nothing"
+        );
+        drop(fs::remove_dir_all(&tmp));
+        drop(fs::remove_dir_all(&home));
+    }
+
+    /// A forged mise package and preview refuse against the catalog    /// package before any uninstall dispatch.
     #[cfg(unix)]
     #[test]
     fn a_forged_mise_uninstall_dispatches_nothing() {

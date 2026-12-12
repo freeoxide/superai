@@ -58,16 +58,26 @@ pub(crate) fn normalize_absolute(path: &Path) -> PathBuf {
     out
 }
 
-/// Join a slash-separated catalog surface id onto root, segment by segment.
-/// Splitting on slash only keeps reported paths single-separator on Windows.
+/// Join a slash-separated surface id onto root, segment by segment; unsafe
+/// segments (`..`, Windows drives, backslashes) are dropped, staying under root.
 pub(crate) fn join_surface_path(root: &Path, surface_id: &str) -> PathBuf {
     surface_id.split('/').fold(root.to_path_buf(), |p, seg| {
-        if seg.is_empty() || seg == "." {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains('\\')
+            || is_windows_drive_segment(seg)
+        {
             p
         } else {
             p.join(seg)
         }
     })
+}
+
+fn is_windows_drive_segment(seg: &str) -> bool {
+    let mut bytes = seg.bytes();
+    matches!((bytes.next(), bytes.next()), (Some(first), Some(b':')) if first.is_ascii_alphabetic())
 }
 
 fn expand_tilde(value: &str, home: &Path) -> PathBuf {
@@ -1049,7 +1059,38 @@ mod tests {
         );
         assert_eq!(
             join_surface_path(root, "a/../b.json"),
-            root.join("a").join("..").join("b.json")
+            root.join("a").join("b.json"),
+            "a `..` segment cannot escape the root"
+        );
+    }
+
+    #[test]
+    fn join_surface_path_refuses_unsafe_segments() {
+        let root_buf = abs("root/key");
+        let root = Path::new(&root_buf);
+        for surface_id in [
+            "../evil.json",
+            "a/../../evil.json",
+            "/etc/passwd",
+            "C:\\evil\\x.json",
+            "C:/evil/x.json",
+            r"a\..\evil.json",
+        ] {
+            let joined = join_surface_path(root, surface_id);
+            assert!(
+                joined.starts_with(root),
+                "{surface_id} escaped {root:?}: {joined:?}"
+            );
+            assert!(
+                !joined
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)),
+                "{surface_id} kept a `..`: {joined:?}"
+            );
+        }
+        assert_eq!(
+            join_surface_path(root, "C:/evil/x.json"),
+            root.join("evil").join("x.json")
         );
     }
 

@@ -438,6 +438,38 @@ mod tests {
         assert_eq!(outcome.counts.skipped, 0);
     }
 
+    #[test]
+    fn codex_rollout_copied_between_sessions_and_archive_counts_once() {
+        let dir = temp_dir("codex-dup");
+        let sessions = dir.join("sessions");
+        let archived = dir.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap_or_else(|e| panic!("sessions dir: {e}"));
+        fs::create_dir_all(&archived).unwrap_or_else(|e| panic!("archived dir: {e}"));
+        let lines = [
+            json!({"timestamp":"2026-10-13T08:00:00Z","type":"session_meta","payload":{"id":"rollout-dup"}}).to_string(),
+            json!({"timestamp":"2026-10-13T08:00:01Z","type":"turn_context","payload":{"model":"gpt-5.1"}}).to_string(),
+            json!({"timestamp":"2026-10-13T08:00:10Z","type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.1","total_token_usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":50}}}}).to_string(),
+            json!({"timestamp":"2026-10-13T08:00:20Z","type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.1","total_token_usage":{"input_tokens":150,"cached_input_tokens":45,"output_tokens":70}}}}).to_string(),
+        ];
+        let body = lines.join("\n");
+        for root in [&sessions, &archived] {
+            fs::write(root.join("rollout-dup.jsonl"), &body)
+                .unwrap_or_else(|e| panic!("write rollout: {e}"));
+        }
+        let outcome = scan_codex_rollouts(&[sessions, archived]);
+        assert_eq!(
+            event_summary(&outcome),
+            vec![
+                ("openai", "gpt-5.1", 60, 50, 40, 0),
+                ("openai", "gpt-5.1", 45, 20, 5, 0),
+            ],
+            "the archived copy must not double-count"
+        );
+        assert_eq!(outcome.counts.parsed, 8, "both files are read and counted");
+        assert_eq!(outcome.counts.skipped, 0);
+        drop(fs::remove_dir_all(&dir));
+    }
+
     fn default_pi_roots() -> Vec<PathBuf> {
         let selectors = PiSelectors {
             xdg_data_home: Some(&fixtures().join("pi/xdg")),

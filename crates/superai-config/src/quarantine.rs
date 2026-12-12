@@ -37,21 +37,12 @@ pub fn quarantine_base_under(root: &Path) -> Result<PathBuf> {
 
 /// Operation dir inside `base`; the id must be a single path component.
 fn quarantine_dir_in_base(base: &Path, operation_id: &str) -> Result<PathBuf> {
-    if operation_id.is_empty() {
+    if !crate::transaction::operation_id_is_single_component(operation_id) {
         return Err(ConfigError::io(
             Path::new(operation_id),
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "operation id must not be empty",
-            ),
-        ));
-    }
-    if operation_id.contains('/') || operation_id.contains('\\') || operation_id.contains(':') {
-        return Err(ConfigError::io(
-            Path::new(operation_id),
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "operation id must not contain path separators",
+                "operation id must be a single path component (no '.', '..', '/', '\\', ':', NUL, or control chars)",
             ),
         ));
     }
@@ -249,6 +240,38 @@ pub fn move_to_quarantine_with_dest(
     move_to_quarantine_with_dest_in_base(&quarantine_base()?, path, dest, operation_id)
 }
 
+// A trailing `/` or `/.` makes lstat follow the link, hiding a dangling
+// one; strip those lexically (never `..`) before any lstat.
+#[cfg(unix)]
+fn strip_trailing_slash_dot(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let raw = path.as_os_str().as_bytes();
+    let mut end = raw.len();
+    loop {
+        if end > 1 && raw.get(end - 1) == Some(&b'/') {
+            end -= 1;
+        } else if end >= 2 && raw.get(end - 1) == Some(&b'.') && raw.get(end - 2) == Some(&b'/') {
+            end -= 2;
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return if raw.first() == Some(&b'/') {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(".")
+        };
+    }
+    let kept = raw.get(..end).unwrap_or(raw);
+    PathBuf::from(std::ffi::OsString::from_vec(kept.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn strip_trailing_slash_dot(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// Core of [`move_to_quarantine_with_dest`] against a resolved `base`.
 #[expect(
     clippy::too_many_lines,
@@ -260,11 +283,35 @@ fn move_to_quarantine_with_dest_in_base(
     dest: &Path,
     operation_id: &str,
 ) -> Result<QuarantineEntry> {
-    validate_quarantine_target(path)?;
+    let normalized_path = strip_trailing_slash_dot(path);
+    validate_quarantine_target(&normalized_path)?;
 
     // A target containing the base would swallow the quarantine tree and
     // fail mid-move (rename EINVAL); refuse before any filesystem work.
-    if base.starts_with(path) {
+    // Canonical comparison catches a base spelled through a symlink or
+    // case variant; the folded check mirrors `validate_quarantine_target`.
+    // A leaf symlink moves as a link, so resolve its parent, not its referent.
+    let canon_path = if matches!(
+        std::fs::symlink_metadata(&normalized_path),
+        Ok(meta) if meta.file_type().is_symlink()
+    ) {
+        match (normalized_path.parent(), normalized_path.file_name()) {
+            (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+                .ok()
+                .map(|canon| canon.join(name)),
+            _ => None,
+        }
+    } else {
+        std::fs::canonicalize(&normalized_path).ok()
+    };
+    let contains_base = base.starts_with(&normalized_path)
+        || crate::transaction::paths_equal_platform_folded(base, &normalized_path)
+        || (std::fs::canonicalize(base).is_ok_and(|canon_base| {
+            canon_path
+                .as_deref()
+                .is_some_and(|canon| canon_base.starts_with(canon))
+        }));
+    if contains_base {
         return Err(ConfigError::io(
             path,
             std::io::Error::new(
@@ -275,7 +322,16 @@ fn move_to_quarantine_with_dest_in_base(
     }
 
     let qdir = quarantine_dir_in_base(base, operation_id)?;
-    if !dest.starts_with(&qdir) {
+    // Reject `..` escapes lexically: `starts_with` alone trusts the spelling.
+    let has_parent_dir = dest
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    let normalized_dest = crate::transaction::lexical_normalize(dest);
+    let normalized_qdir = crate::transaction::lexical_normalize(&qdir);
+    if has_parent_dir
+        || !normalized_dest.starts_with(&normalized_qdir)
+        || normalized_dest == normalized_qdir
+    {
         return Err(ConfigError::io(
             dest,
             std::io::Error::new(
@@ -298,10 +354,11 @@ fn move_to_quarantine_with_dest_in_base(
         }
     }
 
-    // Suffix .1, .2, ... until the destination name is free.
+    // Suffix .1, .2, ... until the name is free; lstat sees a planted
+    // dangling symlink that `exists()` reports as absent.
     let mut final_dest = dest.to_path_buf();
     let mut counter = 0u32;
-    while final_dest.exists() {
+    while final_dest.exists() || std::fs::symlink_metadata(&final_dest).is_ok() {
         counter = counter.saturating_add(1);
         let suffix = format!(".{counter}");
         let mut name = dest.file_name().unwrap_or_default().to_os_string();
@@ -320,11 +377,14 @@ fn move_to_quarantine_with_dest_in_base(
 
     // Digest and size are captured before the move; an unreadable file
     // degrades to presence-only recoverability, and says so on stderr.
-    let (digest, size) = if path.is_file() {
-        match std::fs::read(path) {
+    // lstat: a symlink is not a regular file here, so no referent digest
+    // is captured for a link that quarantine would strand.
+    let (digest, size) = if matches!(std::fs::symlink_metadata(&normalized_path), Ok(m) if m.is_file())
+    {
+        match std::fs::read(&normalized_path) {
             Ok(bytes) => (Some(compute_digest(&bytes)), Some(bytes.len() as u64)),
             Err(e) => {
-                crate::atomic::warn_io("pre-move digest", path, &e);
+                crate::atomic::warn_io("pre-move digest", &normalized_path, &e);
                 (None, None)
             }
         }
@@ -333,30 +393,45 @@ fn move_to_quarantine_with_dest_in_base(
     };
 
     let mut same_filesystem = true;
-    match std::fs::rename(path, &final_dest) {
+    match std::fs::rename(&normalized_path, &final_dest) {
         Ok(()) => {}
         Err(e)
             if e.kind() == std::io::ErrorKind::CrossesDevices || e.raw_os_error() == Some(18) =>
         {
             same_filesystem = false;
-            let meta = std::fs::symlink_metadata(path).map_err(|e2| ConfigError::io(path, e2))?;
+            let meta = std::fs::symlink_metadata(&normalized_path)
+                .map_err(|e2| ConfigError::io(&normalized_path, e2))?;
             match classify_copy_entry(meta.file_type().is_symlink(), meta.is_dir()) {
                 CopyEntryKind::Link => {
-                    recreate_link(path, &final_dest)?;
-                    remove_link_at(path).map_err(|e2| ConfigError::io(path, e2))?;
+                    recreate_link(&normalized_path, &final_dest)?;
+                    remove_link_at(&normalized_path)
+                        .map_err(|e2| ConfigError::io(&normalized_path, e2))?;
                 }
                 CopyEntryKind::Directory => {
-                    copy_tree_preserving_links(path, &final_dest)?;
-                    std::fs::remove_dir_all(path).map_err(|e2| ConfigError::io(path, e2))?;
+                    copy_tree_preserving_links(&normalized_path, &final_dest)?;
+                    std::fs::remove_dir_all(&normalized_path)
+                        .map_err(|e2| ConfigError::io(&normalized_path, e2))?;
                 }
                 CopyEntryKind::File => {
-                    std::fs::copy(path, &final_dest)
+                    // A destination planted since the collision loop must
+                    // never be copied through: `copy` follows a symlink.
+                    if std::fs::symlink_metadata(&final_dest).is_ok() {
+                        return Err(ConfigError::io(
+                            &final_dest,
+                            std::io::Error::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                "quarantine destination appeared during cross-device copy",
+                            ),
+                        ));
+                    }
+                    std::fs::copy(&normalized_path, &final_dest)
                         .map_err(|e2| ConfigError::io(&final_dest, e2))?;
-                    std::fs::remove_file(path).map_err(|e2| ConfigError::io(path, e2))?;
+                    std::fs::remove_file(&normalized_path)
+                        .map_err(|e2| ConfigError::io(&normalized_path, e2))?;
                 }
             }
         }
-        Err(e) => return Err(ConfigError::io(path, e)),
+        Err(e) => return Err(ConfigError::io(&normalized_path, e)),
     }
 
     let recoverable = if let Some(expected) = digest.as_deref() {
@@ -378,7 +453,7 @@ fn move_to_quarantine_with_dest_in_base(
     }
 
     Ok(QuarantineEntry {
-        original_path: path.to_path_buf(),
+        original_path: normalized_path,
         quarantine_path: final_dest,
         operation_id: operation_id.to_owned(),
         recoverable,
@@ -632,6 +707,87 @@ mod tests {
         assert!(base.exists(), "the victim is untouched");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_symlink_whose_referent_contains_base_succeeds_before_and_after_base_exists() {
+        let dir = crate::test_util::temp_dir_unique("quarantine-alias-contains-base");
+        // Before the base exists, alias -> dir is moved as a link.
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let entry = move_to_quarantine_under(&dir, &alias, &unique_op("alias-before")).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&entry.quarantine_path)
+                .is_ok_and(|m| m.file_type().is_symlink()),
+            "the link itself is quarantined"
+        );
+        assert_eq!(
+            std::fs::read_link(&entry.quarantine_path).unwrap(),
+            dir.path()
+        );
+        assert!(
+            std::fs::symlink_metadata(&alias).is_err(),
+            "the original link is gone"
+        );
+        assert!(dir.exists(), "the referent directory stays put");
+        // Once the base exists inside the referent, a fresh equivalent link
+        // must still move: renaming a symlink never moves its referent.
+        let alias2 = dir.join("alias2");
+        std::os::unix::fs::symlink(&dir, &alias2).unwrap();
+        assert!(quarantine_base_under(&dir).unwrap().exists());
+        let entry2 = move_to_quarantine_under(&dir, &alias2, &unique_op("alias-after")).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&entry2.quarantine_path)
+                .is_ok_and(|m| m.file_type().is_symlink()),
+            "the link itself is quarantined after the base exists"
+        );
+        assert_eq!(
+            std::fs::read_link(&entry2.quarantine_path).unwrap(),
+            dir.path()
+        );
+        assert!(
+            std::fs::symlink_metadata(&alias2).is_err(),
+            "the original link is gone"
+        );
+        assert!(dir.exists(), "the referent directory stays put");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_symlink_spelled_with_trailing_slash_or_dot_moves_as_a_link() {
+        let dir = crate::test_util::temp_dir_unique("quarantine-alias-trailing");
+        // The referent (dir) contains the base, so following the link would
+        // refuse the move; spelled `alias/` or `alias/.`, lstat must still
+        // see the link itself.
+        std::fs::create_dir_all(quarantine_base_under(&dir).unwrap()).unwrap();
+        for (index, trailing) in ["/", "/."].iter().enumerate() {
+            let alias = dir.join(format!("alias-{index}"));
+            std::os::unix::fs::symlink(&dir, &alias).unwrap();
+            let spelled = PathBuf::from(format!("{}{}", alias.display(), trailing));
+            let op = unique_op(&format!("alias-trailing-{index}"));
+            let entry = move_to_quarantine_under(&dir, &spelled, &op).unwrap();
+            assert_eq!(
+                entry.original_path, alias,
+                "spelling {spelled:?} normalized"
+            );
+            assert!(
+                std::fs::symlink_metadata(&entry.quarantine_path)
+                    .is_ok_and(|m| m.file_type().is_symlink()),
+                "spelling {spelled:?} must quarantine the link itself"
+            );
+            assert_eq!(
+                std::fs::read_link(&entry.quarantine_path).unwrap(),
+                dir.path()
+            );
+            assert!(
+                std::fs::symlink_metadata(&alias).is_err(),
+                "the original link ({spelled:?}) is gone"
+            );
+            assert!(dir.exists(), "the referent directory stays put");
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     #[test]
     fn move_to_quarantine_under_keeps_recovery_state_out_of_the_user_home() {
         let dir = crate::test_util::temp_dir_unique("quarantine-under-move");
@@ -824,6 +980,91 @@ mod tests {
         quarantine_dir("a/b").unwrap_err();
         quarantine_dir("a\\b").unwrap_err();
         quarantine_dir("a:b").unwrap_err();
+    }
+
+    #[test]
+    fn quarantine_dir_rejects_dot_and_dotdot_in_base() {
+        let base = Path::new("/tmp/quarantine-base");
+        for id in [".", ".."] {
+            assert!(
+                quarantine_dir_in_base(base, id).is_err(),
+                "{id:?} must not escape the quarantine base"
+            );
+        }
+        let dir = crate::test_util::temp_dir_unique("quarantine-dotdot");
+        quarantine_dir_under(&dir, ".").unwrap_err();
+        quarantine_dir_under(&dir, "..").unwrap_err();
+    }
+
+    #[test]
+    fn quarantine_dest_with_parent_dir_escape_is_refused() {
+        let dir = crate::test_util::temp_dir_unique("quarantine-escape");
+        let base = dir.join("owned-base");
+        let src = dir.join("victim.txt");
+        std::fs::write(&src, b"keep me").unwrap();
+        let op = unique_op("escape");
+        let qdir = base.join(&op);
+        let dest = qdir.join("../../escape/file");
+        let err = move_to_quarantine_with_dest_in_base(&base, &src, &dest, &op).unwrap_err();
+        assert!(err.to_string().contains("inside quarantine dir"), "{err}");
+        assert_eq!(std::fs::read(&src).unwrap(), b"keep me");
+        assert!(!dir.join("escape").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_collision_with_dangling_symlink_chooses_a_suffixed_name() {
+        let dir = crate::test_util::temp_dir_unique("quarantine-dangling-collide");
+        let base = dir.join("owned-base");
+        let op = unique_op("dangling-collide");
+        let qdir = base.join(&op);
+        std::fs::create_dir_all(&qdir).unwrap();
+        let dest = qdir.join("victim");
+        std::os::unix::fs::symlink("/nowhere/planted", &dest).unwrap();
+        let src = dir.join("victim");
+        std::fs::write(&src, b"real payload").unwrap();
+
+        let entry = move_to_quarantine_with_dest_in_base(&base, &src, &dest, &op).unwrap();
+        assert_eq!(entry.quarantine_path, qdir.join("victim.1"));
+        assert_eq!(
+            std::fs::read(&entry.quarantine_path).unwrap(),
+            b"real payload"
+        );
+        assert!(
+            std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()),
+            "the planted dangling link keeps its name"
+        );
+        assert_eq!(
+            std::fs::read_link(&dest).unwrap(),
+            Path::new("/nowhere/planted")
+        );
+        assert!(!src.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_move_captures_no_referent_digest() {
+        let dir = crate::test_util::temp_dir_unique("quarantine-relative-link");
+        let op = unique_op("relative-link");
+        let base = dir.join("owned-base");
+        let referent = dir.join("real.txt");
+        std::fs::write(&referent, b"referent bytes").unwrap();
+        let link = dir.join("alias");
+        std::os::unix::fs::symlink("real.txt", &link).unwrap();
+
+        let entry = move_to_quarantine_under(&base, &link, &op).unwrap();
+        assert_eq!(entry.digest, None, "a symlink gets no referent digest");
+        assert_eq!(entry.size, None);
+        assert!(entry.recoverable, "the present link is recoverable");
+        assert!(
+            std::fs::symlink_metadata(&entry.quarantine_path)
+                .is_ok_and(|m| m.file_type().is_symlink())
+        );
+        assert_eq!(
+            std::fs::read_link(&entry.quarantine_path).unwrap(),
+            Path::new("real.txt")
+        );
+        assert_eq!(std::fs::read(&referent).unwrap(), b"referent bytes");
     }
 
     #[test]

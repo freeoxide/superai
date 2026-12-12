@@ -51,25 +51,57 @@ pub fn surface_for_path(
     surface_matching(&adapter.config_surfaces(), path)
 }
 
+fn path_segments(text: &str) -> Vec<String> {
+    text.replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// The surface whose id (or fallback hint) best matches the path's segment suffix:
+/// longest whole-segment match wins; an ends-with last segment matches only if none does.
 fn surface_matching(
     surfaces: &[crate::adapter::ConfigSurface],
     path: &Path,
 ) -> Option<crate::adapter::ConfigSurface> {
-    let path_str = path.to_string_lossy();
-    // Surface ids use forward slashes; a normalized Windows path does not.
-    let path_lower = path_str.replace('\\', "/").to_ascii_lowercase();
-    surfaces
-        .iter()
-        .find(|surface| {
-            let id_lower = surface.id.to_ascii_lowercase();
-            let fallback_lower = surface.path_resolver.fallback.to_ascii_lowercase();
-            path_lower.contains(id_lower.as_str())
-                || (!fallback_lower.is_empty() && path_lower.contains(fallback_lower.as_str()))
-                || path_lower.ends_with(id_lower.as_str())
-        })
-        .cloned()
+    let segments = path_segments(&path.to_string_lossy());
+    let mut best: Option<(&crate::adapter::ConfigSurface, usize, bool)> = None;
+    for surface in surfaces {
+        for pattern in [surface.id.as_str(), surface.path_resolver.fallback.as_str()] {
+            if pattern.is_empty() {
+                continue;
+            }
+            let pattern_segments = path_segments(pattern);
+            if pattern_segments.is_empty() || pattern_segments.len() > segments.len() {
+                continue;
+            }
+            let offset = segments.len() - pattern_segments.len();
+            let whole = segments.iter().skip(offset).eq(pattern_segments.iter());
+            let loose = !whole
+                && segments.last().is_some_and(|segment| {
+                    pattern_segments
+                        .last()
+                        .is_some_and(|last| segment.ends_with(last.as_str()))
+                })
+                && segments
+                    .iter()
+                    .skip(offset)
+                    .take(pattern_segments.len() - 1)
+                    .eq(pattern_segments.iter().take(pattern_segments.len() - 1));
+            if !whole && !loose {
+                continue;
+            }
+            let rank = (if whole { pattern_segments.len() } else { 0 }, loose);
+            if best.is_none_or(|(_, whole_len, best_loose)| {
+                rank.0 > whole_len || (rank.0 == whole_len && rank.1 && !best_loose)
+            }) {
+                best = Some((surface, rank.0, rank.1));
+            }
+        }
+    }
+    best.map(|(surface, _, _)| surface.clone())
 }
-
 /// Validate `content` against the surface schema the adapter declares for
 /// `path` (HAD-03); falls back to plain syntax diagnostics; never touches disk.
 pub fn validate_for_adapter(
@@ -161,6 +193,16 @@ fn commit_for_adapter_inner(
                     ),
                 });
             }
+            _ if surface.ownership == SurfaceOwnership::HarnessManaged => {
+                return Err(CoreError::UnsupportedOperation {
+                    harness: adapter.id().to_string(),
+                    operation: "raw_commit".to_owned(),
+                    reason: format!(
+                        "surface `{}` is harness-managed ({})",
+                        surface.id, surface.ownership
+                    ),
+                });
+            }
             _ => {}
         }
     }
@@ -169,9 +211,7 @@ fn commit_for_adapter_inner(
     // treat db/keychain-shaped unknowns as internal stores (RAW-06).
     let config_kind = ConfigKind::from_path(path);
     if config_kind == ConfigKind::Opaque {
-        let known_surface = surfaces
-            .iter()
-            .any(|s| path_lower.contains(s.id.to_ascii_lowercase().as_str()));
+        let known_surface = surface_matching(&surfaces, path).is_some();
         if !known_surface
             && (path_lower.contains(".db")
                 || path_lower.contains(".sqlite")
@@ -851,6 +891,119 @@ mod tests {
         drop(std::fs::remove_file(&path));
     }
 
+    #[derive(Debug)]
+    struct HarnessManagedAdapter;
+
+    impl Adapter for HarnessManagedAdapter {
+        fn id(&self) -> HarnessId {
+            HarnessId::new("managed-harness").unwrap()
+        }
+        fn display_name(&self) -> &'static str {
+            "Managed"
+        }
+        fn product_status(&self) -> ProductStatus {
+            ProductStatus::Active
+        }
+        fn supported_platforms(&self) -> Vec<crate::adapter::Platform> {
+            Vec::new()
+        }
+        fn adapter_revision(&self) -> &'static str {
+            "0.1.0"
+        }
+        fn research_doc_link(&self) -> &'static str {
+            "https://example.com"
+        }
+        fn last_verified_date(&self) -> &'static str {
+            "2026-01-01"
+        }
+        fn detection(&self) -> DetectionResult {
+            DetectionResult::absent(vec!["test".to_owned()])
+        }
+        fn version_resolution(&self) -> VersionResolution {
+            VersionResolution {
+                detected_version: Some("1.0.0".to_owned()),
+                schema_version: Some("1.0.0".to_owned()),
+                compatible: true,
+                notes: Vec::new(),
+            }
+        }
+        fn config_surfaces(&self) -> Vec<crate::adapter::ConfigSurface> {
+            vec![crate::adapter::ConfigSurface::new(
+                "managed.json",
+                PathResolver::fallback_only("managed.json"),
+                DocumentKind::Json,
+                crate::adapter::ConfigScope::User,
+                SurfaceOwnership::HarnessManaged,
+            )]
+        }
+        fn supported_operations(&self) -> Vec<(String, AdapterSupport)> {
+            Vec::new()
+        }
+        fn plan_mirror_exclusions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn plan_wrapper(
+            &self,
+            _instance: &crate::instance::Instance,
+        ) -> std::result::Result<crate::adapter::WrapperPlan, CoreError> {
+            Ok(crate::adapter::WrapperPlan::new("test"))
+        }
+        fn scan_candidates(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn validate_instance(&self, _instance: &crate::instance::Instance) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn harness_managed_surface_blocks_commit() {
+        let dir = crate::test_util::temp_dir_unique("core-raw-editor-managed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("managed.json");
+        std::fs::write(&path, br#"{"a":1}"#).unwrap();
+        let err =
+            commit_for_adapter(&path, br#"{"a":2}"#, None, &HarnessManagedAdapter).unwrap_err();
+        match err {
+            CoreError::UnsupportedOperation { reason, .. } => {
+                assert!(reason.contains("harness-managed"), "got: {reason}");
+            }
+            other => panic!("expected UnsupportedOperation, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"a":1}"#);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn surface_matching_picks_longest_segment_suffix() {
+        let surface = |id: &str, kind: DocumentKind| {
+            crate::adapter::ConfigSurface::new(
+                id,
+                PathResolver::fallback_only(id),
+                kind,
+                crate::adapter::ConfigScope::User,
+                SurfaceOwnership::UserEditable,
+            )
+        };
+        // Shorter writable suffix first: it must not shadow the longer one.
+        let surfaces = vec![
+            surface("secret.db", DocumentKind::Sqlite),
+            surface("config", DocumentKind::Json),
+            surface("app/secret.db", DocumentKind::Sqlite),
+        ];
+        let matched = surface_matching(&surfaces, Path::new("/home/u/.config/app/secret.db"))
+            .expect("the secret.db surface matches");
+        assert_eq!(matched.id, "app/secret.db");
+        // A `.config` directory segment is not the `config` surface either.
+        let matched = surface_matching(&surfaces, Path::new("/home/u/.config/app/settings.json"));
+        assert!(
+            matched.is_none(),
+            "no surface has settings.json as a suffix: {matched:?}"
+        );
+        let matched = surface_matching(&surfaces, Path::new("/home/u/.config/app/secret.db"))
+            .expect("suffix match still applies");
+        assert_eq!(matched.kind, DocumentKind::Sqlite);
+    }
     #[test]
     fn valid_commit_through_adapter_succeeds() {
         let path = unique_scratch("adapter-ok", ".json");

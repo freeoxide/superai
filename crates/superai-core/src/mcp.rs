@@ -659,7 +659,7 @@ fn read_outer_value(path: &Path, kind: DocumentKind) -> Result<Value> {
 
 /// Read the outer value plus the inner server entries for `decl`;
 /// `dest_key` may be dotted (e.g. `amp.mcpServers`).
-fn read_outer_and_inner(
+pub(crate) fn read_outer_and_inner(
     path: &Path,
     decl: &McpAdapterDecl,
 ) -> Result<(Value, BTreeMap<String, Value>)> {
