@@ -338,9 +338,11 @@ fn record_inner(
                 provider.as_str().clone_into(&mut write.provider);
                 changed = true;
             }
+            // The first backup belongs to the file it was taken from; a fact
+            // naming a different file brings its own.
             let kept_backup = match &write.file {
-                Some(old) => old.backup.clone(),
-                None => fact.backup.clone(),
+                Some(old) if old.path == fact.path => old.backup.clone(),
+                _ => fact.backup.clone(),
             };
             let updated = WrittenFile {
                 path: fact.path.clone(),
@@ -923,6 +925,61 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// A fact naming a different file does not inherit the old file's backup.
+    #[test]
+    fn a_written_file_fact_for_a_new_path_keeps_its_own_backup() {
+        let dir = temp_dir_unique("provider-writes-file-path");
+        let instance = instance_in(&dir, "file-path");
+        let pointer = set_op(
+            "model_catalog_json",
+            Value::String("superai-models.json".to_owned()),
+        );
+        let first_backup = ProviderWriteBackup {
+            id: "0-first".to_owned(),
+            digest: "digest-first".to_owned(),
+        };
+        let second_backup = ProviderWriteBackup {
+            id: "0-second".to_owned(),
+            digest: "digest-second".to_owned(),
+        };
+        let record_fact =
+            |instance: &Instance, path: &str, digest: &str, backup: ProviderWriteBackup| {
+                record_with_files(
+                    instance,
+                    &glm(),
+                    "config.toml",
+                    None,
+                    std::slice::from_ref(&pointer),
+                    |_| false,
+                    &[(
+                        "model_catalog_json".to_owned(),
+                        WrittenFile {
+                            path: path.to_owned(),
+                            digest: digest.to_owned(),
+                            backup: Some(backup),
+                        },
+                    )],
+                )
+                .unwrap();
+            };
+        record_fact(&instance, "superai-models.json", "digest-one", first_backup);
+        record_fact(
+            &instance,
+            "other-models.json",
+            "digest-two",
+            second_backup.clone(),
+        );
+        let record = loaded(&instance);
+        let file = record.writes[0].file.as_ref().expect("the fact stays");
+        assert_eq!(file.path, "other-models.json");
+        assert_eq!(file.digest, "digest-two");
+        assert_eq!(
+            file.backup,
+            Some(second_backup),
+            "the new path must not pair with the old path's backup"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
     /// An old record with no file field loads with `file: None`, and an
     /// entry naming one half of a written file is refused cleanly.
     #[test]

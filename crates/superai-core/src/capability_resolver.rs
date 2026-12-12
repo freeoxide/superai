@@ -129,16 +129,11 @@ impl ExtensionState {
             return state;
         };
         let path = crate::paths::join_surface_path(instance.config_root.as_path(), &decl.dest_file);
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok((_, inner)) = crate::mcp::read_outer_and_inner(&path, &decl) else {
             return state;
         };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return state;
-        };
-        if let Some(servers) = value.get(&decl.dest_key).and_then(|v| v.as_object()) {
-            state.installed_mcp_servers = servers.keys().cloned().collect();
-            state.installed_mcp_servers.sort();
-        }
+        state.installed_mcp_servers = inner.keys().cloned().collect();
+        state.installed_mcp_servers.sort();
         state
     }
 }
@@ -1179,6 +1174,36 @@ mod tests {
     }
 
     #[test]
+    fn extension_state_reads_toml_dotted_mcp_destination() {
+        let dir = crate::test_util::temp_dir_unique("cap-ext-toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[amp.mcpServers.context7]\ncommand = \"npx\"\n[amp.mcpServers.github]\ncommand = \"gh-mcp\"\n",
+        )
+        .unwrap();
+        let instance = Instance {
+            id: InstanceId::new("id-ext-toml").unwrap(),
+            name: crate::ids::InstanceName::new("ext-toml").unwrap(),
+            harness: hid("mcp-toml-decl"),
+            config_root: crate::paths::AbsolutePath::from_path(&dir).unwrap(),
+            binary: None,
+            wrapper: None,
+            isolation: crate::state::Isolation::RelocatedRoot,
+            origin: crate::state::InstanceOrigin::Created,
+            ownership: crate::state::Ownership::SuperaiCreated,
+            template: None,
+            created_at: "2026-08-26T00:00:00Z".to_owned(),
+            adapter_revision: "0.1.0".to_owned(),
+        };
+        let state = ExtensionState::from_instance(&TomlMcpDeclAdapter, &instance);
+        assert_eq!(
+            state.installed_mcp_servers,
+            vec!["context7".to_owned(), "github".to_owned()]
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+    #[test]
     fn parse_capability_id_available_through_resolver() {
         assert_eq!(
             parse_capability_id("computer-use").unwrap(),
@@ -1516,6 +1541,73 @@ mod tests {
                 "mcp.json",
                 "mcpServers",
                 crate::adapter::DocumentKind::Json,
+                crate::adapter::ConfigScope::User,
+                crate::adapter::RestartBehavior::Reload,
+            ))
+        }
+    }
+
+    #[derive(Debug)]
+    struct TomlMcpDeclAdapter;
+
+    impl Adapter for TomlMcpDeclAdapter {
+        fn id(&self) -> HarnessId {
+            hid("mcp-toml-decl")
+        }
+        fn display_name(&self) -> &'static str {
+            "TOML MCP Decl"
+        }
+        fn product_status(&self) -> crate::adapter::ProductStatus {
+            crate::adapter::ProductStatus::Active
+        }
+        fn supported_platforms(&self) -> Vec<crate::adapter::Platform> {
+            Vec::new()
+        }
+        fn adapter_revision(&self) -> &'static str {
+            "0.1.0"
+        }
+        fn research_doc_link(&self) -> &'static str {
+            "docs/harness-configs/mcp-toml-decl.md"
+        }
+        fn last_verified_date(&self) -> &'static str {
+            "2026-08-25"
+        }
+        fn detection(&self) -> crate::adapter::DetectionResult {
+            crate::adapter::DetectionResult::absent(vec!["test".to_owned()])
+        }
+        fn version_resolution(&self) -> crate::adapter::VersionResolution {
+            crate::adapter::VersionResolution::unknown()
+        }
+        fn config_surfaces(&self) -> Vec<crate::adapter::ConfigSurface> {
+            Vec::new()
+        }
+        fn supported_operations(&self) -> Vec<(String, crate::state::AdapterSupport)> {
+            Vec::new()
+        }
+        fn plan_mirror_exclusions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn plan_wrapper(&self, _instance: &Instance) -> Result<crate::adapter::WrapperPlan> {
+            Ok(crate::adapter::WrapperPlan::new("test"))
+        }
+        fn scan_candidates(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn validate_instance(&self, _instance: &Instance) -> Result<()> {
+            Ok(())
+        }
+        fn capability_declarations(&self) -> Vec<AdapterCapabilityDecl> {
+            vec![AdapterCapabilityDecl::new(
+                Capability::Mcp,
+                Support::Native,
+                "mcp in toml",
+            )]
+        }
+        fn mcp_decl(&self) -> Option<crate::adapter::McpAdapterDecl> {
+            Some(crate::adapter::McpAdapterDecl::new(
+                "config.toml",
+                "amp.mcpServers",
+                crate::adapter::DocumentKind::Toml,
                 crate::adapter::ConfigScope::User,
                 crate::adapter::RestartBehavior::Reload,
             ))

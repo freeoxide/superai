@@ -3499,6 +3499,35 @@ fn provider_change_with<'a>(
     }
 }
 
+/// Declared model ids of the provider a removal takes out; empty otherwise.
+fn removed_provider_model_ids(
+    action: &ReconfigureAction,
+    primary: &crate::provider::ProviderDefinition,
+) -> Vec<String> {
+    fn push_unique(ids: &mut Vec<String>, id: &str) {
+        if !id.is_empty() && !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    if !matches!(action, ReconfigureAction::RemoveProvider { .. }) {
+        return Vec::new();
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for model in &primary.model_list {
+        push_unique(&mut ids, &model.id);
+        if let Some(alias) = model.alias.as_deref() {
+            push_unique(&mut ids, alias);
+        }
+    }
+    if let Some(default) = primary.defaults.default_model.as_deref() {
+        push_unique(&mut ids, default);
+    }
+    for role in &primary.defaults.model_roles {
+        push_unique(&mut ids, &role.model);
+    }
+    ids
+}
+
 /// Whether the action goes through the provider commit, and so rewrites the
 /// write record under the instance root.
 fn is_provider_action(action: &ReconfigureAction) -> bool {
@@ -3531,40 +3560,14 @@ fn commit_provider_action(
     }
     let (primary, reassign) = resolve_action_providers(action, home)?;
     let change = provider_change_with(action, &primary, reassign.as_ref())?;
-    crate::provider_render::commit_provider_change(instance, adapter, &change, &options)
-}
-
-pub(crate) fn redacted_line_diff(old: &str, new: &str, max_lines: usize) -> String {
-    let redact_line = |line: &str| -> String {
-        if (line.contains("sk-") || line.contains("apiKey") || line.contains("api_key"))
-            && (line.split_once(':').is_some() || line.split_once('=').is_some())
-        {
-            return "[redacted credential line]".to_owned();
-        }
-        line.to_owned()
-    };
-    let mut out: Vec<String> = Vec::new();
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
-    for (idx, line) in old_lines.iter().enumerate() {
-        let replacement = new_lines.get(idx).copied();
-        match replacement {
-            Some(n) if n == *line => {}
-            Some(n) => {
-                out.push(format!("-{}", redact_line(line)));
-                out.push(format!("+{}", redact_line(n)));
-            }
-            None => out.push(format!("-{}", redact_line(line))),
-        }
-    }
-    for line in new_lines.iter().skip(old_lines.len()) {
-        out.push(format!("+{}", redact_line(line)));
-    }
-    if out.len() > max_lines {
-        out.truncate(max_lines);
-        out.push("… (diff truncated)".to_owned());
-    }
-    out.join("\n")
+    let removed_models = removed_provider_model_ids(action, &primary);
+    crate::provider_render::commit_provider_change_with_removed_models(
+        instance,
+        adapter,
+        &change,
+        &options,
+        &removed_models,
+    )
 }
 
 fn adapter_skills_dir(instance: &Instance, adapter: &dyn Adapter) -> Option<PathBuf> {
@@ -3705,9 +3708,15 @@ pub fn preview_reconfigure_with_home(
                     }
                     _ => resolve_action_providers(action, home).and_then(|(primary, reassign)| {
                         let change = provider_change_with(action, &primary, reassign.as_ref())?;
-                        Ok(crate::provider_render::preview_provider_change(
-                            instance, adapter, &change,
-                        ))
+                        let removed_models = removed_provider_model_ids(action, &primary);
+                        Ok(
+                            crate::provider_render::preview_provider_change_with_removed_models(
+                                instance,
+                                adapter,
+                                &change,
+                                &removed_models,
+                            ),
+                        )
                     }),
                 };
                 match planned {
@@ -3800,7 +3809,10 @@ pub fn preview_reconfigure_with_home(
                         path: AbsolutePath::from_path(&settings_path)
                             .unwrap_or_else(|_| instance.config_root.clone()),
                         surface: "settings.json".to_owned(),
-                        lexical_redacted: redacted_line_diff(&old_text, &new_text, 32),
+                        lexical_redacted: superai_config::raw_editor::lexical_diff(
+                            old_text.as_bytes(),
+                            new_text.as_bytes(),
+                        ),
                         semantic_redacted: format!(
                             "re-apply template {} {} (foreign keys preserved)",
                             template.name, template.version
@@ -5503,10 +5515,13 @@ pub fn preview_repair(
                 lexical_redacted: if actual_content.is_empty() {
                     format!(
                         "wrapper missing; expected generation:\n{}",
-                        redacted_line_diff("", &expected_content, 32)
+                        superai_config::raw_editor::lexical_diff(b"", expected_content.as_bytes())
                     )
                 } else {
-                    redacted_line_diff(&actual_content, &expected_content, 32)
+                    superai_config::raw_editor::lexical_diff(
+                        actual_content.as_bytes(),
+                        expected_content.as_bytes(),
+                    )
                 },
                 semantic_redacted: format!(
                     "regenerate wrapper for {} (owned replacement only)",
@@ -7152,6 +7167,54 @@ mod tests {
     }
 
     #[test]
+    fn operation_preview_redacts_auth_token_and_password() {
+        let tmp = unique_temp("preview-secret-redaction");
+        let registry_path = tmp.join("registry.json");
+        let root = tmp.join(".claude-work");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            "{\n  \"authToken\": \"ghp_secretvalue123\",\n  \"password\": \"hunter2secretvalue\",\n  \"model\": \"sonnet\"\n}\n",
+        )
+        .unwrap();
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "claude-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let template = TemplateRef {
+            name: TemplateId::new("glm").unwrap(),
+            version: TemplateVersion::new("1.4.0").unwrap(),
+        };
+        let request =
+            ReconfigureRequest::new(vec![ReconfigureAction::ReapplyTemplate { template }]);
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview =
+            preview_reconfigure(&loaded, "work", &make_adapter("claude-code"), &request).unwrap();
+        let diff = preview
+            .diffs
+            .iter()
+            .find(|d| d.surface == "settings.json")
+            .expect("settings diff present");
+        assert!(
+            !diff.lexical_redacted.contains("ghp_secretvalue123"),
+            "authToken leaked: {}",
+            diff.lexical_redacted
+        );
+        assert!(
+            !diff.lexical_redacted.contains("hunter2secretvalue"),
+            "password leaked: {}",
+            diff.lexical_redacted
+        );
+        assert!(
+            diff.lexical_redacted.contains("[REDACTED]"),
+            "secret lines must show as redacted: {}",
+            diff.lexical_redacted
+        );
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+    #[test]
     fn reconfigure_reapplies_template_and_sees_external_edit() {
         // INS-06: re-apply mutates only template-owned keys and preserves
         // foreign keys, including externally edited ones.
@@ -7444,6 +7507,68 @@ mod tests {
             "http://127.0.0.1:9000/providers/x"
         );
         assert_eq!(after["model"], "model-a");
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    /// A hand-edited Kimi config with no write record: removing its provider
+    /// hands `default_model` on when it holds one of the removed provider's
+    /// declared models, because the lifecycle resolved that definition.
+    #[test]
+    fn reconfigure_kimi_removal_hands_on_a_hand_edited_default_model() {
+        let tmp = unique_temp("reconfigure_kimi_hand_on");
+        let home = tmp.join("home");
+        let root = tmp.join(".kimi-hand-on");
+        std::fs::create_dir_all(&root).unwrap();
+        let providers = crate::provider::user_providers_dir(&home);
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(
+            providers.join("old.json"),
+            r#"{"id": "old-prov", "display_name": "Old", "base_url": "https://old.example.com/v1", "auth_style": "bearer", "protocol": "openai_chat", "auth": {"env_var_names": ["OLD_KEY"]}, "model_list": [{"id": "old-model"}], "defaults": {"default_model": "old-model"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            providers.join("next.json"),
+            r#"{"id": "next-prov", "display_name": "Next", "base_url": "https://next.example.com/v1", "auth_style": "bearer", "protocol": "openai_chat", "auth": {"env_var_names": ["NEXT_KEY"]}, "model_list": [{"id": "next-model"}], "defaults": {"default_model": "next-model"}}"#,
+        )
+        .unwrap();
+        let seed = "default_model = \"old-model\"\n\n[providers.old-prov]\nbase_url = \"https://old.example.com/v1\"\napi_key_env = \"OLD_KEY\"\n\n[providers.next-prov]\nbase_url = \"https://next.example.com/v1\"\napi_key_env = \"NEXT_KEY\"\n";
+        std::fs::write(root.join("config.toml"), seed).unwrap();
+
+        let registry_path = tmp.join("registry.json");
+        let mut registry = Registry::load(&registry_path).unwrap();
+        registry
+            .insert(make_instance("work", &root, "kimi-code"))
+            .unwrap();
+        registry.store(&registry_path).unwrap();
+
+        let adapter = crate::adapters::kimi_code::KimiCodeAdapter::new().unwrap();
+        let request = ReconfigureRequest::new(vec![ReconfigureAction::RemoveProvider {
+            provider: ProviderId::new("old-prov").unwrap(),
+            reassign_to: Some(ProviderId::new("next-prov").unwrap()),
+        }]);
+
+        let loaded = Registry::load(&registry_path).unwrap();
+        let preview =
+            preview_reconfigure_with_home(&loaded, "work", &adapter, &request, Some(&home))
+                .unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        assert!(
+            preview
+                .diffs
+                .iter()
+                .any(|d| d.lexical_redacted.contains("default_model")),
+            "diffs: {:?}",
+            preview.diffs
+        );
+
+        let result =
+            reconfigure_with_home(&registry_path, "work", &adapter, &request, Some(&home)).unwrap();
+        assert!(result.success, "{:?}", result.diagnostics_redacted);
+        let after = std::fs::read_to_string(root.join("config.toml")).unwrap();
+        assert!(after.contains("default_model = \"next-model\""), "{after}");
+        assert!(!after.contains("old-model"), "{after}");
+        assert!(!after.contains("[providers.old-prov]"), "{after}");
+        assert!(after.contains("[providers.next-prov]"), "{after}");
         drop(std::fs::remove_dir_all(&tmp));
     }
 
