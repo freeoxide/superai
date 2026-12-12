@@ -2976,7 +2976,7 @@ pub fn set_skill_enabled_via_config(
             reason: format!("skill `{skill_id}` not found in registry"),
         });
     }
-    let surface_path = config_root.join(&decl.surface_id);
+    let surface_path = crate::paths::join_surface_path(config_root, &decl.surface_id);
     // The adapter's declared surface kind wins over extension inference
     // (e.g. amp's `settings.json` is a JSONC document).
     let kind = crate::raw_editor::surface_for_path(adapter, &surface_path).map_or_else(

@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn detection_carries_the_no_security_sandbox_warning() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(
             result
                 .evidence

@@ -1048,6 +1048,23 @@ fn has_sk_prefix(lower: &str) -> bool {
     false
 }
 
+/// Whether the key carries an `auth` fragment: an `auth` not followed
+/// by `o`, or an `authorization` or `oauth` substring, in any case.
+fn has_auth_fragment(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    let contains = |fragment: &[u8]| {
+        fragment.len() <= bytes.len()
+            && bytes
+                .windows(fragment.len())
+                .any(|window| window.eq_ignore_ascii_case(fragment))
+    };
+    contains(b"authorization")
+        || contains(b"oauth")
+        || bytes.windows(4).enumerate().any(|(at, window)| {
+            window.eq_ignore_ascii_case(b"auth") && !matches!(bytes.get(at + 4), Some(b'o' | b'O'))
+        })
+}
+
 fn is_secret_key_name(key_lower: &str) -> bool {
     let trimmed = key_lower.trim().trim_matches('"').trim_matches('\'').trim();
     trimmed.contains("apikey")
@@ -1057,7 +1074,7 @@ fn is_secret_key_name(key_lower: &str) -> bool {
         || trimmed.contains("token")
         || trimmed.contains("password")
         || trimmed.contains("passwd")
-        || trimmed.contains("auth")
+        || has_auth_fragment(trimmed)
         || trimmed.contains("bearer")
         || trimmed.contains("cookie")
         || trimmed.contains("credential")
@@ -2505,6 +2522,45 @@ mod tests {
     }
 
     #[test]
+    fn redaction_leaves_an_author_key_unredacted() {
+        for content in [
+            "author: Jane Doe\n",
+            "Author: Jane Doe\n",
+            "author = \"Jane Doe\"\n",
+            "authority: example.com\n",
+            "GIT_AUTHOR_NAME=Jane Doe\n",
+            "{\"author\":\"Jane Doe\"}",
+        ] {
+            let kind = if content.starts_with('{') {
+                DocumentKind::StrictJson
+            } else if content.contains('=') {
+                DocumentKind::Toml
+            } else {
+                DocumentKind::Yaml
+            };
+            let spans = find_redaction_spans(content.as_bytes(), kind);
+            assert!(spans.is_empty(), "{content:?} must stand: {spans:?}");
+        }
+        for key in [
+            "auth",
+            "authorization",
+            "x-auth",
+            "basic_auth_mode",
+            "auth_token",
+            "authkey",
+            "AuthKey",
+            "authcode",
+            "oauth",
+            "oauth2",
+            "myauth",
+        ] {
+            let content = format!("{key}: super-secret-value\n");
+            let spans = find_redaction_spans(content.as_bytes(), DocumentKind::Yaml);
+            assert!(!spans.is_empty(), "key {key} should be redacted");
+        }
+    }
+
+    #[test]
     fn validate_env_reports_duplicate_keys_with_effective_definition() {
         let content = "API_KEY=first\nMODEL=opus\nAPI_KEY=second\nexport API_KEY=third\n";
         let diags = validate(content.as_bytes(), DocumentKind::Env);
@@ -2556,16 +2612,7 @@ mod tests {
 
     #[test]
     fn env_commit_preserves_duplicates_on_disk_despite_diagnostics() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "superai-raw-env-dup-{}-{}",
-            now,
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_util::temp_dir_unique("config-raw-env-dup");
         let path = dir.join(".env");
         let original: &[u8] = b"API_KEY=first\nAPI_KEY=second\n";
         let report = commit(&path, original, None).unwrap();
@@ -2575,8 +2622,6 @@ mod tests {
         if let Some(b) = report.backup {
             drop(std::fs::remove_file(b.backup_path));
         }
-        drop(std::fs::remove_file(&path));
-        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]

@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn detection_probes_only_the_unambiguous_alias() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(
             result
                 .evidence

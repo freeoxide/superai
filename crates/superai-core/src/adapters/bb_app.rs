@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn detection_carries_the_mcp_unverified_note() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(
             result
                 .evidence

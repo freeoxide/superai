@@ -78,7 +78,7 @@ pub const REDACT_FLAGS: &[&str] = &[
 ];
 
 // Fragments matched against the upper-cased name of an env var whose value
-// is then scrubbed like a flag value.
+// is then scrubbed like a flag value; `auth` is matched separately.
 const REDACT_ENV_KEYS: &[&str] = &[
     "TOKEN",
     "SECRET",
@@ -89,7 +89,8 @@ const REDACT_ENV_KEYS: &[&str] = &[
     "PRIVATE_KEY",
     "PASSPHRASE",
     "PASSCOMMAND",
-    "AUTH",
+    "AUTHORIZATION",
+    "OAUTH",
     "BEARER",
     "GH_",
     "CREDENTIAL",
@@ -244,7 +245,9 @@ pub(crate) fn sensitive_values(args: &[String], env: &[(String, String)]) -> Vec
     }
     for (name, value) in env {
         let upper = name.to_uppercase();
-        if REDACT_ENV_KEYS.iter().any(|key| upper.contains(key)) {
+        if has_auth_fragment(upper.as_bytes())
+            || REDACT_ENV_KEYS.iter().any(|key| upper.contains(key))
+        {
             found.push(value);
         }
     }
@@ -266,30 +269,20 @@ pub(crate) fn scrub(mut text: String, values: &[String]) -> String {
 }
 
 /// Key fragments whose `=` or `:` value in child output is masked under
-/// `redact`: what a manager echoes from its config. A key is matched with
-/// its `-` and `_` gone, so the fragments carry none.
+/// `redact`, with `-` and `_` gone; `auth` is matched separately.
 const ECHOED_KEY_FRAGMENTS: &[&str] = &[
     "PASSWORD",
     "PASSWD",
     "TOKEN",
     "SECRET",
     "APIKEY",
-    "AUTH",
+    "AUTHORIZATION",
+    "OAUTH",
     "PASSPHRASE",
     "PRIVATEKEY",
     "ACCESSKEY",
     "CREDENTIAL",
     "OTP",
-];
-
-/// `Authorization` and secrets that can hold spaces: their unquoted value
-/// runs to the end of the line after `=`, as after `:` for secret-named keys.
-const LINE_VALUE_KEYS: &[&str] = &[
-    "AUTHORIZATION",
-    "PASSWD",
-    "PASSWORD",
-    "PASSPHRASE",
-    "SECRET",
 ];
 
 /// Scheme words kept in front of the credential in an echoed value.
@@ -427,6 +420,16 @@ fn key_holds(key: &[u8], fragment: &[u8]) -> bool {
             .any(|window| window.eq_ignore_ascii_case(fragment))
 }
 
+/// Whether the key carries an `auth` fragment: an `auth` not followed
+/// by `o`, or an `authorization` or `oauth` substring, in any case.
+fn has_auth_fragment(key: &[u8]) -> bool {
+    key_holds(key, b"authorization")
+        || key_holds(key, b"oauth")
+        || key.windows(4).enumerate().any(|(at, window)| {
+            window.eq_ignore_ascii_case(b"auth") && !matches!(key.get(at + 4), Some(b'o' | b'O'))
+        })
+}
+
 /// The key before the `=` or `:` at `sep`, past a closing quote and
 /// horizontal whitespace; `None` when no key precedes.
 fn key_before(bytes: &[u8], sep: usize) -> Option<&[u8]> {
@@ -456,21 +459,20 @@ fn key_before(bytes: &[u8], sep: usize) -> Option<&[u8]> {
 /// `from`, past a scheme word in front, which stays.
 fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
     (from..bytes.len()).find_map(|sep| {
-        let Some(&separator @ (b'=' | b':')) = bytes.get(sep) else {
+        let Some(&(b'=' | b':')) = bytes.get(sep) else {
             return None;
         };
-        let key = bare_key(key_before(bytes, sep)?);
-        if !ECHOED_KEY_FRAGMENTS
-            .iter()
-            .any(|fragment| key_holds(&key, fragment.as_bytes()))
+        let raw_key = key_before(bytes, sep)?;
+        let auth = has_auth_fragment(raw_key);
+        let key = bare_key(raw_key);
+        if !auth
+            && !ECHOED_KEY_FRAGMENTS
+                .iter()
+                .any(|fragment| key_holds(&key, fragment.as_bytes()))
         {
             return None;
         }
-        let to_line_end = separator == b':'
-            || LINE_VALUE_KEYS
-                .iter()
-                .any(|fragment| key_holds(&key, fragment.as_bytes()));
-        let (start, end) = value_span(bytes, sep + 1, to_line_end)?;
+        let (start, end) = value_span(bytes, sep + 1, true)?;
         let quoted = bytes
             .get(sep + 1..start)
             .is_some_and(|skipped| skipped.iter().any(|&b| matches!(b, b'"' | b'\'')));
@@ -484,7 +486,7 @@ fn key_value(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
         if !is_scheme {
             return Some((start, end));
         }
-        value_span(bytes, word_end, to_line_end)
+        value_span(bytes, word_end, true)
     })
 }
 
@@ -1922,9 +1924,47 @@ mod tests {
             redact: true,
             ..Default::default()
         };
-        let script = "echo token=$API_TOKEN home=$HOME".to_owned();
+        let script = "echo home=$HOME token=$API_TOKEN".to_owned();
         let out = run_command("/bin/sh", &["-c".to_owned(), script], &opts).unwrap();
-        assert_eq!(out.stdout, "token=[REDACTED] home=/home/superai-test\n");
+        assert_eq!(out.stdout, "home=/home/superai-test token=[REDACTED]\n");
+    }
+
+    #[test]
+    fn sensitive_values_masks_an_auth_fragment_and_spares_author() {
+        let values = sensitive_values(
+            &[],
+            &[
+                ("GIT_AUTHOR_NAME".to_owned(), "Jane Doe".to_owned()),
+                (
+                    "ANTHROPIC_AUTH_TOKEN".to_owned(),
+                    "anthropic-secret".to_owned(),
+                ),
+                ("X_AUTH".to_owned(), "x-auth-secret".to_owned()),
+                (
+                    "AUTHORIZATION".to_owned(),
+                    "authorization-secret".to_owned(),
+                ),
+                ("OAUTH_TOKEN".to_owned(), "oauth-token-secret".to_owned()),
+                ("AUTHKEY".to_owned(), "authkey-secret".to_owned()),
+                ("AUTHCODE".to_owned(), "authcode-secret".to_owned()),
+                ("OAUTH2".to_owned(), "oauth2-secret".to_owned()),
+            ],
+        );
+        assert!(
+            !values.contains(&"Jane Doe".to_owned()),
+            "GIT_AUTHOR_NAME is not a secret: {values:?}"
+        );
+        for secret in [
+            "anthropic-secret",
+            "x-auth-secret",
+            "authorization-secret",
+            "oauth-token-secret",
+            "authkey-secret",
+            "authcode-secret",
+            "oauth2-secret",
+        ] {
+            assert!(values.contains(&secret.to_owned()), "{secret}: {values:?}");
+        }
     }
 
     #[test]
@@ -1962,17 +2002,16 @@ mod tests {
             redacted_echo(&[
                 "--auth-token",
                 "ghp_zzz999yyy",
-                "--otp=123456",
                 "--refresh-token",
                 "rt_abcdef",
+                "--otp=123456",
             ]),
-            "--auth-token [REDACTED] --otp=[REDACTED] --refresh-token [REDACTED]\n"
+            "--auth-token [REDACTED] --refresh-token [REDACTED] --otp=[REDACTED]\n"
         );
     }
 
-    /// A token the child reads from its own files and echoes is masked by shape, each line
-    /// kept otherwise, `author: Jo` included because `Jo` is too short to mask. With `redact`
-    /// off it comes back as is.
+    /// A token the child reads from its own files and echoes is masked by shape; an
+    /// `author` key is not a secret key, so its line stands. With `redact` off it is raw.
     #[cfg(unix)]
     #[test]
     fn run_command_masks_credentials_a_child_echoes_from_its_own_config() {
@@ -1985,17 +2024,23 @@ mod tests {
             "{\"token\": \"ghp_zzz999yyy\"}\n",
             "missing key in keyring\n",
             "author: Jo\n",
+            "Author: Jane Doe\n",
+            "author=Jane Doe\n",
+            "Authorization: Jane Doe\n",
             "Authorization: token ghp_zzz999yyy\n",
             "password = hunter2-secret\n",
             "password: \"correct horse battery staple\"\n",
         );
         let masked = concat!(
-            "npm error //registry.npmjs.org/:_authToken=[REDACTED] is invalid\n",
+            "npm error //registry.npmjs.org/:_authToken=[REDACTED]\n",
             "Looking in indexes: https://user:[REDACTED]@pypi.example.com/simple\n",
             "Authorization: Bearer [REDACTED]\n",
             "{\"token\": \"[REDACTED]\"}\n",
             "missing key in keyring\n",
             "author: Jo\n",
+            "Author: Jane Doe\n",
+            "author=Jane Doe\n",
+            "Authorization: [REDACTED]\n",
             "Authorization: token [REDACTED]\n",
             "password = [REDACTED]\n",
             "password: \"[REDACTED]\"\n",
@@ -2018,8 +2063,8 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// Quoted scheme tokens, credential URLs after plain URLs and values under
-    /// a key holding `AUTH` are masked; empty quotes and `basically` stay.
+    /// Quoted scheme tokens, credential URLs after plain URLs and values
+    /// under an `auth` key segment are masked; empty quotes stay.
     #[test]
     fn scrub_echoed_handles_quoted_schemes_and_later_credential_urls() {
         let raw = concat!(
@@ -2122,10 +2167,9 @@ mod tests {
     }
 
     /// A quoted value is masked whole, whatever it holds, and so is the rest
-    /// of the line after `key:` unless it is too short to mask, as `ok` is; a
-    /// `token=` line keeps its tail.
+    /// of the line after `key=` or `key:` unless too short to mask, as `ok`.
     #[test]
-    fn scrub_echoed_masks_a_quoted_value_whole_and_a_colon_line_to_its_end() {
+    fn scrub_echoed_masks_a_quoted_value_whole_and_a_secret_line_to_its_end() {
         let cases = [
             (
                 "password: \"correct horse battery staple\"\n",
@@ -2156,10 +2200,7 @@ mod tests {
                 "Authorization: Bearer \"[REDACTED]\"\n",
             ),
             ("token: ghp_ABC123xyz is invalid\n", "token: [REDACTED]\n"),
-            (
-                "token=ghp_ABC123xyz is invalid\n",
-                "token=[REDACTED] is invalid\n",
-            ),
+            ("token=ghp_ABC123xyz is invalid\n", "token=[REDACTED]\n"),
             ("secret: ok\n", "secret: ok\n"),
             (
                 "{\"token\": \"Bearer ghp_ABC123xyz\"}\n",
@@ -2169,6 +2210,44 @@ mod tests {
                 "password: \"basic instinct\"\n",
                 "password: \"[REDACTED]\"\n",
             ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_echoed(raw), expected, "{raw:?}");
+        }
+    }
+
+    /// An `auth` fragment masks unless an `o` follows it, so `author` stands
+    /// and `authkey`, `oauth2` and `myauth` mask after either separator.
+    #[test]
+    fn scrub_echoed_matches_an_auth_fragment_and_spares_author() {
+        let cases = [
+            ("Author: Jane Doe\n", "Author: Jane Doe\n"),
+            ("author=Jane Doe\n", "author=Jane Doe\n"),
+            ("authority: example.com\n", "authority: example.com\n"),
+            ("GIT_AUTHOR_NAME=Jane Doe\n", "GIT_AUTHOR_NAME=Jane Doe\n"),
+            ("auth=abc123xyz\n", "auth=[REDACTED]\n"),
+            ("authkey=abc123xyz\n", "authkey=[REDACTED]\n"),
+            ("AuthKey: abc123xyz\n", "AuthKey: [REDACTED]\n"),
+            ("authcode=abc123xyz\n", "authcode=[REDACTED]\n"),
+            ("oauth2=abc123xyz\n", "oauth2=[REDACTED]\n"),
+            ("Authorization: Jane Doe\n", "Authorization: [REDACTED]\n"),
+            (
+                "AUTHORIZATION=Bearer abc def\n",
+                "AUTHORIZATION=Bearer [REDACTED]\n",
+            ),
+            ("auth_token=abc def\n", "auth_token=[REDACTED]\n"),
+            (
+                "auth_token = Bearer abc def\n",
+                "auth_token = Bearer [REDACTED]\n",
+            ),
+            ("oauth=abc123xyz\n", "oauth=[REDACTED]\n"),
+            ("myauth=abc123xyz\n", "myauth=[REDACTED]\n"),
+            ("basic_auth_mode=off\n", "basic_auth_mode=[REDACTED]\n"),
+            (
+                "ANTHROPIC_AUTH_TOKEN=abc123xyz\n",
+                "ANTHROPIC_AUTH_TOKEN=[REDACTED]\n",
+            ),
+            ("X-Auth: Bearer abc123xyz\n", "X-Auth: Bearer [REDACTED]\n"),
         ];
         for (raw, expected) in cases {
             assert_eq!(scrub_echoed(raw), expected, "{raw:?}");

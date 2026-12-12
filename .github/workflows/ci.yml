@@ -30,7 +30,23 @@ jobs:
           fi
 
       - name: Test
-        run: cargo test --workspace --all-features
+        shell: bash
+        run: |
+          set -uo pipefail
+          cargo test --workspace --all-features --no-run
+          EMPTY_TMP="$(mktemp -d)"
+          status=0
+          TMPDIR="$EMPTY_TMP" cargo test --workspace --all-features || status=$?
+          left="$(find "$EMPTY_TMP" -mindepth 1 -maxdepth 1 -print)"
+          if [ -n "$left" ]; then
+            echo "::error::tests left entries in an empty temp dir ($EMPTY_TMP):"
+            echo "$left"
+            find "$EMPTY_TMP" -mindepth 1 -print | head -n 100
+            rm -rf "$EMPTY_TMP"
+            exit 1
+          fi
+          rm -rf "$EMPTY_TMP"
+          exit "$status"
 
       - name: Locked build
         run: cargo build --locked
@@ -65,7 +81,23 @@ jobs:
           fi
 
       - name: Test
-        run: cargo test --workspace --all-features
+        shell: bash
+        run: |
+          set -uo pipefail
+          cargo test --workspace --all-features --no-run
+          EMPTY_TMP="$(mktemp -d)"
+          status=0
+          TMPDIR="$EMPTY_TMP" cargo test --workspace --all-features || status=$?
+          left="$(find "$EMPTY_TMP" -mindepth 1 -maxdepth 1 -print)"
+          if [ -n "$left" ]; then
+            echo "::error::tests left entries in an empty temp dir ($EMPTY_TMP):"
+            echo "$left"
+            find "$EMPTY_TMP" -mindepth 1 -print | head -n 100
+            rm -rf "$EMPTY_TMP"
+            exit 1
+          fi
+          rm -rf "$EMPTY_TMP"
+          exit "$status"
 
       - name: Locked build
         run: cargo build --locked
@@ -100,7 +132,26 @@ jobs:
           fi
 
       - name: Test
-        run: cargo test --workspace --all-features
+        shell: pwsh
+        run: |
+          cargo test --workspace --all-features --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $empty = Join-Path $env:RUNNER_TEMP ("superai-empty-temp-" + [System.IO.Path]::GetRandomFileName())
+          New-Item -ItemType Directory -Force $empty | Out-Null
+          $env:TEMP = $empty
+          $env:TMP = $empty
+          $env:TMPDIR = $empty
+          cargo test --workspace --all-features
+          $status = $LASTEXITCODE
+          $left = @(Get-ChildItem -Force -Recurse $empty)
+          if ($left.Count -gt 0) {
+            Write-Host "::error::tests left entries in an empty temp dir ($empty):"
+            $left | Select-Object -First 100 | ForEach-Object { Write-Host $_.FullName }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $empty
+            exit 1
+          }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $empty
+          exit $status
 
       - name: Locked build
         run: cargo build --locked

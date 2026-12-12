@@ -87,7 +87,10 @@ fn check_ancestor_dir(ancestor: &Path) -> Result<()> {
         & 0o7777;
     // A sticky one, /tmp for instance, keeps them from renaming it.
     if mode & 0o002 != 0 && mode & 0o1000 == 0 {
-        return Err(ConfigError::world_writable_dir(ancestor, mode));
+        // Name the canonical directory, so a refusal through a relative
+        // link carries no as-written `..` segments.
+        let reported = std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        return Err(ConfigError::world_writable_dir(&reported, mode));
     }
     Ok(())
 }
@@ -206,6 +209,8 @@ fn check_existing_ancestor(dir: &Path) -> Result<()> {
             std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
         ));
     }
+    // Audit the as-written chain for the decision; canonical naming of a
+    // refused directory happens in `check_ancestor_dir`.
     check_ancestor_dir(dir)?;
     check_ancestors_and_canonical(dir)
 }
@@ -306,6 +311,8 @@ mod tests {
             let dir = crate::test_util::temp_dir_unique("config-permissions");
             let open = dir.join("open");
             std::fs::create_dir(&open).unwrap();
+            // macOS temp dirs sit behind a symlink.
+            let open = std::fs::canonicalize(&open).unwrap();
             for mode in [0o777, 0o1777] {
                 std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
                 let err = check_dir_not_world_writable(&open).unwrap_err();
@@ -351,6 +358,8 @@ mod tests {
             let dir = crate::test_util::temp_dir_unique("config-permissions");
             let open = dir.join("open");
             std::fs::create_dir(&open).unwrap();
+            // Refusals name the canonical directory.
+            let open = std::fs::canonicalize(&open).unwrap();
             let leaf = open.join("leaf");
             std::fs::create_dir(&leaf).unwrap();
             std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -572,6 +581,8 @@ mod tests {
             let dir = crate::test_util::temp_dir_unique("config-permissions-missing");
             let open = dir.join("open");
             std::fs::create_dir(&open).unwrap();
+            // Refusals name the canonical directory.
+            let open = std::fs::canonicalize(&open).unwrap();
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
 
             let missing = open.join("new_bin").join("nested");
@@ -592,6 +603,35 @@ mod tests {
             check_dir_or_ancestors_not_world_writable(&missing).unwrap();
         }
 
+        /// A resolving link in a world-writable non-sticky directory does
+        /// not hide that directory from a missing leaf's audit.
+        #[test]
+        fn resolving_link_in_world_writable_dir_is_refused_for_a_missing_leaf() {
+            let dir = crate::test_util::temp_dir_unique("config-permissions-resolving-link");
+            let world = dir.join("world");
+            std::fs::create_dir(&world).unwrap();
+            std::fs::set_permissions(&world, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let private = dir.join("private");
+            std::fs::create_dir(&private).unwrap();
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("../private", world.join("link")).unwrap();
+
+            let canonical_world = std::fs::canonicalize(&world).unwrap();
+            let err =
+                check_dir_or_ancestors_not_world_writable(&world.join("link").join("missing"))
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777
+                    } if *path == canonical_world
+                ),
+                "the directory holding the link is audited as written: {err:?}"
+            );
+        }
+
         /// A dangling link, the leaf or one above it, is followed to its
         /// target: a world-writable parent behind it is refused, a sticky one passes.
         #[test]
@@ -602,6 +642,9 @@ mod tests {
             let open = dir.join("open");
             std::fs::create_dir(&open).unwrap();
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            // Refusals name the canonical directory; some platforms reach the
+            // temp directory through a symlink of their own.
+            let open = std::fs::canonicalize(&open).unwrap();
 
             let leaf = safe.join("bin");
             std::os::unix::fs::symlink(open.join("new_bin"), &leaf).unwrap();
@@ -626,14 +669,30 @@ mod tests {
                     ConfigError::WorldWritableDir {
                         path,
                         mode: 0o777
-                    } if path.file_name().is_some_and(|name| name == "open")
+                    } if *path == open
                 ),
                 "a link above the leaf must be followed to its target: {err:?}"
+            );
+
+            let dotted = safe.join("dotted");
+            std::os::unix::fs::symlink(Path::new("./../open/new_bin"), &dotted).unwrap();
+            let err =
+                check_dir_or_ancestors_not_world_writable(&dotted.join("nested")).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777
+                    } if *path == open
+                ),
+                "a dotted relative link must be followed to its target: {err:?}"
             );
 
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
             check_dir_or_ancestors_not_world_writable(&leaf).unwrap();
             check_dir_or_ancestors_not_world_writable(&above.join("nested")).unwrap();
+            check_dir_or_ancestors_not_world_writable(&dotted.join("nested")).unwrap();
         }
 
         /// A link planted where other users can write is refused before its
@@ -646,6 +705,8 @@ mod tests {
             let open = dir.path().join("open");
             std::fs::create_dir(&open).unwrap();
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            // Refusals name the canonical directory.
+            let open = std::fs::canonicalize(&open).unwrap();
             std::os::unix::fs::symlink(closed.join("new_bin"), open.join("bin")).unwrap();
 
             let err = check_dir_or_ancestors_not_world_writable(&open.join("bin")).unwrap_err();

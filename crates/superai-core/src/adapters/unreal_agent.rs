@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn detection_names_the_codex_discovery_read_when_present() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(
             result
                 .evidence

@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn detection_names_the_org_settings_ceiling() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(
             result
                 .evidence

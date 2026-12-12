@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn detection_is_absent_and_names_the_pypi_name_trap() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert_eq!(result.present, crate::state::InstallPresence::Absent);
         assert!(
             result

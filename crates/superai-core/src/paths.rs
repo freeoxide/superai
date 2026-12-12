@@ -58,6 +58,18 @@ pub(crate) fn normalize_absolute(path: &Path) -> PathBuf {
     out
 }
 
+/// Join a slash-separated catalog surface id onto root, segment by segment.
+/// Splitting on slash only keeps reported paths single-separator on Windows.
+pub(crate) fn join_surface_path(root: &Path, surface_id: &str) -> PathBuf {
+    surface_id.split('/').fold(root.to_path_buf(), |p, seg| {
+        if seg.is_empty() || seg == "." {
+            p
+        } else {
+            p.join(seg)
+        }
+    })
+}
+
 fn expand_tilde(value: &str, home: &Path) -> PathBuf {
     if value == "~" {
         return home.to_path_buf();
@@ -1016,6 +1028,40 @@ mod tests {
         let bad = "\"a/b\"";
         let res: Result<ExecutableRef, _> = serde_json::from_str(bad);
         res.unwrap_err();
+    }
+
+    #[test]
+    fn join_surface_path_joins_each_segment() {
+        let root_buf = abs("root/key");
+        let root = Path::new(&root_buf);
+        assert_eq!(
+            join_surface_path(root, "settings/providers.json"),
+            root.join("settings").join("providers.json")
+        );
+        assert_eq!(
+            join_surface_path(root, "opencode.json"),
+            root.join("opencode.json")
+        );
+        assert_eq!(join_surface_path(root, "skills/"), root.join("skills"));
+        assert_eq!(
+            join_surface_path(root, "./zed/settings.json"),
+            root.join("zed").join("settings.json")
+        );
+        assert_eq!(
+            join_surface_path(root, "a/../b.json"),
+            root.join("a").join("..").join("b.json")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn join_surface_path_uses_no_forward_slashes_on_windows() {
+        let joined = join_surface_path(Path::new(r"C:\root\key"), "settings/providers.json");
+        assert_eq!(
+            joined.display().to_string(),
+            r"C:\root\key\settings\providers.json"
+        );
+        assert!(!joined.display().to_string().contains('/'));
     }
 
     #[test]

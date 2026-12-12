@@ -407,6 +407,18 @@ pub enum CoreError {
         evidence: Vec<String>,
     },
 
+    /// Launching the harness app after a fixed-path swap failed. The swap
+    /// stays recorded on disk; warnings carry what that swap reported.
+    #[error("launch failed for {path}: {reason} ({warnings:?})")]
+    LaunchFailed {
+        /// Fixed path the profile was swapped onto.
+        path: PathBuf,
+        /// Why the launch failed.
+        reason: String,
+        /// Warnings the swap and identity writes produced before the launch.
+        warnings: Vec<String>,
+    },
+
     /// A fixed-path activation cannot swap profiles because the app may
     /// still be writing the active path; confirm exit before re-activating.
     #[error("app may still write {path}: {reason}")]
@@ -660,6 +672,11 @@ mod tests {
                     "file matches the mise shim recipe".to_owned(),
                     "no superai wrapper marker".to_owned(),
                 ],
+            },
+            CoreError::LaunchFailed {
+                path: PathBuf::from(crate::test_util::tmp_abs_str("user/.zcode/v2/config.json")),
+                reason: "executable not found".to_owned(),
+                warnings: vec!["config holds a secret other users can read (mode 644)".to_owned()],
             },
             CoreError::AppMayStillWrite {
                 path: PathBuf::from(crate::test_util::tmp_abs_str("user/.zcode/v2/config.json")),

@@ -908,7 +908,7 @@ mod tests {
                 path_dirs: Some(path_dirs.clone()),
                 home_dir: Some(home.clone()),
                 configured_binary: None,
-                probe_mise: true,
+                probe_mise: false,
                 probe_brew: false,
                 probe_npm: false,
                 probe_cargo: false,

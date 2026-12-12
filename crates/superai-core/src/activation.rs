@@ -702,7 +702,16 @@ impl FixedPathProfileStore {
                     plan,
                     &crate::wrapper::executable_for_harness(&self.harness),
                 );
-                Some(launch_app(&instruction, std::time::Duration::from_mins(1))?)
+                match launch_app(&instruction, std::time::Duration::from_mins(1)) {
+                    Ok(outcome) => Some(outcome),
+                    Err(e) => {
+                        return Err(CoreError::LaunchFailed {
+                            path: fixed_path.to_path_buf(),
+                            reason: e.to_string(),
+                            warnings,
+                        });
+                    }
+                }
             }
             None => None,
         };
@@ -1353,6 +1362,69 @@ mod tests {
 
         let (_identity, marked) = fx.store.mark_app_writes(false).unwrap();
         assert!(marked.is_empty(), "{marked:?}");
+    }
+
+    /// A launch that fails after the swap carries the swap's exposure
+    /// warning, and the recorded identity still shows the applied swap.
+    #[cfg(unix)]
+    #[test]
+    fn activation_launch_failure_carries_the_swap_exposure_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = Fixture::new("act-launch-failed");
+        fs::write(&fx.fixed_path, br#"{"api_key":"sk-act-never-leak"}"#).unwrap();
+        fs::set_permissions(&fx.fixed_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let (_summary, saved) = fx
+            .store
+            .save_active_profile(&Fixture::name("p1"), &fx.fixed_path)
+            .unwrap();
+        assert!(
+            saved.is_empty(),
+            "a stored copy is created private: {saved:?}"
+        );
+
+        let mut plan = crate::adapter::WrapperPlan::new("zcode launch");
+        plan.executable = Some(fx.home.join("no-such-app").display().to_string());
+        let opts = ActivationOptions {
+            journal_root: None,
+            launch_plan: Some(plan),
+        };
+        let err = fx
+            .store
+            .activate_profile(
+                &Fixture::name("p1"),
+                &fx.fixed_path,
+                &ReconcileChoice::Abort,
+                &opts,
+            )
+            .unwrap_err();
+        let rendered = format!("{err:?} {err}");
+        assert!(!rendered.contains("sk-act-never-leak"), "{rendered}");
+        match err {
+            CoreError::LaunchFailed { path, warnings, .. } => {
+                assert_eq!(path, fx.fixed_path);
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                let warning = warnings.first().expect("one exposure warning");
+                assert!(
+                    warning.contains(&fx.fixed_path.display().to_string())
+                        && warning.contains("644"),
+                    "{warning}"
+                );
+                assert!(!warning.contains("sk-act-never-leak"), "{warning}");
+            }
+            other => panic!("expected LaunchFailed, got {other:?}"),
+        }
+        let identity = fx
+            .store
+            .active_identity()
+            .unwrap()
+            .expect("the swap was recorded before the launch");
+        assert_eq!(identity.profile, "p1");
+        assert!(identity.app_may_write);
+        assert_eq!(
+            fs::read(&fx.fixed_path).unwrap(),
+            br#"{"api_key":"sk-act-never-leak"}"#
+        );
     }
 
     /// A profile written over a store file others can read is reported, when

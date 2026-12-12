@@ -44,6 +44,7 @@ pub const OWNED_SELECTORS: &[&str] = &[
     "model",
     "model_provider",
     "model_providers",
+    "model_catalog_json",
     "openai_base_url",
     "model_reasoning_effort",
     "model_verbosity",
@@ -410,6 +411,7 @@ impl Adapter for CodexCliAdapter {
                     .with_owned_key("approval_policy", ValueType::String)
                     .with_owned_key("sandbox_mode", ValueType::String)
                     .with_owned_key("model_providers", ValueType::Object)
+                    .with_owned_key("model_catalog_json", ValueType::String)
                     .with_owned_key("mcp_servers", ValueType::Object)
                     // Legacy inline selector; unsupported since 0.134.
                     .with_deprecated(
@@ -606,7 +608,7 @@ mod tests {
     #[test]
     fn detection_returns_evidence_and_confidence() {
         let a = adapter();
-        let result = a.detection();
+        let result = crate::test_util::with_empty_ambient_path(|| a.detection());
         assert!(!result.evidence.is_empty());
         match result.present {
             InstallPresence::Absent => {
@@ -628,7 +630,7 @@ mod tests {
     #[test]
     fn version_resolution_maps_detected() {
         let a = adapter();
-        let res = a.version_resolution();
+        let res = crate::test_util::with_empty_ambient_path(|| a.version_resolution());
         if res.detected_version.is_some() {
             assert_eq!(res.schema_version.as_deref(), Some(SCHEMA_VERSION_STR));
             assert!(res.compatible);

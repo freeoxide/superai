@@ -83,9 +83,9 @@ impl KiloAdapter {
         }
         // `code` is only fallback evidence; there is no .exe spelling, so
         // this misses the Windows binary.
-        let path_var = std::env::var("PATH").ok()?;
+        let resolved = super::path_var()?.into_string().ok()?;
         let sep = if cfg!(windows) { ';' } else { ':' };
-        for dir in path_var.split(sep) {
+        for dir in resolved.split(sep) {
             if dir.is_empty() {
                 continue;
             }
@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn detection_has_evidence() {
         let a = adapter();
-        let r = a.detection();
+        let r = crate::test_util::with_empty_ambient_path(|| a.detection());
         assert!(!r.evidence.is_empty());
         match r.present {
             InstallPresence::Absent => assert!(r.version.is_none()),

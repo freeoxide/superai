@@ -25,6 +25,74 @@ thread_local! {
     static FIXTURES: RefCell<Fixtures> = const { RefCell::new(Fixtures(Vec::new())) };
 }
 
+static CLEANUP_FAILURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static CLEANUP_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Put a notice on the real stderr: libtest captures what a passing test prints.
+fn announce(message: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        if let Ok(mut err) = std::fs::OpenOptions::new().append(true).open("/dev/stderr")
+            && err.write_all(message.as_bytes()).is_ok()
+        {
+            return;
+        }
+    }
+    eprint!("{message}");
+}
+
+fn record_cleanup_failure(path: &Path, detail: &str) {
+    announce(&format!(
+        "superai-core: cleanup failed for {}: {detail}\n",
+        path.display()
+    ));
+    let mut failures = CLEANUP_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    failures.push(format!("{}: {detail}", path.display()));
+}
+
+fn take_cleanup_failures() -> Vec<String> {
+    let mut failures = CLEANUP_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::take(&mut *failures)
+}
+
+fn fail_if_cleanup_failed_earlier() {
+    let _gate = CLEANUP_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let failures = take_cleanup_failures();
+    assert!(
+        failures.is_empty(),
+        "fixture cleanup failed earlier (attribution may be off by one test): {}",
+        failures.join("; ")
+    );
+}
+
+/// Restores the previous PATH override on drop, including during unwinding.
+struct AmbientPathGuard(Option<std::ffi::OsString>);
+
+impl Drop for AmbientPathGuard {
+    fn drop(&mut self) {
+        drop(crate::adapters::set_path_override_for_test(self.0.take()));
+    }
+}
+
+/// Run `f` resolving adapter PATH lookups against `path_var` on this thread.
+pub(crate) fn with_ambient_path<R>(path_var: &std::ffi::OsStr, f: impl FnOnce() -> R) -> R {
+    let previous = crate::adapters::set_path_override_for_test(Some(path_var.to_os_string()));
+    let _guard = AmbientPathGuard(previous);
+    f()
+}
+
+/// Run `f` with adapter PATH lookups resolving nothing.
+pub(crate) fn with_empty_ambient_path<R>(f: impl FnOnce() -> R) -> R {
+    with_ambient_path(std::ffi::OsStr::new(""), f)
+}
+
 /// Remove one fixture. A test may have left it unreadable, as the checks of
 /// private files do, so the owner's bits go back on first.
 fn remove_fixture(dir: &Path) {
@@ -37,7 +105,7 @@ fn remove_fixture(dir: &Path) {
             let mut permissions = meta.permissions();
             permissions.set_mode(permissions.mode() | 0o700);
             if let Err(e) = std::fs::set_permissions(dir, permissions) {
-                eprintln!("superai-core: chmod back failed for {}: {e}", dir.display());
+                record_cleanup_failure(dir, &format!("chmod back failed: {e}"));
             }
         }
     }
@@ -46,7 +114,7 @@ fn remove_fixture(dir: &Path) {
     if let Err(e) = std::fs::remove_dir_all(dir)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!("superai-core: cleanup failed for {}: {e}", dir.display());
+        record_cleanup_failure(dir, &e.to_string());
     }
 }
 
@@ -85,10 +153,7 @@ fn clear_readonly(path: &Path, mut permissions: std::fs::Permissions) {
     )]
     permissions.set_readonly(false);
     if let Err(e) = std::fs::set_permissions(path, permissions) {
-        eprintln!(
-            "superai-core: clearing readonly failed for {}: {e}",
-            path.display()
-        );
+        record_cleanup_failure(path, &format!("clearing readonly failed: {e}"));
     }
 }
 
@@ -109,6 +174,7 @@ pub(crate) fn create_fixture_dir(path: &Path) -> std::io::Result<()> {
 /// (millis + atomic counter + pid + hash). No `HOME` or cwd mutation.
 /// The thread that asks for it removes it when it ends, after a panic too.
 pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
+    fail_if_cleanup_failed_earlier();
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
@@ -120,8 +186,9 @@ pub(crate) fn temp_dir_unique(prefix: &str) -> PathBuf {
     pid.hash(&mut hasher);
     prefix.hash(&mut hasher);
     let hash = hasher.finish() & 0xffff;
+    let safe_prefix = prefix.replace(&['/', '\\'][..], "-");
     let dir = std::env::temp_dir().join(format!(
-        "superai-test-{prefix}-{millis}-{pid}-{count:04x}-{hash:04x}"
+        "superai-test-{safe_prefix}-{millis}-{pid}-{count:04x}-{hash:04x}"
     ));
     // A test fixture that silently skips creation would fail far away at
     // the first write, so creation errors abort the calling test here.
@@ -255,6 +322,50 @@ mod tests {
             assert!(seen.insert(dir.clone()), "duplicate dir {dir:?}");
         }
         assert_eq!(seen.len(), threads);
+    }
+
+    #[test]
+    fn ambient_path_override_restores_after_panic() {
+        with_ambient_path(std::ffi::OsStr::new("outer"), || {
+            let caught = std::panic::catch_unwind(|| {
+                with_empty_ambient_path(|| panic!("inner fails"));
+            });
+            assert!(caught.is_err());
+            assert_eq!(
+                crate::adapters::path_var(),
+                Some(std::ffi::OsString::from("outer"))
+            );
+        });
+        assert_eq!(crate::adapters::path_var(), std::env::var_os("PATH"));
+    }
+
+    #[test]
+    fn cleanup_failure_is_recorded_and_drained() {
+        let dir = temp_dir_unique("core-sabotage");
+        let path_text = dir.to_string_lossy().into_owned();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"sabotage").unwrap();
+        let _gate = CLEANUP_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        remove_fixture(&dir);
+        let failures = take_cleanup_failures();
+        assert!(
+            failures.iter().any(|failure| failure.contains(&path_text)),
+            "the sabotaged fixture path must be recorded: {failures:?}"
+        );
+        std::fs::remove_file(&dir).unwrap();
+        assert!(!dir.exists());
+        assert!(
+            take_cleanup_failures().is_empty(),
+            "the test drains its own failure"
+        );
+    }
+
+    #[test]
+    fn slash_prefix_stays_under_temp_dir() {
+        let dir = temp_dir_unique("user/.claude-work");
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
     }
 
     #[test]

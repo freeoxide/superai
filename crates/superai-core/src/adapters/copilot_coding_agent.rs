@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn detection_returns_absent_and_evidence_cloud() {
         let a = adapter();
-        let result = a.detection();
+        let result = crate::test_util::with_empty_ambient_path(|| a.detection());
         assert!(!result.evidence.is_empty());
         assert!(result.evidence.iter().any(|e| e.contains("unsupported")));
         assert!(result.evidence.iter().any(|e| e.contains("cloud-owned")));
@@ -385,7 +385,7 @@ mod tests {
     #[test]
     fn version_resolution_is_unknown_unsupported() {
         let a = adapter();
-        let res = a.version_resolution();
+        let res = crate::test_util::with_empty_ambient_path(|| a.version_resolution());
         assert!(!res.compatible);
         assert!(res.schema_version.is_none());
         assert!(!res.notes.is_empty());

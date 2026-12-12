@@ -497,12 +497,12 @@ fn map_runner_error(
         RunnerError::Io(detail) | RunnerError::OutputParse(detail) | RunnerError::Other(detail) => {
             CoreError::BinaryDetection {
                 binary: program.to_owned(),
-                reason: detail,
+                reason: scrub_stream(detail, &scrub_values(args, redact), redact),
             }
         }
         other => CoreError::BinaryDetection {
             binary: program.to_owned(),
-            reason: other.to_string(),
+            reason: scrub_stream(other.to_string(), &scrub_values(args, redact), redact),
         },
     }
 }
@@ -1398,6 +1398,80 @@ mod tests {
     }
 
     #[test]
+    fn bridge_uninstall_executes_a_cask_uninstall() {
+        let entry = crate::install_catalog::InstallCatalog::embedded()
+            .unwrap()
+            .get_str("grok-build")
+            .unwrap()
+            .clone();
+        let spy = SpyRunner::default();
+        spy.enqueue(CommandOutput::from_stdout("removed"));
+        let bridge = TorideBridge::with_runner(Arc::new(spy.clone()));
+        let out = bridge
+            .uninstall(
+                &entry,
+                &InstallMethodKind::HomebrewCask,
+                false,
+                platform("macos", "aarch64"),
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "removed");
+        let recorded = spy.recorded();
+        assert_eq!(recorded[0].program, "brew");
+        assert_eq!(recorded[0].args, ["uninstall", "--cask", "grok-build"]);
+        assert!(recorded[0].clear_env);
+        assert!(
+            recorded
+                .iter()
+                .all(|spec| !spec.args.iter().any(|arg| arg == "--zap")),
+            "zap must never be spelled: {recorded:?}"
+        );
+
+        let spy = SpyRunner::default();
+        spy.enqueue(CommandOutput::from_stderr("not installed", 1));
+        let bridge = TorideBridge::with_runner(Arc::new(spy));
+        let err = bridge
+            .uninstall(
+                &entry,
+                &InstallMethodKind::HomebrewCask,
+                false,
+                platform("macos", "aarch64"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CoreError::Verification { kind, .. } if kind == "uninstall_exit"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bridge_update_executes_grok_build_cask_upgrade() {
+        let entry = crate::install_catalog::InstallCatalog::embedded()
+            .unwrap()
+            .get_str("grok-build")
+            .unwrap()
+            .clone();
+        let preview = preview_update(&entry, &InstallMethodKind::HomebrewCask).unwrap();
+        assert_eq!(preview.executable, "brew");
+        assert_eq!(preview.args, ["upgrade", "--cask", "grok-build"]);
+        let spy = SpyRunner::default();
+        spy.enqueue(CommandOutput::from_stdout("upgraded"));
+        let bridge = TorideBridge::with_runner(Arc::new(spy.clone()));
+        let out = bridge
+            .update_by_argv(&preview.executable, &preview.args, false)
+            .unwrap_or_else(|| panic!("grok-build cask upgrade must route"))
+            .unwrap();
+        assert_eq!(out.stdout, "upgraded");
+        let recorded = spy.recorded();
+        assert_eq!(recorded[0].program, "brew");
+        assert_eq!(recorded[0].args, ["upgrade", "--cask", "grok-build"]);
+        assert!(recorded[0].clear_env);
+    }
+
+    #[test]
     fn runner_errors_map_onto_the_existing_core_variants() {
         let cases: Vec<(RunnerError, &'static str)> = vec![
             (
@@ -1669,7 +1743,7 @@ mod tests {
         assert_eq!(
             out.stderr,
             concat!(
-                "npm error //registry.example.com/:_authToken=[REDACTED] invalid\n",
+                "npm error //registry.example.com/:_authToken=[REDACTED]\n",
                 "password = [REDACTED]\n",
             )
         );
@@ -1704,6 +1778,81 @@ mod tests {
             panic!("expected install_exit verification, got {mapped}")
         };
         assert!(reason.ends_with(stderr.trim_end()), "{reason}");
+    }
+
+    /// An `Io`, `OutputParse` or `Other` detail can carry a child's output:
+    /// scrubbed under `redact`, verbatim without it, never trimmed.
+    #[test]
+    fn io_output_parse_and_other_details_are_scrubbed_under_redact() {
+        fn detail_error(variant: &str, detail: &str) -> RunnerError {
+            match variant {
+                "io" => RunnerError::Io(detail.to_owned()),
+                "output_parse" => RunnerError::OutputParse(detail.to_owned()),
+                _ => RunnerError::Other(detail.to_owned()),
+            }
+        }
+        let args = ["--token".to_owned(), "hunter2-secret".to_owned()];
+        for variant in ["io", "output_parse", "other"] {
+            let mapped = map_runner_error(
+                detail_error(variant, "failed for hunter2-secret\n"),
+                "install",
+                "npm",
+                &args,
+                true,
+            );
+            match mapped {
+                CoreError::BinaryDetection { binary, reason } => {
+                    assert_eq!(binary, "npm", "{variant}");
+                    assert_eq!(reason, "failed for [REDACTED]\n", "{variant}");
+                }
+                other => panic!("{variant}: expected BinaryDetection, got {other}"),
+            }
+            let mapped = map_runner_error(
+                detail_error(variant, "failed for hunter2-secret\n"),
+                "install",
+                "npm",
+                &args,
+                false,
+            );
+            match mapped {
+                CoreError::BinaryDetection { binary, reason } => {
+                    assert_eq!(binary, "npm", "{variant}");
+                    assert_eq!(reason, "failed for hunter2-secret\n", "{variant}");
+                }
+                other => panic!("{variant}: expected BinaryDetection, got {other}"),
+            }
+
+            let shape = concat!(
+                "Authorization: Bearer ghp_ABC123xyz\n",
+                "password = hunter2-secret\n",
+                "https://user:hunter2-secret@registry.example.com/\n",
+            );
+            let mapped = map_runner_error(detail_error(variant, shape), "update", "npm", &[], true);
+            match mapped {
+                CoreError::BinaryDetection { binary, reason } => {
+                    assert_eq!(binary, "npm", "{variant}");
+                    assert_eq!(
+                        reason,
+                        concat!(
+                            "Authorization: Bearer [REDACTED]\n",
+                            "password = [REDACTED]\n",
+                            "https://user:[REDACTED]@registry.example.com/\n",
+                        ),
+                        "{variant}"
+                    );
+                }
+                other => panic!("{variant}: expected BinaryDetection, got {other}"),
+            }
+            let mapped =
+                map_runner_error(detail_error(variant, shape), "update", "npm", &[], false);
+            match mapped {
+                CoreError::BinaryDetection { binary, reason } => {
+                    assert_eq!(binary, "npm", "{variant}");
+                    assert_eq!(reason, shape, "{variant}");
+                }
+                other => panic!("{variant}: expected BinaryDetection, got {other}"),
+            }
+        }
     }
 
     #[test]

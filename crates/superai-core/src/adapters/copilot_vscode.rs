@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn detection_names_the_read_shared_copilot_home() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(result.evidence.iter().any(|e| e.contains("copilot-cli")));
     }
 

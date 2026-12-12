@@ -1,5 +1,5 @@
 //! Importing a provider definition from a running llmproxy into `~/.superai/providers`:
-//! one bounded GET of a loopback gateway's model list, carrying and storing no credential.
+//! one bounded GET of a loopback gateway's model list, storing no credential.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
@@ -12,7 +12,7 @@ use superai_config::document::DocumentKind;
 use superai_config::snapshot::snapshot;
 use superai_config::transaction::commit_file_expecting;
 
-use crate::error::CoreError;
+use crate::error::{CoreError, RedactedString};
 use crate::health::{DEFAULT_TIMEOUT, HealthProbeKind, MAX_RESPONSE_BYTES};
 use crate::ids::ProviderId;
 use crate::provider::{
@@ -65,6 +65,15 @@ pub enum ImportError {
     /// The gateway wants a client key, and the import sends none.
     #[error("gateway answered 401: it wants a client key, and the import sends none")]
     ClientKeyRequired,
+    /// The client key as given cannot go in an Authorization header.
+    #[error("client key refused: {reason}")]
+    ClientKey {
+        /// What is wrong with it; static text, never any part of the key.
+        reason: String,
+    },
+    /// The gateway answered 401 to the client key it was given.
+    #[error("gateway answered 401: the client key was refused")]
+    ClientKeyRejected,
     /// Any other answer that is not a success.
     #[error("gateway answered http {status}")]
     Status {
@@ -110,6 +119,14 @@ pub struct ImportedProvider {
     pub dropped: Vec<String>,
 }
 
+/// Optional client key for a gateway in client-keys mode; sent only as a
+/// bearer header on the loopback GET and never stored.
+#[derive(Debug, Default)]
+pub struct ImportOptions {
+    /// The client key, when the gateway wants one.
+    pub client_key: Option<RedactedString>,
+}
+
 /// Import the provider `name` that the llmproxy on loopback origin `gateway` serves, with one
 /// GET, as `llmproxy-<name>` under `<home>/.superai/providers`; `env_var` names the key variable.
 pub fn import_provider(
@@ -118,6 +135,22 @@ pub fn import_provider(
     env_var: &str,
     home: &Path,
 ) -> Result<ImportedProvider, ImportError> {
+    import_provider_with_options(gateway, name, env_var, home, ImportOptions::default())
+}
+
+/// [`import_provider`] with `options`; a client key is validated before any
+/// request and goes only in the Authorization header of the loopback GET.
+pub fn import_provider_with_options(
+    gateway: &str,
+    name: &str,
+    env_var: &str,
+    home: &Path,
+    options: ImportOptions,
+) -> Result<ImportedProvider, ImportError> {
+    let ImportOptions { client_key } = options;
+    if let Some(key) = &client_key {
+        validate_client_key(key.expose_secret())?;
+    }
     let url = ModelsUrl::parse(gateway, name)?;
     if !is_env_var_identifier(env_var) {
         return Err(ImportError::EnvVar {
@@ -130,6 +163,7 @@ pub fn import_provider(
             max_bytes: MAX_RESPONSE_BYTES,
             timeout: DEFAULT_TIMEOUT,
         },
+        client_key.as_ref(),
     )?;
     let list: ModelList =
         serde_json::from_slice(&bytes).map_err(|e| ImportError::NotAModelList {
@@ -238,21 +272,58 @@ fn name_flaw(name: &str) -> Option<String> {
     }
 }
 
-/// One bounded GET, sending no credential. Every status comes back as a
-/// response, so a 401 can name the client key the gateway wants.
-fn get_model_list(url: &ModelsUrl, limits: &BoundedFetch) -> Result<Vec<u8>, ImportError> {
+/// A key that cannot go in an Authorization header is refused here, before
+/// any request; the reason is static text and never echoes the key.
+fn validate_client_key(key: &str) -> Result<(), ImportError> {
+    let refused = |reason: &str| ImportError::ClientKey {
+        reason: reason.to_owned(),
+    };
+    if key.len() > 4096 {
+        return Err(refused("client key exceeds 4096 bytes"));
+    }
+    if key.trim().is_empty() {
+        return Err(refused("client key must not be empty"));
+    }
+    if key != key.trim() {
+        return Err(refused(
+            "client key must not have leading or trailing whitespace",
+        ));
+    }
+    if !key.is_ascii() {
+        return Err(refused("client key must be ASCII"));
+    }
+    if key.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(refused(
+            "client key must not contain whitespace or control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// One bounded GET; a client key, when given, goes only in its Authorization
+/// header. Every status comes back as a response, so a 401 can name the key.
+fn get_model_list(
+    url: &ModelsUrl,
+    limits: &BoundedFetch,
+    client_key: Option<&RedactedString>,
+) -> Result<Vec<u8>, ImportError> {
     let too_large = || ImportError::TooLarge {
         max_bytes: limits.max_bytes,
     };
-    let mut response = agent(limits.timeout)
-        .get(url.url().as_str())
-        .call()
-        .map_err(|e| ImportError::Unreachable {
-            reason: format!("{e}"),
-        })?;
+    let mut request = agent(limits.timeout).get(url.url().as_str());
+    if let Some(key) = client_key {
+        request = request.header("Authorization", format!("Bearer {}", key.expose_secret()));
+    }
+    let mut response = request.call().map_err(|e| ImportError::Unreachable {
+        reason: format!("{e}"),
+    })?;
     let status = response.status().as_u16();
     if status == 401 {
-        return Err(ImportError::ClientKeyRequired);
+        return Err(if client_key.is_some() {
+            ImportError::ClientKeyRejected
+        } else {
+            ImportError::ClientKeyRequired
+        });
     }
     if (300..400).contains(&status) {
         return Err(ImportError::Redirect { status });
@@ -469,7 +540,6 @@ mod tests {
 
     use crate::adapters::claude_code::ClaudeCodeAdapter;
     use crate::adapters::opencode::OpenCodeAdapter;
-    use crate::error::RedactedString;
     use crate::health::{HealthConfig, execute_probe};
     use crate::ids::{HarnessId, InstanceId, InstanceName};
     use crate::instance::Instance;
@@ -516,6 +586,19 @@ mod tests {
             Self { origin, heads }
         }
 
+        /// Answers 401 unless a request head carries `Authorization: Bearer <expected>`.
+        fn conditional(expected: &str, ok_response: String, connections: usize) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let heads = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&heads);
+            let needle = format!("authorization: bearer {}", expected.to_ascii_lowercase());
+            std::thread::spawn(move || {
+                listen_conditional(&listener, connections, &needle, &ok_response, &recorded);
+            });
+            Self { origin, heads }
+        }
+
         fn heads(&self) -> Vec<String> {
             self.heads.lock().unwrap().clone()
         }
@@ -538,6 +621,27 @@ mod tests {
             heads.lock().unwrap().push(read_head(&mut stream));
             // A client that stopped reading at the byte cap hangs up early.
             if let Err(e) = answer(&mut stream) {
+                eprintln!("mock gateway: answer cut short: {e}");
+                return;
+            }
+        }
+    }
+
+    /// Answer `connections` requests, 200 only where the head carries `needle`.
+    fn listen_conditional(
+        listener: &TcpListener,
+        connections: usize,
+        needle: &str,
+        ok_response: &str,
+        heads: &Mutex<Vec<String>>,
+    ) {
+        for mut stream in listener.incoming().take(connections).flatten() {
+            let head = read_head(&mut stream);
+            let accepted = head.to_ascii_lowercase().contains(needle);
+            heads.lock().unwrap().push(head);
+            let refused = answer("401 Unauthorized", &["Content-Length: 0"], "");
+            let response = if accepted { ok_response } else { &refused };
+            if let Err(e) = stream.write_all(response.as_bytes()) {
                 eprintln!("mock gateway: answer cut short: {e}");
                 return;
             }
@@ -1484,5 +1588,248 @@ mod tests {
         }
         assert_eq!(stored(&home), ["other.json"]);
         drop(std::fs::remove_dir_all(&home));
+    }
+
+    /// A supplied client key goes in the Authorization header of the one
+    /// loopback GET and nowhere else: not the stored file, not any Debug.
+    #[test]
+    fn client_key_is_sent_as_a_bearer_header_and_never_stored() {
+        let home = temp_dir_unique("provider-import-key-sent");
+        let sentinel = "sentinel-client-key-9f3a";
+        let gateway = MockGateway::start(ok(&model_list(&json!([card("m", ALL, None)]))), 1);
+        let options = ImportOptions {
+            client_key: Some(RedactedString::new(sentinel)),
+        };
+        let options_debug = format!("{options:?}");
+        assert!(!options_debug.contains(sentinel), "{options_debug}");
+        assert!(options_debug.contains("[REDACTED]"), "{options_debug}");
+
+        let imported = import_provider_with_options(
+            &gateway.origin,
+            "alpha",
+            "LLMPROXY_ALPHA_KEY",
+            &home,
+            options,
+        )
+        .unwrap();
+        assert_eq!(imported.provider.auth.env_var_names, ["LLMPROXY_ALPHA_KEY"]);
+        let imported_debug = format!("{imported:?}");
+        assert!(!imported_debug.contains(sentinel), "{imported_debug}");
+
+        let heads = gateway.heads();
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!(
+            heads[0]
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {sentinel}")),
+            "{}",
+            heads[0]
+        );
+        let text = std::fs::read_to_string(&imported.path).unwrap();
+        assert!(!text.contains(sentinel), "{text}");
+        assert!(text.contains("LLMPROXY_ALPHA_KEY"), "{text}");
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    /// Against a gateway that wants a client key, no key and a wrong key are
+    /// refused and the right key imports.
+    #[test]
+    fn conditional_gateway_accepts_only_the_matching_bearer() {
+        let home = temp_dir_unique("provider-import-key-conditional");
+        let sentinel = "right-sentinel-key-41c2";
+        let gateway =
+            MockGateway::conditional(sentinel, ok(&model_list(&json!([card("m", ALL, None)]))), 3);
+
+        let err =
+            import_provider(&gateway.origin, "alpha", "LLMPROXY_ALPHA_KEY", &home).unwrap_err();
+        assert!(matches!(err, ImportError::ClientKeyRequired), "{err}");
+
+        let wrong = "wrong-sentinel-key-77d0";
+        let err = import_provider_with_options(
+            &gateway.origin,
+            "alpha",
+            "LLMPROXY_ALPHA_KEY",
+            &home,
+            ImportOptions {
+                client_key: Some(RedactedString::new(wrong)),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ImportError::ClientKeyRejected), "{err}");
+        assert!(!format!("{err:?}").contains(wrong), "{err:?}");
+        assert!(!err.to_string().contains(wrong), "{err}");
+        assert!(stored(&home).is_empty());
+
+        let imported = import_provider_with_options(
+            &gateway.origin,
+            "alpha",
+            "LLMPROXY_ALPHA_KEY",
+            &home,
+            ImportOptions {
+                client_key: Some(RedactedString::new(sentinel)),
+            },
+        )
+        .unwrap();
+        assert_eq!(imported.provider.auth.env_var_names, ["LLMPROXY_ALPHA_KEY"]);
+        let text = std::fs::read_to_string(&imported.path).unwrap();
+        assert!(!text.contains(sentinel), "{text}");
+        assert!(!text.contains(wrong), "{text}");
+        assert_eq!(gateway.heads().len(), 3);
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    /// A 401 to a supplied key is a rejection, and neither its Display nor
+    /// its Debug carries any part of the key.
+    #[test]
+    fn a_wrong_client_key_is_rejected_without_leaking_it() {
+        let home = temp_dir_unique("provider-import-key-wrong");
+        let sentinel = "wrong-sentinel-key-5e19";
+        let gateway = MockGateway::start(answer("401 Unauthorized", &["Content-Length: 0"], ""), 1);
+        let err = import_provider_with_options(
+            &gateway.origin,
+            "alpha",
+            "LLMPROXY_ALPHA_KEY",
+            &home,
+            ImportOptions {
+                client_key: Some(RedactedString::new(sentinel)),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ImportError::ClientKeyRejected), "{err}");
+        assert!(!err.to_string().contains(sentinel), "{err}");
+        assert!(!format!("{err:?}").contains(sentinel), "{err:?}");
+        assert!(stored(&home).is_empty());
+        let heads = gateway.heads();
+        assert!(
+            heads[0]
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {sentinel}")),
+            "{}",
+            heads[0]
+        );
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    /// Keys that cannot go in a header are refused before any request, and
+    /// the refusal echoes no part of the key.
+    #[test]
+    fn invalid_client_keys_are_refused_before_any_request() {
+        let long = format!("sentinel-long-{}", "x".repeat(4100));
+        let cases: Vec<(String, &str)> = vec![
+            (String::new(), ""),
+            ("   ".to_owned(), ""),
+            ("a b".to_owned(), ""),
+            ("sentinel-key\nBearer x".to_owned(), "sentinel-key"),
+            ("sentinel-key\rx".to_owned(), "sentinel-key"),
+            ("sentinel-key\0x".to_owned(), "sentinel-key"),
+            ("sentinel-key\tx".to_owned(), "sentinel-key"),
+            (" sentinel-key".to_owned(), "sentinel-key"),
+            ("sentinel-key ".to_owned(), "sentinel-key"),
+            ("séntinel-key".to_owned(), "séntinel-key"),
+            (long, "sentinel-long"),
+        ];
+        for (key, forbidden) in cases {
+            let home = temp_dir_unique("provider-import-key-invalid");
+            let gateway = MockGateway::start(ok(&model_list(&json!([card("m", ALL, None)]))), 1);
+            let err = import_provider_with_options(
+                &gateway.origin,
+                "alpha",
+                "LLMPROXY_ALPHA_KEY",
+                &home,
+                ImportOptions {
+                    client_key: Some(RedactedString::new(&key)),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ImportError::ClientKey { .. }),
+                "key {:?}: {err}",
+                key.len()
+            );
+            if !forbidden.is_empty() {
+                assert!(!err.to_string().contains(forbidden), "{err}");
+                assert!(!format!("{err:?}").contains(forbidden), "{err:?}");
+            }
+            assert!(
+                gateway.heads().is_empty(),
+                "a request was made for an invalid key"
+            );
+            assert!(stored(&home).is_empty());
+            drop(std::fs::remove_dir_all(&home));
+        }
+    }
+
+    /// The cap is inclusive: a 4096-byte key is sent.
+    #[test]
+    fn a_client_key_at_the_length_cap_is_sent() {
+        let home = temp_dir_unique("provider-import-key-max");
+        let key = "a".repeat(4096);
+        let gateway = MockGateway::start(ok(&model_list(&json!([card("m", ALL, None)]))), 1);
+        let imported = import_provider_with_options(
+            &gateway.origin,
+            "alpha",
+            "LLMPROXY_ALPHA_KEY",
+            &home,
+            ImportOptions {
+                client_key: Some(RedactedString::new(&key)),
+            },
+        )
+        .unwrap();
+        let heads = gateway.heads();
+        assert!(
+            heads[0].to_ascii_lowercase().contains(&key),
+            "the capped key was not sent"
+        );
+        assert!(!format!("{imported:?}").contains(&key));
+        let text = std::fs::read_to_string(&imported.path).unwrap();
+        assert!(!text.contains(&key));
+        drop(std::fs::remove_dir_all(&home));
+    }
+
+    /// With a proxy named in the environment, a keyed import still reaches
+    /// only the loopback gateway, bearer header and all.
+    #[test]
+    fn the_import_with_a_client_key_ignores_a_named_proxy() {
+        let proxy = MockGateway::start(ok(&model_list(&json!([card("m", ALL, None)]))), 1);
+        also_with_a_named_proxy(
+            "provider_import::tests::the_import_with_a_client_key_ignores_a_named_proxy",
+            &proxy.origin,
+        );
+
+        let home = temp_dir_unique("provider-import-key-proxy");
+        let sentinel = "proxy-sentinel-key-8a04";
+        let gateway = MockGateway::start(ok(&model_list(&json!([card("m", ALL, None)]))), 1);
+        let imported = import_provider_with_options(
+            &gateway.origin,
+            "alpha",
+            "LLMPROXY_ALPHA_KEY",
+            &home,
+            ImportOptions {
+                client_key: Some(RedactedString::new(sentinel)),
+            },
+        )
+        .unwrap();
+        let heads = gateway.heads();
+        assert_eq!(
+            heads.len(),
+            1,
+            "the keyed import did not reach the gateway: {heads:?}"
+        );
+        assert!(
+            heads[0]
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {sentinel}")),
+            "{}",
+            heads[0]
+        );
+        let text = std::fs::read_to_string(&imported.path).unwrap();
+        assert!(!text.contains(sentinel), "{text}");
+        drop(std::fs::remove_dir_all(&home));
+
+        let heads = proxy.heads();
+        assert!(
+            heads.is_empty(),
+            "a loopback request went to the proxy: {heads:?}"
+        );
     }
 }

@@ -56,7 +56,8 @@ fn surface_matching(
     path: &Path,
 ) -> Option<crate::adapter::ConfigSurface> {
     let path_str = path.to_string_lossy();
-    let path_lower = path_str.to_ascii_lowercase();
+    // Surface ids use forward slashes; a normalized Windows path does not.
+    let path_lower = path_str.replace('\\', "/").to_ascii_lowercase();
     surfaces
         .iter()
         .find(|surface| {
@@ -1100,6 +1101,32 @@ mod tests {
         let surface = surface_for_path(&adapter, &root.join("config.toml")).unwrap();
         assert_eq!(surface.id, "config.toml");
         assert!(surface_for_path(&adapter, &root.join("other.txt")).is_none());
+    }
+
+    #[test]
+    fn surface_matching_tolerates_backslash_separated_paths() {
+        let surface = crate::adapter::ConfigSurface::new(
+            "settings/providers.json",
+            PathResolver::fallback_only("settings/providers.json"),
+            DocumentKind::Json,
+            crate::adapter::ConfigScope::User,
+            SurfaceOwnership::UserEditable,
+        );
+        let surfaces = vec![surface];
+        let root = crate::test_util::tmp_abs("raw-surface-root");
+        let joined = crate::paths::join_surface_path(&root, "settings/providers.json");
+        assert_eq!(
+            surface_matching(&surfaces, &joined)
+                .map(|s| s.id)
+                .as_deref(),
+            Some("settings/providers.json")
+        );
+        let backslash = format!("{}\\settings\\providers.json", root.display());
+        let matched = surface_matching(&surfaces, Path::new(&backslash));
+        assert_eq!(
+            matched.map(|s| s.id).as_deref(),
+            Some("settings/providers.json")
+        );
     }
 
     /// Writable adapter with two scoped surfaces (project .mcp.json at lower

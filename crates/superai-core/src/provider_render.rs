@@ -19,8 +19,8 @@ use crate::adapter::{Adapter, ConfigSurface, DocumentKind, ProviderShape};
 use crate::error::{CoreError, Result};
 use crate::ids::ProviderId;
 use crate::instance::Instance;
-use crate::provider::{ApiKeySink, Modality, Protocol, ProviderDefinition};
-use crate::provider_writes::{ProviderWrite, ProviderWriteBackup};
+use crate::provider::{ApiKeySink, ApiKeySinkKind, Modality, Protocol, ProviderDefinition};
+use crate::provider_writes::{ProviderWrite, ProviderWriteBackup, WrittenFile};
 use crate::template::Template;
 
 /// A successful render: typed engine operations against one surface, plus
@@ -40,6 +40,21 @@ pub struct ProviderRender {
     pub auth_env_var: Option<String>,
     /// Non-blocking notes surfaced to the caller.
     pub warnings: Vec<String>,
+    /// Whole files beside the surface that belong to the same change.
+    /// Callers applying `operations` by hand do not write these; the
+    /// commit path does, in the same transaction as the surface.
+    pub extra_files: Vec<RenderedExtraFile>,
+}
+
+/// A whole file written beside a surface in the same change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedExtraFile {
+    /// Path relative to the instance root (slash separated).
+    pub relative_path: String,
+    /// File bytes.
+    pub content: Vec<u8>,
+    /// Document kind of the file.
+    pub kind: DocumentKind,
 }
 
 /// Why a harness refuses a provider: it cannot express the provider, or its
@@ -327,6 +342,214 @@ fn static_headers(
     Ok(headers)
 }
 
+/// The Codex catalog file superai writes beside `config.toml`.
+pub(crate) const CODEX_MODEL_CATALOG_FILE: &str = "superai-models.json";
+
+// Verbatim upstream `codex-rs/models-manager/prompt.md` (Apache-2.0).
+const CODEX_BASE_INSTRUCTIONS: &str = include_str!("../assets/codex_base_instructions.md");
+
+/// The Codex model catalog for `provider`: pretty JSON, models in declared
+/// order with retired ones out. `None` when nothing is includable. `Err`
+/// names a blank, control-bearing or duplicate model id.
+fn codex_model_catalog(
+    provider: &ProviderDefinition,
+    warnings: &mut Vec<String>,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let included: Vec<&crate::provider::ModelInfo> = provider
+        .model_list
+        .iter()
+        .filter(|model| model.status != crate::provider::ModelStatus::Retired)
+        .collect();
+    if included.is_empty() {
+        return Ok(None);
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for model in &included {
+        if model.id.trim().is_empty() || model.id.chars().any(char::is_control) {
+            return Err(format!(
+                "provider `{}` has a model id that is blank or holds a control character",
+                provider.id
+            ));
+        }
+        let lower = model.id.to_lowercase();
+        if seen.contains(&lower) {
+            return Err(format!(
+                "provider `{}` lists model id `{}` more than once, case aside",
+                provider.id, model.id
+            ));
+        }
+        seen.push(lower);
+    }
+    let mut dropped_modality = false;
+    let mut models: Vec<Value> = Vec::new();
+    for (index, model) in included.iter().enumerate() {
+        models.push(codex_catalog_entry(
+            model,
+            (index + 1) as u64,
+            &mut dropped_modality,
+        ));
+    }
+    if dropped_modality {
+        warnings.push(format!(
+            "provider `{}` models declare video or pdf input; codex catalogs carry text, image and audio only",
+            provider.id
+        ));
+    }
+    let root = serde_json::json!({"models": models});
+    let mut text = serde_json::to_string_pretty(&root).map_err(|error| {
+        format!(
+            "provider `{}` codex catalog cannot be serialized: {error}",
+            provider.id
+        )
+    })?;
+    text.push('\n');
+    Ok(Some(text.into_bytes()))
+}
+
+/// One catalog entry for `model` at `priority`; `dropped` records a
+/// modality Codex has no word for.
+fn codex_catalog_entry(
+    model: &crate::provider::ModelInfo,
+    priority: u64,
+    dropped: &mut bool,
+) -> Value {
+    let mut modalities: Vec<Value> = Vec::new();
+    for modality in &model.input_modalities {
+        let word = match modality {
+            Modality::Text => Some("text"),
+            Modality::Image => Some("image"),
+            Modality::Audio => Some("audio"),
+            Modality::Video | Modality::Pdf => {
+                *dropped = true;
+                None
+            }
+        };
+        if let Some(word) = word
+            && !modalities.iter().any(|seen| seen.as_str() == Some(word))
+        {
+            modalities.push(Value::String(word.to_owned()));
+        }
+    }
+    if modalities.is_empty() {
+        modalities.push(Value::String("text".to_owned()));
+    }
+    let mut entry = serde_json::Map::new();
+    entry.insert("slug".to_owned(), Value::String(model.id.clone()));
+    entry.insert(
+        "display_name".to_owned(),
+        Value::String(name_or_id(
+            model.display_name.as_deref().unwrap_or_default(),
+            &model.id,
+        )),
+    );
+    entry.insert(
+        "description".to_owned(),
+        match &model.display_name {
+            Some(name) => Value::String(name.clone()),
+            None => Value::Null,
+        },
+    );
+    entry.insert(
+        "base_instructions".to_owned(),
+        Value::String(CODEX_BASE_INSTRUCTIONS.to_owned()),
+    );
+    entry.insert(
+        "supported_reasoning_levels".to_owned(),
+        Value::Array(Vec::new()),
+    );
+    entry.insert(
+        "shell_type".to_owned(),
+        Value::String("unified_exec".to_owned()),
+    );
+    entry.insert("visibility".to_owned(), Value::String("list".to_owned()));
+    entry.insert("supported_in_api".to_owned(), Value::Bool(true));
+    entry.insert("priority".to_owned(), Value::from(priority));
+    entry.insert("support_verbosity".to_owned(), Value::Bool(false));
+    entry.insert("default_verbosity".to_owned(), Value::Null);
+    entry.insert(
+        "apply_patch_tool_type".to_owned(),
+        Value::String("freeform".to_owned()),
+    );
+    entry.insert(
+        "truncation_policy".to_owned(),
+        serde_json::json!({"mode": "tokens", "limit": 10000}),
+    );
+    entry.insert(
+        "experimental_supported_tools".to_owned(),
+        Value::Array(Vec::new()),
+    );
+    entry.insert("input_modalities".to_owned(), Value::Array(modalities));
+    if let Some(window) = model.limits.context_tokens.filter(|window| *window > 0)
+        && let Ok(window) = i64::try_from(window)
+    {
+        entry.insert("context_window".to_owned(), Value::from(window));
+    }
+    entry.insert(
+        "effective_context_window_percent".to_owned(),
+        Value::from(95),
+    );
+    entry.insert(
+        "supports_parallel_tool_calls".to_owned(),
+        Value::Bool(model.supports_tools),
+    );
+    entry.insert(
+        "supports_reasoning_summaries".to_owned(),
+        Value::Bool(false),
+    );
+    Value::Object(entry)
+}
+/// How many models a catalog for `provider` holds.
+fn codex_catalog_model_count(provider: &ProviderDefinition) -> usize {
+    provider
+        .model_list
+        .iter()
+        .filter(|model| model.status != crate::provider::ModelStatus::Retired)
+        .count()
+}
+
+/// The count-only line a preview shows for a written catalog.
+fn catalog_written_line(file: &str, provider_id: &str, count: usize) -> String {
+    if count == 1 {
+        format!("{file}: (written) 1 model from provider `{provider_id}`")
+    } else {
+        format!("{file}: (written) {count} models from provider `{provider_id}`")
+    }
+}
+
+/// Whether a `model_catalog_json` value names superai's catalog file.
+fn pointer_names_catalog(value: Option<&Value>, config_root: &std::path::Path) -> bool {
+    let Some(pointer) = value.and_then(Value::as_str) else {
+        return false;
+    };
+    if pointer == CODEX_MODEL_CATALOG_FILE {
+        return true;
+    }
+    std::path::Path::new(pointer) == config_root.join(CODEX_MODEL_CATALOG_FILE)
+}
+
+/// The digest of the catalog file on disk, when it can be read.
+fn catalog_file_digest(config_root: &std::path::Path) -> Option<String> {
+    let path = config_root.join(CODEX_MODEL_CATALOG_FILE);
+    let bytes = std::fs::read(&path).ok()?;
+    superai_config::snapshot::snapshot_with_bytes(&path, &bytes).digest
+}
+/// Absolute paths of a plan's extra writes and removes, writes first.
+fn joined_extra_paths(
+    config_root: &std::path::Path,
+    writes: &[ExtraWrite],
+    removes: &[String],
+) -> Vec<PathBuf> {
+    writes
+        .iter()
+        .map(|write| crate::paths::join_surface_path(config_root, &write.relative_path))
+        .chain(
+            removes
+                .iter()
+                .map(|remove| crate::paths::join_surface_path(config_root, remove)),
+        )
+        .collect()
+}
+
 /// `{env:NAME}` or `{file:path}` in `text`: the harness replaces both in any
 /// config value (opencode.md §1). Case is ignored; the forks are not read here.
 fn harness_substitution(text: &str) -> bool {
@@ -443,6 +666,35 @@ fn zed_api_key_var(id: &str) -> Option<String> {
         previous = Some(c);
     }
     Some(format!("{name}_API_KEY"))
+}
+
+/// The `max_tokens` window for one model, with the warning owed when it
+/// is left out: the declared context, or input plus output without one.
+fn zed_max_tokens(
+    model: &crate::provider::ModelInfo,
+    provider_id: &str,
+    warnings: &mut Vec<String>,
+) -> Option<u64> {
+    let positive = |tokens: Option<u64>| tokens.filter(|tokens| *tokens > 0);
+    if let Some(context) = positive(model.limits.context_tokens) {
+        return Some(context);
+    }
+    let Some(input) = positive(model.limits.input_tokens) else {
+        warnings.push(format!(
+            "model `{}` of provider `{}` declares no context window; zed requires one, so it is left out of `available_models`",
+            model.id, provider_id
+        ));
+        return None;
+    };
+    let window =
+        positive(model.limits.output_tokens).map_or(Some(input), |out| input.checked_add(out));
+    if window.is_none() {
+        warnings.push(format!(
+            "model `{}` of provider `{}` prompt plus output window overflows; zed requires one, so it is left out of `available_models`",
+            model.id, provider_id
+        ));
+    }
+    window
 }
 
 /// Why no surface takes the provider: the harness owns no writable
@@ -573,6 +825,8 @@ fn render_provider_with_surfaces(
     let model_default = effective_default_model(provider, template);
     let mut operations: Vec<EngineOperation> = Vec::new();
     let mut auth_env_var_out: Option<String> = None;
+    let mut wrote_api_key = false;
+    let mut extra_files: Vec<RenderedExtraFile> = Vec::new();
 
     match strategy {
         RenderStrategy::EnvKeys => {
@@ -688,6 +942,32 @@ fn render_provider_with_surfaces(
                         owned_keys.clone(),
                     ));
                 }
+                match codex_model_catalog(provider, &mut warnings) {
+                    Ok(Some(content)) if owned("model_catalog_json") => {
+                        operations.push(set_op(
+                            "model_catalog_json",
+                            Value::String(CODEX_MODEL_CATALOG_FILE.to_owned()),
+                            owned_keys.clone(),
+                        ));
+                        extra_files.push(RenderedExtraFile {
+                            relative_path: CODEX_MODEL_CATALOG_FILE.to_owned(),
+                            content,
+                            kind: DocumentKind::Json,
+                        });
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => warnings.push(format!(
+                        "provider `{}` lists no model; no catalog written",
+                        provider.id
+                    )),
+                    Err(reason) => {
+                        return RenderOutcome::Unsupported(RenderUnsupported {
+                            harness: adapter.id().to_string(),
+                            protocol: provider.protocol,
+                            reason,
+                        });
+                    }
+                }
             }
             if owned("model_provider") {
                 operations.push(set_op(
@@ -766,6 +1046,7 @@ fn render_provider_with_surfaces(
                 Ok(entry) => entry,
                 Err(reason) => return unsupported(reason),
             };
+            wrote_api_key = entry.options.contains_key("apiKey");
             let model = match model_default {
                 Some(model) => match map_model(provider, "default model", &model) {
                     Ok(model) => Some(Value::String(model)),
@@ -844,17 +1125,16 @@ fn render_provider_with_surfaces(
                 owned_keys.clone(),
             ));
             let models_path = format!("{table}.available_models");
+            let positive = |tokens: Option<u64>| tokens.filter(|tokens| *tokens > 0);
             for model in &provider.model_list {
                 if model.status == crate::provider::ModelStatus::Retired {
                     continue;
                 }
-                // Zed takes `max_tokens` as the context window of a custom
-                // model, so a model without one cannot be listed.
-                let Some(window) = model.limits.context_tokens.filter(|window| *window > 0) else {
-                    warnings.push(format!(
-                        "model `{}` of provider `{}` declares no context window; zed requires one, so it is left out of `available_models`",
-                        model.id, provider.id
-                    ));
+                // Zed reads `max_tokens` as the context window. Without a
+                // declared context, input plus output stands in for it.
+                let output = positive(model.limits.output_tokens);
+                let Some(window) = zed_max_tokens(model, provider.id.as_str(), &mut warnings)
+                else {
                     continue;
                 };
                 let mut item = serde_json::Map::new();
@@ -867,6 +1147,20 @@ fn render_provider_with_surfaces(
                     )),
                 );
                 item.insert("max_tokens".to_owned(), Value::from(window));
+                if let Some(out) = output {
+                    item.insert("max_output_tokens".to_owned(), Value::from(out));
+                }
+                // Written keys merge into any capabilities object already on disk.
+                item.insert(
+                    "capabilities".to_owned(),
+                    serde_json::json!({
+                        "tools": model.supports_tools,
+                        "images": model.input_modalities.contains(&Modality::Image),
+                        "parallel_tool_calls": false,
+                        "prompt_cache_key": false,
+                        "chat_completions": true,
+                    }),
+                );
                 // Zed offers its thinking toggle only when `reasoning_effort` is
                 // set and not `none`; models without explicit levels default to `high`.
                 if model.supports_reasoning {
@@ -924,8 +1218,16 @@ fn render_provider_with_surfaces(
         }
     }
 
-    let auth_sink = crate::provider::resolve_api_key_sink_in(surfaces, &adapter.id()).ok();
-    if auth_sink.is_none() {
+    let resolved_sink = crate::provider::resolve_api_key_sink_in(surfaces, &adapter.id()).ok();
+    let auth_sink = resolved_sink.or_else(|| {
+        wrote_api_key.then(|| ApiKeySink {
+            kind: ApiKeySinkKind::ConfigField,
+            surface_id: surface.id.clone(),
+            selector: format!("provider.{}.options.apiKey", provider.id),
+            description: format!("env reference at `provider.{}.options.apiKey`", provider.id),
+        })
+    });
+    if auth_sink.is_none() && strategy != RenderStrategy::ProviderMap {
         warnings.push(format!(
             "harness `{}` declares no config/env key sink; auth placement may require external login",
             adapter.id()
@@ -938,6 +1240,7 @@ fn render_provider_with_surfaces(
         auth_sink,
         auth_env_var: auth_env_var_out,
         warnings,
+        extra_files,
     })
 }
 
@@ -1262,7 +1565,7 @@ pub fn inspect_effective_provider(
     surfaces.sort_by_key(|s| s.precedence);
 
     for surface in &surfaces {
-        let path = instance.config_root.as_path().join(&surface.id);
+        let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
         let Some(value) = load_surface_value(&path, surface.kind)? else {
             continue;
         };
@@ -1509,6 +1812,8 @@ pub struct ProviderChangePreview {
     /// Backups the change reads to put values back; a change that only
     /// writes takes its backups at the commit, so it plans none.
     pub backups: Vec<crate::operation::BackupPlan>,
+    /// Extra whole files the change would write or remove.
+    pub extra_files: Vec<PathBuf>,
 }
 
 /// Outcome of a committed lifecycle change.
@@ -1522,6 +1827,8 @@ pub struct ProviderChangeOutcome {
     pub warnings: Vec<String>,
     /// Backups the commit took before it wrote.
     pub backups: Vec<crate::operation::BackupRecord>,
+    /// Extra whole files the commit wrote or removed.
+    pub extra_paths: Vec<PathBuf>,
 }
 
 /// The surface a change targets, resolved from the render strategy. Declared
@@ -1614,6 +1921,29 @@ fn kept_keys(map: Option<&serde_json::Map<String, Value>>, kept: impl Fn(&str) -
     )
 }
 
+/// Existing item keys a written item keeps: unwritten top-level keys, and
+/// unwritten subkeys of objects on both sides, named `key.subkey`.
+fn kept_item_keys(
+    written: &serde_json::Map<String, Value>,
+    existing: &serde_json::Map<String, Value>,
+) -> Vec<String> {
+    existing
+        .iter()
+        .flat_map(|(key, existing_value)| {
+            let kept_object = match (written.get(key), existing_value) {
+                (None, _) => return vec![key.clone()],
+                (Some(Value::Object(written_leaf)), Value::Object(existing_leaf)) => existing_leaf
+                    .keys()
+                    .filter(move |subkey| !written_leaf.contains_key(*subkey)),
+                _ => return Vec::new(),
+            };
+            kept_object
+                .map(|subkey| format!("{key}.{subkey}"))
+                .collect()
+        })
+        .collect()
+}
+
 /// `names` that `kept` accepts, joined for a `keeps` line; `(none)` without one.
 fn kept_names<'a>(names: impl IntoIterator<Item = &'a str>, kept: impl Fn(&str) -> bool) -> String {
     let names: Vec<&str> = names.into_iter().filter(|name| kept(name)).collect();
@@ -1655,12 +1985,8 @@ impl EditLines {
 
     /// `changed` for a list of the harness's own words, which as an array it would
     /// hide. A list on disk shows only as strings, each shown as it stands.
-    fn changed_words(&mut self, selector: &str, old: Option<&Value>, new: &[Modality]) {
-        let new = Value::Array(
-            new.iter()
-                .map(|modality| Value::String(modality.to_string()))
-                .collect(),
-        );
+    fn changed_words(&mut self, selector: &str, old: Option<&Value>, new: &[String]) {
+        let new = Value::Array(new.iter().map(|word| Value::String(word.clone())).collect());
         if is_secret_selector(selector) {
             return self.changed(selector, old, &new);
         }
@@ -1745,9 +2071,12 @@ impl EditLines {
             "{slot}: {was} -> {}",
             kept_keys(Some(written), |_| true)
         ));
+        let kept: Vec<String> = existing.map_or_else(Vec::new, |existing_map| {
+            kept_item_keys(written, existing_map)
+        });
         self.lines.push(format!(
             "{slot}: keeps {}",
-            kept_keys(existing, |key| !written.contains_key(key))
+            kept_names(kept.iter().map(String::as_str), |_| true)
         ));
     }
 
@@ -1775,6 +2104,16 @@ struct ChangePlan {
     warnings: Vec<String>,
     kind: DocumentKind,
     surface: ConfigSurface,
+    extra_writes: Vec<ExtraWrite>,
+    extra_removes: Vec<String>,
+}
+
+/// A whole file written beside the surface in the same transaction.
+struct ExtraWrite {
+    relative_path: String,
+    content: Vec<u8>,
+    kind: DocumentKind,
+    record_selector: Option<String>,
 }
 
 /// The selectors an env-key render writes a model to: the `model` slot when
@@ -1808,12 +2147,14 @@ fn plan_change(
             .iter()
             .any(|s| s.eq_ignore_ascii_case(needle))
     };
-    let path = instance.config_root.as_path().join(&surface.id);
+    let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
     let current =
         load_surface_value(&path, surface.kind)?.unwrap_or(Value::Object(serde_json::Map::new()));
     let mut ops: Vec<EngineOperation> = Vec::new();
     let mut diff = EditLines::default();
     let mut warnings: Vec<String> = Vec::new();
+    let mut extra_writes: Vec<ExtraWrite> = Vec::new();
+    let mut extra_removes: Vec<String> = Vec::new();
 
     let record = |ops: &mut Vec<EngineOperation>,
                   diff: &mut EditLines,
@@ -1881,6 +2222,19 @@ fn plan_change(
                         &surface.id,
                         &mut diff,
                     )?);
+                    for file in &render.extra_files {
+                        diff.lines.push(catalog_written_line(
+                            &file.relative_path,
+                            provider.id.as_str(),
+                            codex_catalog_model_count(provider),
+                        ));
+                        extra_writes.push(ExtraWrite {
+                            relative_path: file.relative_path.clone(),
+                            content: file.content.clone(),
+                            kind: file.kind,
+                            record_selector: Some("model_catalog_json".to_owned()),
+                        });
+                    }
                     warnings.extend(render.warnings);
                 }
                 RenderOutcome::Unsupported(reason) => {
@@ -1962,56 +2316,127 @@ fn plan_change(
                 operation: "sync_model_list".to_owned(),
                 reason: reason.to_owned(),
             };
-            if strategy != RenderStrategy::ProviderMap {
-                return Err(refused(
-                    "a model list goes under `provider.<id>.models`; \
-                     the harness reads another provider shape",
-                ));
-            }
-            if let Some(reason) = entry_id_flaw(provider.id.as_str()) {
-                return Err(CoreError::Validation {
-                    field: "provider".to_owned(),
-                    reason,
-                });
-            }
-            if !adapter.documents_provider_models() {
-                return Err(refused(
-                    "harness documents no `models` map under a provider entry",
-                ));
-            }
-            if surface.kind == DocumentKind::Toml {
-                return Err(refused(
-                    "the toml writer splits a key on dots, which a model id may hold; \
-                     the model list is written to json and yaml documents only",
-                ));
-            }
-            // A model's id is a key and its name a value in the file's text.
-            for model in provider
-                .model_list
-                .iter()
-                .filter(|model| model.status != crate::provider::ModelStatus::Retired)
+            let mut codex_synced = false;
+            if strategy == RenderStrategy::ModelProvidersTable
+                && adapter.provider_shape() == Some(ProviderShape::CodexModelProviders)
             {
-                if harness_substitution(&model.id) {
-                    return Err(refused(&substituted_part_reason(provider, "model id")));
+                if let Some(reason) = entry_id_flaw(provider.id.as_str()) {
+                    return Err(CoreError::Validation {
+                        field: "provider".to_owned(),
+                        reason,
+                    });
                 }
-                if model
-                    .display_name
-                    .as_deref()
-                    .is_some_and(harness_substitution)
-                {
-                    return Err(refused(&substituted_part_reason(
-                        provider,
-                        "model display name",
-                    )));
+                let entry_selector = format!("model_providers.{}", provider.id);
+                match value_at(&current, &entry_selector) {
+                    Some(Value::Object(_)) => {}
+                    Some(_) => return Err(not_an_object(&entry_selector, &surface.id)),
+                    None => {
+                        return Err(CoreError::Validation {
+                            field: "provider".to_owned(),
+                            reason: format!(
+                                "`{entry_selector}` is absent from `{}`; apply the provider first",
+                                surface.id
+                            ),
+                        });
+                    }
                 }
+                let mut build_warnings: Vec<String> = Vec::new();
+                let content = match codex_model_catalog(provider, &mut build_warnings) {
+                    Ok(Some(content)) => content,
+                    Ok(None) => {
+                        return Err(CoreError::Validation {
+                            field: "model_list".to_owned(),
+                            reason: format!(
+                                "provider `{}` lists no model that is not retired",
+                                provider.id
+                            ),
+                        });
+                    }
+                    Err(reason) => {
+                        return Err(CoreError::Validation {
+                            field: "model_list".to_owned(),
+                            reason,
+                        });
+                    }
+                };
+                warnings.extend(build_warnings);
+                let desired = Value::String(CODEX_MODEL_CATALOG_FILE.to_owned());
+                if value_at(&current, "model_catalog_json") != Some(&desired) {
+                    if !owned("model_catalog_json") {
+                        return Err(refused("harness owns no `model_catalog_json` selector"));
+                    }
+                    diff.changed(
+                        "model_catalog_json",
+                        value_at(&current, "model_catalog_json"),
+                        &desired,
+                    );
+                    ops.push(set_op("model_catalog_json", desired, owned_keys.clone()));
+                }
+                diff.lines.push(catalog_written_line(
+                    CODEX_MODEL_CATALOG_FILE,
+                    provider.id.as_str(),
+                    codex_catalog_model_count(provider),
+                ));
+                extra_writes.push(ExtraWrite {
+                    relative_path: CODEX_MODEL_CATALOG_FILE.to_owned(),
+                    content,
+                    kind: DocumentKind::Json,
+                    record_selector: Some("model_catalog_json".to_owned()),
+                });
+                codex_synced = true;
             }
-            ops.push(plan_model_list(
-                provider,
-                &surface,
-                &current,
-                &owned_keys,
-                &mut diff,
-            )?);
+            if !codex_synced {
+                if strategy != RenderStrategy::ProviderMap {
+                    return Err(refused(
+                        "a model list goes under `provider.<id>.models`; \
+                     the harness reads another provider shape",
+                    ));
+                }
+                if let Some(reason) = entry_id_flaw(provider.id.as_str()) {
+                    return Err(CoreError::Validation {
+                        field: "provider".to_owned(),
+                        reason,
+                    });
+                }
+                if !adapter.documents_provider_models() {
+                    return Err(refused(
+                        "harness documents no `models` map under a provider entry",
+                    ));
+                }
+                if surface.kind == DocumentKind::Toml {
+                    return Err(refused(
+                        "the toml writer splits a key on dots, which a model id may hold; \
+                     the model list is written to json and yaml documents only",
+                    ));
+                }
+                // A model's id is a key and its name a value in the file's text.
+                for model in provider
+                    .model_list
+                    .iter()
+                    .filter(|model| model.status != crate::provider::ModelStatus::Retired)
+                {
+                    if harness_substitution(&model.id) {
+                        return Err(refused(&substituted_part_reason(provider, "model id")));
+                    }
+                    if model
+                        .display_name
+                        .as_deref()
+                        .is_some_and(harness_substitution)
+                    {
+                        return Err(refused(&substituted_part_reason(
+                            provider,
+                            "model display name",
+                        )));
+                    }
+                }
+                ops.push(plan_model_list(
+                    provider,
+                    &surface,
+                    &current,
+                    &owned_keys,
+                    &mut diff,
+                )?);
+            }
         }
         ProviderChange::RemoveProvider {
             provider_id,
@@ -2082,7 +2507,7 @@ fn plan_change(
                 // only where the write record names the removed provider as their writer.
                 let (record, _) = crate::provider_writes::load(instance)?;
                 let mut take = |selector: &str| {
-                    let Some(value @ Value::String(_)) = value_at(&current, selector) else {
+                    let Some(value) = value_at(&current, selector) else {
                         return;
                     };
                     let by_removed = record.writes.iter().any(|write| {
@@ -2112,6 +2537,16 @@ fn plan_change(
                 }
                 for selector in env_model_slots(adapter, owned("model")) {
                     take(selector);
+                }
+                if ops.is_empty() {
+                    return Err(CoreError::UnsupportedOperation {
+                        harness: adapter.id().to_string(),
+                        operation: "remove_provider".to_owned(),
+                        reason: format!(
+                            "provider `{provider_id}` wrote nothing recorded on `{}` that is still there to remove",
+                            surface.id
+                        ),
+                    });
                 }
             } else if strategy == RenderStrategy::ClineOpenAiCompatible {
                 remove_cline_provider(&current, &surface.id, &owned_keys, &mut ops, &mut diff)?;
@@ -2224,6 +2659,97 @@ fn plan_change(
                         ),
                     });
                 }
+                if strategy == RenderStrategy::ModelProvidersTable
+                    && adapter.provider_shape() == Some(ProviderShape::CodexModelProviders)
+                {
+                    let selected_removed = value_at(&current, "model_provider")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| value == provider_id.as_str());
+                    let pointer = value_at(&current, "model_catalog_json");
+                    let pointer_ours =
+                        pointer_names_catalog(pointer, instance.config_root.as_path());
+                    let (record, _) = crate::provider_writes::load(instance)?;
+                    let pointer_write = record.writes.iter().find(|write| {
+                        write.surface == surface.id && write.selector == "model_catalog_json"
+                    });
+                    let by_removed = pointer_write.is_some_and(|write| {
+                        write.provider.eq_ignore_ascii_case(provider_id.as_str())
+                    });
+                    let file_fact = pointer_write.and_then(|write| write.file.clone());
+                    let mut drop_catalog = false;
+                    if selected_removed {
+                        if let Some(next) = reassign_to {
+                            let mut build_warnings: Vec<String> = Vec::new();
+                            match codex_model_catalog(next, &mut build_warnings) {
+                                Ok(Some(content)) => {
+                                    warnings.extend(build_warnings);
+                                    let desired =
+                                        Value::String(CODEX_MODEL_CATALOG_FILE.to_owned());
+                                    if pointer != Some(&desired) && owned("model_catalog_json") {
+                                        diff.changed("model_catalog_json", pointer, &desired);
+                                        ops.push(set_op(
+                                            "model_catalog_json",
+                                            desired,
+                                            owned_keys.clone(),
+                                        ));
+                                    }
+                                    diff.lines.push(catalog_written_line(
+                                        CODEX_MODEL_CATALOG_FILE,
+                                        next.id.as_str(),
+                                        codex_catalog_model_count(next),
+                                    ));
+                                    extra_writes.push(ExtraWrite {
+                                        relative_path: CODEX_MODEL_CATALOG_FILE.to_owned(),
+                                        content,
+                                        kind: DocumentKind::Json,
+                                        record_selector: Some("model_catalog_json".to_owned()),
+                                    });
+                                }
+                                Ok(None) => {
+                                    warnings.extend(build_warnings);
+                                    warnings.push(format!(
+                                        "provider `{}` lists no model; no catalog written",
+                                        next.id
+                                    ));
+                                    drop_catalog = true;
+                                }
+                                Err(reason) => {
+                                    return Err(CoreError::Validation {
+                                        field: "reassign_to".to_owned(),
+                                        reason,
+                                    });
+                                }
+                            }
+                        }
+                    } else if by_removed && pointer_ours {
+                        drop_catalog = true;
+                    }
+                    if drop_catalog
+                        && pointer_ours
+                        && pointer_write.is_some()
+                        && owned("model_catalog_json")
+                    {
+                        diff.removed("model_catalog_json", pointer);
+                        ops.push(remove_op("model_catalog_json", owned_keys.clone()));
+                        if let Some(fact) =
+                            file_fact.filter(|fact| fact.path == CODEX_MODEL_CATALOG_FILE)
+                        {
+                            match catalog_file_digest(instance.config_root.as_path()) {
+                                Some(digest) if digest == fact.digest => {
+                                    diff.lines.push(format!(
+                                        "{CODEX_MODEL_CATALOG_FILE}: (removed)"
+                                    ));
+                                    extra_removes
+                                        .push(CODEX_MODEL_CATALOG_FILE.to_owned());
+                                }
+                                Some(_) => warnings.push(format!(
+                                    "`{CODEX_MODEL_CATALOG_FILE}`: changed since superai wrote it; left as it is"
+                                )),
+                                None => {}
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2242,6 +2768,8 @@ fn plan_change(
         warnings,
         kind: surface.kind,
         surface,
+        extra_writes,
+        extra_removes,
     })
 }
 
@@ -2409,11 +2937,17 @@ fn merged_items(
             effective.shift_remove("reasoning_effort");
         }
         let mut merged = existing_obj.cloned().unwrap_or_default();
-        merged.extend(
-            effective
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+        // Nested objects merge key by key, so unmodelled subkeys stay.
+        for (key, value) in &effective {
+            match (merged.get_mut(key), value) {
+                (Some(Value::Object(existing_leaf)), Value::Object(written_leaf)) => {
+                    existing_leaf.extend(written_leaf.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                _ => {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+        }
         diff.upserted(target, &effective, identity_key, existing_obj);
         if !arrays.iter().any(|(seen, _)| *seen == target) {
             arrays.push((target, identity_key));
@@ -2499,6 +3033,48 @@ fn model_modalities(
     ]
 }
 
+/// Declared words merged with the base entry's, diffed per leaf.
+fn planned_modalities(
+    diff: &mut EditLines,
+    model_path: &str,
+    base: Option<&Value>,
+    modalities: [(&'static str, Option<&[Modality]>); 2],
+) -> Vec<(&'static str, Option<Vec<String>>)> {
+    let base_modalities = base.and_then(|base| base.get("modalities"));
+    let mut planned = Vec::new();
+    for (leaf, list) in modalities {
+        match list {
+            Some(declared) => {
+                let existing = base_modalities.and_then(|declared| declared.get(leaf));
+                let words = merged_words(declared, existing);
+                diff.changed_words(&format!("{model_path}.modalities.{leaf}"), existing, &words);
+                planned.push((leaf, Some(words)));
+            }
+            None => planned.push((leaf, None)),
+        }
+    }
+    planned
+}
+
+/// Declared words first, then the user's existing string words, each once.
+fn merged_words(declared: &[Modality], existing: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for modality in declared {
+        let word = modality.to_string();
+        if !out.contains(&word) {
+            out.push(word);
+        }
+    }
+    if let Some(Value::Array(words)) = existing {
+        for word in words.iter().filter_map(Value::as_str) {
+            if !out.iter().any(|seen| seen == word) {
+                out.push(word.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// The object the entry has under `key`, or an empty one to fill.
 fn leaf_object(
     current: Option<&Value>,
@@ -2519,7 +3095,7 @@ fn model_entry(
     path: &str,
     name: Value,
     limits: [(&'static str, Option<u64>); 2],
-    modalities: [(&'static str, Option<&[Modality]>); 2],
+    modalities: &[(&'static str, Option<Vec<String>>)],
     current: Option<&Value>,
     surface_id: &str,
 ) -> Result<serde_json::Map<String, Value>> {
@@ -2540,13 +3116,13 @@ fn model_entry(
     }
     if modalities.iter().any(|(_, list)| list.is_some()) {
         let mut declared = leaf_object(current, path, "modalities", surface_id)?;
-        for (leaf, list) in modalities {
-            if let Some(list) = list {
-                let words = list
+        for (leaf, words) in modalities {
+            if let Some(words) = words {
+                let words = words
                     .iter()
-                    .map(|modality| Value::String(modality.to_string()))
+                    .map(|word| Value::String(word.clone()))
                     .collect();
-                declared.insert(leaf.to_owned(), Value::Array(words));
+                declared.insert(leaf.to_string(), Value::Array(words));
             }
         }
         entry.insert("modalities".to_owned(), Value::Object(declared));
@@ -2607,23 +3183,14 @@ fn plan_model_list(
                 );
             }
         }
-        let base_modalities = base.and_then(|base| base.get("modalities"));
-        for (leaf, list) in modalities {
-            if let Some(list) = list {
-                diff.changed_words(
-                    &format!("{model_path}.modalities.{leaf}"),
-                    base_modalities.and_then(|declared| declared.get(leaf)),
-                    list,
-                );
-            }
-        }
+        let merged_modalities = planned_modalities(&mut *diff, &model_path, base, modalities);
         merged.insert(
             model.id.clone(),
             Value::Object(model_entry(
                 &model_path,
                 name,
                 limits,
-                modalities,
+                &merged_modalities,
                 base,
                 &surface.id,
             )?),
@@ -2670,18 +3237,26 @@ pub fn preview_provider_change(
     let surface_id = target_surface(&surfaces, adapter).map(|(s, _)| s.id);
     match surface_id {
         Ok(surface_id) => {
-            let path = instance.config_root.as_path().join(&surface_id);
+            let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface_id);
             match plan_change(instance, adapter, change, &surfaces) {
-                Ok(plan) => ProviderChangePreview {
-                    surface_id,
-                    path,
-                    edits: plan.diff.lines,
-                    redacted_fields: plan.diff.redacted,
-                    warnings: plan.warnings,
-                    supported: true,
-                    unsupported_reason: None,
-                    backups: Vec::new(),
-                },
+                Ok(plan) => {
+                    let extra_files = joined_extra_paths(
+                        instance.config_root.as_path(),
+                        &plan.extra_writes,
+                        &plan.extra_removes,
+                    );
+                    ProviderChangePreview {
+                        surface_id,
+                        path,
+                        edits: plan.diff.lines,
+                        redacted_fields: plan.diff.redacted,
+                        warnings: plan.warnings,
+                        supported: true,
+                        unsupported_reason: None,
+                        backups: Vec::new(),
+                        extra_files,
+                    }
+                }
                 Err(CoreError::UnsupportedOperation { reason, .. }) => ProviderChangePreview {
                     surface_id,
                     path,
@@ -2691,6 +3266,7 @@ pub fn preview_provider_change(
                     supported: false,
                     unsupported_reason: Some(reason),
                     backups: Vec::new(),
+                    extra_files: Vec::new(),
                 },
                 Err(other) => ProviderChangePreview {
                     surface_id,
@@ -2701,6 +3277,7 @@ pub fn preview_provider_change(
                     supported: true,
                     unsupported_reason: None,
                     backups: Vec::new(),
+                    extra_files: Vec::new(),
                 },
             }
         }
@@ -2713,6 +3290,7 @@ pub fn preview_provider_change(
             supported: false,
             unsupported_reason: Some(reason),
             backups: Vec::new(),
+            extra_files: Vec::new(),
         },
         Err(other) => ProviderChangePreview {
             surface_id: "(none)".to_owned(),
@@ -2723,6 +3301,7 @@ pub fn preview_provider_change(
             supported: false,
             unsupported_reason: None,
             backups: Vec::new(),
+            extra_files: Vec::new(),
         },
     }
 }
@@ -3105,8 +3684,9 @@ fn render_surface_bytes(
 /// be taken back whole.
 struct Written {
     transaction: Transaction,
-    /// Digest of the bytes as written, to tell a later edit apart.
-    digest: Option<String>,
+    /// Digest expected at each written path (`None` means absent), so a
+    /// later edit of any step stops the rollback.
+    digests: Vec<(PathBuf, Option<String>)>,
 }
 
 enum TakenBack {
@@ -3128,15 +3708,14 @@ impl Written {
     }
 
     fn take_back(&mut self) -> TakenBack {
-        let Some(step) = self.transaction.steps.first() else {
-            return TakenBack::All;
-        };
-        let path = step.primary_path();
-        let live = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| superai_config::snapshot::snapshot_with_bytes(path, &bytes).digest);
-        if live != self.digest {
-            return TakenBack::ChangedSince;
+        for (path, expected) in &self.digests {
+            let live = std::fs::read(path)
+                .ok()
+                .map(|bytes| superai_config::snapshot::snapshot_with_bytes(path, &bytes).digest);
+            let live = live.flatten();
+            if live.as_ref() != expected.as_ref() {
+                return TakenBack::ChangedSince;
+            }
         }
         match self.transaction.rollback() {
             Ok(rollback) if rollback.verification_ok => TakenBack::All,
@@ -3178,15 +3757,14 @@ impl Written {
     }
 }
 
-/// One `Write` of `content` to `path` through a transaction, so prepare
-/// backs the file up before anything lands.
-fn write_surface(
+/// All `actions` in one transaction, so prepare backs every file up before
+/// anything lands and a failure rolls the whole change back.
+fn write_transaction(
     prefix: &str,
     instance: &Instance,
-    path: PathBuf,
-    content: &[u8],
-    kind: DocumentKind,
+    actions: Vec<FileAction>,
     options: &ProviderChangeOptions,
+    error_path: PathBuf,
 ) -> Result<Written> {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3199,31 +3777,33 @@ fn write_surface(
             reason: format!("op id invalid: {e}"),
         }
     })?;
-    let mut transaction = Transaction::new(
-        tx_op_id,
-        vec![FileAction::Write {
-            path: path.clone(),
-            content: content.to_vec(),
-            kind: engine_kind_for(kind),
-        }],
-    );
+    let mut transaction = Transaction::new(tx_op_id, actions);
     if let Some(journal_root) = options.journal_root.as_ref() {
         transaction = transaction.with_journal(journal_root.clone());
     }
     let outcome = transaction.execute().map_err(CoreError::Config)?;
     if !outcome.success {
         return Err(CoreError::Commit {
-            path,
+            path: error_path,
             reason: "provider change transaction failed; old content retained".to_owned(),
         });
     }
-    let digest = superai_config::snapshot::snapshot_with_bytes(&path, content).digest;
+    let digests = transaction
+        .steps
+        .iter()
+        .map(|step| match step {
+            FileAction::Write { path, content, .. } => (
+                path.clone(),
+                superai_config::snapshot::snapshot_with_bytes(path, content).digest,
+            ),
+            _ => (step.primary_path().to_path_buf(), None),
+        })
+        .collect();
     Ok(Written {
         transaction,
-        digest,
+        digests,
     })
 }
-
 /// The backups a commit took, as the operation result reports them.
 fn backup_records(backups: &[BackupEntry]) -> Result<Vec<crate::operation::BackupRecord>> {
     backups
@@ -3253,6 +3833,42 @@ fn recorded_provider<'a>(change: &ProviderChange<'a>) -> Option<&'a ProviderId> 
     }
 }
 
+/// The file facts a commit records for its extra writes: each write's
+/// selector, path, digest as written, and the backup taken before it.
+fn written_file_facts(
+    config_root: &std::path::Path,
+    backups: &[BackupEntry],
+    extra_writes: &[ExtraWrite],
+) -> Vec<(String, WrittenFile)> {
+    let mut facts: Vec<(String, WrittenFile)> = Vec::new();
+    for write in extra_writes {
+        let Some(selector) = write.record_selector.clone() else {
+            continue;
+        };
+        let file_path = crate::paths::join_surface_path(config_root, &write.relative_path);
+        let Some(digest) =
+            superai_config::snapshot::snapshot_with_bytes(&file_path, &write.content).digest
+        else {
+            continue;
+        };
+        let file_backup = backups
+            .iter()
+            .find(|entry| entry.original_path == file_path)
+            .map(|entry| ProviderWriteBackup {
+                id: entry.id.as_str().to_owned(),
+                digest: entry.digest.clone(),
+            });
+        facts.push((
+            selector,
+            WrittenFile {
+                path: write.relative_path.clone(),
+                digest,
+                backup: file_backup,
+            },
+        ));
+    }
+    facts
+}
 /// Commit a lifecycle change (PRV-08) through a backup and an atomic Transaction,
 /// recording what it replaced; JSONC with comments refuses the lossy write.
 pub fn commit_provider_change(
@@ -3267,23 +3883,48 @@ pub fn commit_provider_change(
         mut warnings,
         kind,
         surface,
+        extra_writes,
+        extra_removes,
     } = plan_change(instance, adapter, change, &adapter.config_surfaces())?;
-    if ops.is_empty() {
+    if ops.is_empty() && extra_writes.is_empty() && extra_removes.is_empty() {
         return Err(CoreError::Validation {
             field: "provider_change".to_owned(),
             reason: "change produced no operations".to_owned(),
         });
     }
-    let path = instance.config_root.as_path().join(&surface.id);
-    let new_bytes = render_surface_bytes(&path, kind, &ops, adapter.id().as_str())?;
-    let mut written = write_surface(
-        "provider-change",
-        instance,
-        path.clone(),
-        &new_bytes,
-        kind,
-        options,
-    )?;
+    let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
+    let mut actions: Vec<FileAction> = Vec::new();
+    if !ops.is_empty() {
+        let new_bytes = render_surface_bytes(&path, kind, &ops, adapter.id().as_str())?;
+        actions.push(FileAction::Write {
+            path: path.clone(),
+            content: new_bytes,
+            kind: engine_kind_for(kind),
+        });
+    }
+    for write in &extra_writes {
+        actions.push(FileAction::Write {
+            path: crate::paths::join_surface_path(
+                instance.config_root.as_path(),
+                &write.relative_path,
+            ),
+            content: write.content.clone(),
+            kind: engine_kind_for(write.kind),
+        });
+    }
+    for remove in &extra_removes {
+        actions.push(FileAction::RemoveFile {
+            path: crate::paths::join_surface_path(instance.config_root.as_path(), remove),
+        });
+    }
+    let extra_paths = joined_extra_paths(
+        instance.config_root.as_path(),
+        &extra_writes,
+        &extra_removes,
+    );
+    let catalog_removed = !extra_removes.is_empty();
+    let mut written =
+        write_transaction("provider-change", instance, actions, options, path.clone())?;
     // The record is a second file, outside the transaction: when it cannot be
     // written the write goes back where the file still holds it; the error says which stands.
     let removed = match change {
@@ -3297,10 +3938,32 @@ pub fn commit_provider_change(
         .backups()
         .iter()
         .find(|entry| entry.original_path == path);
+    let file_facts = written_file_facts(
+        instance.config_root.as_path(),
+        written.backups(),
+        &extra_writes,
+    );
+    let surface_id = surface.id.clone();
+    let gone = |write: &ProviderWrite| {
+        removed.is_some_and(|removed| write.provider.eq_ignore_ascii_case(removed.as_str()))
+            || (catalog_removed
+                && write.surface == surface_id
+                && write.selector == "model_catalog_json")
+    };
     let recorded = writer.map(|writer| {
-        crate::provider_writes::record(instance, writer, &surface.id, backup, &ops, |write| {
-            removed.is_some_and(|removed| write.provider.eq_ignore_ascii_case(removed.as_str()))
-        })
+        if file_facts.is_empty() {
+            crate::provider_writes::record(instance, writer, &surface.id, backup, &ops, gone)
+        } else {
+            crate::provider_writes::record_with_files(
+                instance,
+                writer,
+                &surface.id,
+                backup,
+                &ops,
+                gone,
+                &file_facts,
+            )
+        }
     });
     if let Some(Err(error)) = recorded {
         let what = match removed {
@@ -3315,9 +3978,9 @@ pub fn commit_provider_change(
         path,
         warnings,
         backups: backup_records(written.backups())?,
+        extra_paths,
     })
 }
-
 /// A recorded backup: the file as it was before the write, or why it cannot
 /// be read. The document lives only until the transaction lands.
 enum BackedUp {
@@ -3359,6 +4022,26 @@ fn read_backup(
     }
 }
 
+/// The bytes a recorded backup holds, digest-checked, or why not.
+fn read_backup_bytes(
+    path: &std::path::Path,
+    recorded: &ProviderWriteBackup,
+) -> std::result::Result<(BackupEntry, Vec<u8>), String> {
+    let id = superai_config::backup::BackupId::new(recorded.id.as_str());
+    let entry = match superai_config::backup::find_backup_by_id(path, &id) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return Err("is gone".to_owned()),
+        Err(_) => return Err("cannot be listed".to_owned()),
+    };
+    let Ok(bytes) = std::fs::read(&entry.backup_path) else {
+        return Err("cannot be read".to_owned());
+    };
+    let held = superai_config::snapshot::snapshot_with_bytes(&entry.backup_path, &bytes).digest;
+    if held.as_deref() != Some(recorded.digest.as_str()) {
+        return Err("no longer holds the bytes it was taken from".to_owned());
+    }
+    Ok((entry, bytes))
+}
 /// The proper dotted prefixes of `selector`, shortest first.
 fn ancestors(selector: &str) -> impl Iterator<Item = &str> {
     selector
@@ -3520,8 +4203,61 @@ struct UnwirePlan {
     path: PathBuf,
     backups: Vec<crate::operation::BackupPlan>,
     restored: Vec<ProviderWrite>,
+    extra_writes: Vec<ExtraWrite>,
+    extra_removes: Vec<String>,
 }
 
+/// What unwiring does with a recorded catalog file.
+enum CatalogUnwire {
+    Remove,
+    Restore(Vec<u8>),
+    Warn(String),
+    Nothing,
+}
+
+/// The unwire action for a recorded catalog file: restore or remove it
+/// only while the pointer names it and the bytes are as superai left them.
+fn catalog_unwire_action(
+    selector: &str,
+    fact: &WrittenFile,
+    pointer_ours: bool,
+    config_root: &std::path::Path,
+) -> CatalogUnwire {
+    if fact.path != CODEX_MODEL_CATALOG_FILE {
+        return CatalogUnwire::Warn(format!(
+            "`{selector}`: recorded file `{}` is not the codex catalog; left as it is",
+            fact.path
+        ));
+    }
+    if !pointer_ours {
+        return CatalogUnwire::Warn(format!(
+            "`{CODEX_MODEL_CATALOG_FILE}`: the pointer does not name it; left as it is"
+        ));
+    }
+    let catalog_path = config_root.join(CODEX_MODEL_CATALOG_FILE);
+    let on_disk = catalog_file_digest(config_root);
+    let unchanged = on_disk.as_deref() == Some(fact.digest.as_str());
+    let missing = on_disk.is_none() && !catalog_path.exists();
+    if unchanged || (missing && fact.backup.is_some()) {
+        return match &fact.backup {
+            Some(file_backup) => match read_backup_bytes(&catalog_path, file_backup) {
+                Ok((_, bytes)) => CatalogUnwire::Restore(bytes),
+                Err(reason) => CatalogUnwire::Warn(format!(
+                    "`{CODEX_MODEL_CATALOG_FILE}`: backup `{}` {reason}; left as it is",
+                    file_backup.id
+                )),
+            },
+            None if unchanged => CatalogUnwire::Remove,
+            None => CatalogUnwire::Nothing,
+        };
+    }
+    if on_disk.is_some() {
+        return CatalogUnwire::Warn(format!(
+            "`{CODEX_MODEL_CATALOG_FILE}`: changed since superai wrote it; left as it is"
+        ));
+    }
+    CatalogUnwire::Nothing
+}
 /// Plan the unwire of `provider`: each recorded selector goes back to what its backup
 /// holds, read now. A write with no usable backup or nowhere to go is reported, stays recorded.
 #[expect(clippy::too_many_lines, reason = "one pass over the recorded writes")]
@@ -3567,7 +4303,7 @@ fn plan_unwire(
                 first.surface
             ),
         })?;
-    let path = instance.config_root.as_path().join(&surface.id);
+    let path = crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id);
     let current =
         load_surface_value(&path, surface.kind)?.unwrap_or(Value::Object(serde_json::Map::new()));
     let mut restore = Restore {
@@ -3582,6 +4318,12 @@ fn plan_unwire(
     let mut restored: Vec<ProviderWrite> = Vec::new();
     let mut sources: HashMap<ProviderWriteBackup, BackedUp> = HashMap::new();
     let mut emptied: Vec<String> = Vec::new();
+    let mut extra_writes: Vec<ExtraWrite> = Vec::new();
+    let mut extra_removes: Vec<String> = Vec::new();
+    let pointer_ours = pointer_names_catalog(
+        value_at(&restore.working, "model_catalog_json"),
+        instance.config_root.as_path(),
+    );
 
     for write in writes {
         let selector = write.selector.as_str();
@@ -3633,6 +4375,36 @@ fn plan_unwire(
             continue;
         }
         restored.push(write.clone());
+        if let Some(fact) = &write.file {
+            match catalog_unwire_action(
+                selector,
+                fact,
+                pointer_ours,
+                instance.config_root.as_path(),
+            ) {
+                CatalogUnwire::Remove => {
+                    restore
+                        .diff
+                        .lines
+                        .push(format!("{CODEX_MODEL_CATALOG_FILE}: (removed)"));
+                    extra_removes.push(CODEX_MODEL_CATALOG_FILE.to_owned());
+                }
+                CatalogUnwire::Restore(bytes) => {
+                    restore
+                        .diff
+                        .lines
+                        .push(format!("{CODEX_MODEL_CATALOG_FILE}: (put back)"));
+                    extra_writes.push(ExtraWrite {
+                        relative_path: CODEX_MODEL_CATALOG_FILE.to_owned(),
+                        content: bytes,
+                        kind: DocumentKind::Json,
+                        record_selector: Some("model_catalog_json".to_owned()),
+                    });
+                }
+                CatalogUnwire::Warn(warning) => warnings.push(warning),
+                CatalogUnwire::Nothing => {}
+            }
+        }
         emptied.extend(
             ancestors(selector)
                 .filter(|ancestor| value_at(before, ancestor).is_none())
@@ -3661,6 +4433,8 @@ fn plan_unwire(
         apply_ops_to_toml(&mut doc, &restore.ops)?;
     }
     Ok(UnwirePlan {
+        extra_writes,
+        extra_removes,
         ops: restore.ops,
         diff: restore.diff,
         warnings,
@@ -3698,7 +4472,7 @@ pub(crate) fn preview_unwire_provider(
     provider_id: &ProviderId,
 ) -> ProviderChangePreview {
     let planned = plan_unwire(instance, adapter, provider_id).and_then(|plan| {
-        if plan.ops.is_empty() {
+        if plan.ops.is_empty() && plan.extra_writes.is_empty() && plan.extra_removes.is_empty() {
             Err(CoreError::Validation {
                 field: "unwire_provider".to_owned(),
                 reason: nothing_to_put_back(&plan, provider_id),
@@ -3708,16 +4482,24 @@ pub(crate) fn preview_unwire_provider(
         }
     });
     match planned {
-        Ok(plan) => ProviderChangePreview {
-            surface_id: plan.surface_id,
-            path: plan.path,
-            edits: plan.diff.lines,
-            redacted_fields: plan.diff.redacted,
-            warnings: plan.warnings,
-            supported: true,
-            unsupported_reason: None,
-            backups: plan.backups,
-        },
+        Ok(plan) => {
+            let extra_files = joined_extra_paths(
+                instance.config_root.as_path(),
+                &plan.extra_writes,
+                &plan.extra_removes,
+            );
+            ProviderChangePreview {
+                surface_id: plan.surface_id,
+                path: plan.path,
+                edits: plan.diff.lines,
+                redacted_fields: plan.diff.redacted,
+                warnings: plan.warnings,
+                supported: true,
+                unsupported_reason: None,
+                backups: plan.backups,
+                extra_files,
+            }
+        }
         Err(error) => ProviderChangePreview {
             surface_id: "(none)".to_owned(),
             path: PathBuf::new(),
@@ -3727,6 +4509,7 @@ pub(crate) fn preview_unwire_provider(
             supported: false,
             unsupported_reason: Some(stated(error)),
             backups: Vec::new(),
+            extra_files: Vec::new(),
         },
     }
 }
@@ -3740,20 +4523,48 @@ pub(crate) fn commit_unwire_provider(
     options: &ProviderChangeOptions,
 ) -> Result<ProviderChangeOutcome> {
     let plan = plan_unwire(instance, adapter, provider_id)?;
-    if plan.ops.is_empty() {
+    if plan.ops.is_empty() && plan.extra_writes.is_empty() && plan.extra_removes.is_empty() {
         return Err(CoreError::Validation {
             field: "unwire_provider".to_owned(),
             reason: nothing_to_put_back(&plan, provider_id),
         });
     }
-    let new_bytes = render_surface_bytes(&plan.path, plan.kind, &plan.ops, adapter.id().as_str())?;
-    let mut written = write_surface(
+    let extra_paths = joined_extra_paths(
+        instance.config_root.as_path(),
+        &plan.extra_writes,
+        &plan.extra_removes,
+    );
+    let mut actions: Vec<FileAction> = Vec::new();
+    if !plan.ops.is_empty() {
+        let new_bytes =
+            render_surface_bytes(&plan.path, plan.kind, &plan.ops, adapter.id().as_str())?;
+        actions.push(FileAction::Write {
+            path: plan.path.clone(),
+            content: new_bytes,
+            kind: engine_kind_for(plan.kind),
+        });
+    }
+    for write in &plan.extra_writes {
+        actions.push(FileAction::Write {
+            path: crate::paths::join_surface_path(
+                instance.config_root.as_path(),
+                &write.relative_path,
+            ),
+            content: write.content.clone(),
+            kind: engine_kind_for(write.kind),
+        });
+    }
+    for remove in &plan.extra_removes {
+        actions.push(FileAction::RemoveFile {
+            path: crate::paths::join_surface_path(instance.config_root.as_path(), remove),
+        });
+    }
+    let mut written = write_transaction(
         "provider-unwire",
         instance,
-        plan.path.clone(),
-        &new_bytes,
-        plan.kind,
+        actions,
         options,
+        plan.path.clone(),
     )?;
     let forgot = crate::provider_writes::forget(instance, |write| plan.restored.contains(write));
     if let Err(error) = forgot {
@@ -3770,9 +4581,9 @@ pub(crate) fn commit_unwire_provider(
         path: plan.path,
         warnings,
         backups: backup_records(written.backups())?,
+        extra_paths,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3880,6 +4691,10 @@ mod tests {
             codex_sels
                 .iter()
                 .any(|s| s == "model_providers.universal-prov")
+        );
+        assert!(
+            codex_sels.iter().any(|s| s == "model_catalog_json"),
+            "codex gains the catalog pointer: {codex_sels:?}"
         );
         let (kimi_surface, kimi_sels) = &shapes[2];
         assert_eq!(kimi_surface, "config.toml");
@@ -4568,7 +5383,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(inst.config_root.as_path().join("config.toml")).unwrap(),
-            "model_provider = \"pin-prov\"\nmodel = \"model-a\"\n\n[model_providers]\n\n[model_providers.pin-prov]\nname = \"Universal\"\nbase_url = \"https://api.example.com/v1\"\nenv_key = \"UNIVERSAL_API_KEY\"\nwire_api = \"chat\"\n"
+            "model_catalog_json = \"superai-models.json\"\nmodel_provider = \"pin-prov\"\nmodel = \"model-a\"\n\n[model_providers]\n\n[model_providers.pin-prov]\nname = \"Universal\"\nbase_url = \"https://api.example.com/v1\"\nenv_key = \"UNIVERSAL_API_KEY\"\nwire_api = \"chat\"\n"
         );
         drop(std::fs::remove_dir_all(&dir));
     }
@@ -4635,7 +5450,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
-            "# top comment\nzebra = 1\nforeign = true\nmodel_provider = \"rw-prov\"\nmodel = \"model-a\"\n\n[alpha]\nid = 2\n\n[model_providers]\n\n[model_providers.rw-prov]\nname = \"Universal\"\nbase_url = \"https://api.example.com/v1\"\nenv_key = \"UNIVERSAL_API_KEY\"\nwire_api = \"chat\"\n",
+            "# top comment\nzebra = 1\nforeign = true\nmodel_catalog_json = \"superai-models.json\"\nmodel_provider = \"rw-prov\"\nmodel = \"model-a\"\n\n[alpha]\nid = 2\n\n[model_providers]\n\n[model_providers.rw-prov]\nname = \"Universal\"\nbase_url = \"https://api.example.com/v1\"\nenv_key = \"UNIVERSAL_API_KEY\"\nwire_api = \"chat\"\n",
             "toml decor, foreign scalars, and foreign tables survive the rewrite verbatim"
         );
         drop(std::fs::remove_dir_all(&dir));
@@ -4708,7 +5523,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
-            "msg = \"she said \\\"hi\\\" \\\\ \u{e9}nd\"\ndone = true\nmodel_provider = \"esc-prov\"\nmodel = \"model-a\"\n\n[model_providers]\n\n[model_providers.esc-prov]\nname = \"Universal\"\nbase_url = \"https://api.example.com/v1\"\nenv_key = \"UNIVERSAL_API_KEY\"\nwire_api = \"chat\"\n",
+            "msg = \"she said \\\"hi\\\" \\\\ \u{e9}nd\"\ndone = true\nmodel_catalog_json = \"superai-models.json\"\nmodel_provider = \"esc-prov\"\nmodel = \"model-a\"\n\n[model_providers]\n\n[model_providers.esc-prov]\nname = \"Universal\"\nbase_url = \"https://api.example.com/v1\"\nenv_key = \"UNIVERSAL_API_KEY\"\nwire_api = \"chat\"\n",
             "toml basic-string escapes survive verbatim"
         );
 
@@ -5943,6 +6758,7 @@ http_headers = { "X-Trace" = "on" }
             first,
             r#"# top comment
 model = "model-a"
+model_catalog_json = "superai-models.json"
 model_provider = "glm"
 
 [model_providers.glm]
@@ -5991,7 +6807,7 @@ wire_api = "chat"
         let config = instance.config_root.as_path().join("config.toml");
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
-            "model_provider = \"hdr-prov\"\nmodel = \"model-a\"\n\n[model_providers]\n\n[model_providers.hdr-prov]\nname = \"Universal\"\nbase_url = \"https://api.example.com/v1\"\nenv_key = \"UNIVERSAL_API_KEY\"\nwire_api = \"chat\"\n\n[model_providers.hdr-prov.http_headers]\nHTTP-Referer = \"https://yourapp.example\"\nX-Title = \"Codex\"\n"
+            "model_catalog_json = \"superai-models.json\"\nmodel_provider = \"hdr-prov\"\nmodel = \"model-a\"\n\n[model_providers]\n\n[model_providers.hdr-prov]\nname = \"Universal\"\nbase_url = \"https://api.example.com/v1\"\nenv_key = \"UNIVERSAL_API_KEY\"\nwire_api = \"chat\"\n\n[model_providers.hdr-prov.http_headers]\nHTTP-Referer = \"https://yourapp.example\"\nX-Title = \"Codex\"\n"
         );
         let after = load_surface_value(&config, DocumentKind::Toml)
             .unwrap()
@@ -6019,6 +6835,28 @@ wire_api = "chat"
             outcome.applied
         );
 
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        assert_eq!(outcome.extra_paths, vec![catalog_path.clone()]);
+        let catalog: Value =
+            serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+        assert_eq!(catalog["models"][0]["slug"], "model-a");
+        assert_eq!(catalog["models"][0]["display_name"], "model-a");
+        assert_eq!(
+            catalog["models"][0]["input_modalities"],
+            serde_json::json!(["text"])
+        );
+        assert!(catalog["models"][0].get("context_window").is_none());
+        assert_eq!(
+            catalog["models"][0]["base_instructions"]
+                .as_str()
+                .unwrap()
+                .len(),
+            CODEX_BASE_INSTRUCTIONS.len()
+        );
+
         let plain = universal_provider("plain-prov");
         let instance = instance_in(&dir, "codex-cli", "plain");
         let RenderOutcome::Supported(render) =
@@ -6036,7 +6874,21 @@ wire_api = "chat"
             .collect();
         assert_eq!(
             selectors,
-            ["model_providers.plain-prov", "model_provider", "model"]
+            [
+                "model_providers.plain-prov",
+                "model_catalog_json",
+                "model_provider",
+                "model"
+            ]
+        );
+        assert_eq!(
+            render.extra_files.len(),
+            1,
+            "the pointer rides with its catalog file"
+        );
+        assert_eq!(
+            render.extra_files[0].relative_path,
+            CODEX_MODEL_CATALOG_FILE
         );
         drop(std::fs::remove_dir_all(&dir));
     }
@@ -7090,7 +7942,7 @@ wire_api = "chat"
     }
 
     /// With nothing recorded as the removed provider's, a removal on an env-key
-    /// surface takes nothing: an endpoint written by hand stays, and the commit refuses.
+    /// surface is refused at preview and commit alike; hand-written values stay.
     #[test]
     fn a_removal_without_a_record_takes_nothing_the_user_wrote() {
         let dir = tmp_dir("claude-removal-unrecorded");
@@ -7111,20 +7963,127 @@ wire_api = "chat"
         };
 
         let preview = preview_provider_change(&instance, &adapter, &removal);
+        assert!(!preview.supported, "{preview:?}");
+        assert!(preview.edits.is_empty(), "{preview:?}");
+        let reason = preview.unsupported_reason.as_deref().unwrap_or_default();
         assert!(
-            preview.edits.iter().all(|line| line.contains(": keeps ")),
-            "nothing is removed or written: {preview:?}"
+            reason.contains("any-prov") && reason.contains("settings.json"),
+            "{reason}"
         );
-        assert!(
-            commit_provider_change(
+        match commit_provider_change(
+            &instance,
+            &adapter,
+            &removal,
+            &ProviderChangeOptions::default(),
+        ) {
+            Err(CoreError::UnsupportedOperation {
+                operation,
+                reason: commit_reason,
+                ..
+            }) => {
+                assert_eq!(operation, "remove_provider");
+                assert_eq!(commit_reason, reason);
+            }
+            Err(other) => panic!("expected UnsupportedOperation, got {other:?}"),
+            Ok(outcome) => panic!(
+                "a removal with nothing to take commits: {:?}",
+                outcome.applied
+            ),
+        }
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), seed);
+        assert_eq!(entries_under(&instance), ["settings.json"]);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The write record, not the JSON type, decides ownership: a recorded endpoint
+    /// goes whatever its value is, with the diff line redacted by type policy.
+    #[test]
+    fn a_removal_takes_a_recorded_endpoint_of_any_json_type() {
+        let cases: [(Value, &str, bool); 5] = [
+            (serde_json::json!(123), "123", false),
+            (serde_json::json!(true), "true", false),
+            (Value::Null, "null", false),
+            (serde_json::json!({"x": 1}), "[REDACTED]", true),
+            (serde_json::json!(["x"]), "[REDACTED]", true),
+        ];
+        for (index, (endpoint, shown, redacted)) in cases.iter().enumerate() {
+            let dir = tmp_dir(&format!("claude-removal-nonstring-{index}"));
+            let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+            let instance = instance_in(&dir, "claude-code", &format!("nonstring-{index}"));
+            let settings = instance.config_root.as_path().join("settings.json");
+            commit_add(
+                &instance,
+                &adapter,
+                &provider_with_roles("tier-prov", &[("haiku", "model-a")]),
+            );
+            let mut current: Value =
+                serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            current["env"]["ANTHROPIC_BASE_URL"] = endpoint.clone();
+            current["env"]["MY_HAND_KEY"] = Value::String("keep-me".to_owned());
+            std::fs::write(&settings, serde_json::to_string(&current).unwrap()).unwrap();
+
+            let removal = ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("tier-prov").unwrap(),
+                reassign_to: None,
+            };
+            let preview = preview_provider_change(&instance, &adapter, &removal);
+            assert!(preview.supported, "case {index}: {preview:?}");
+            let line = format!("env.ANTHROPIC_BASE_URL: {shown} -> (removed)");
+            assert!(preview.edits.contains(&line), "case {index}: {preview:?}");
+            assert_eq!(
+                preview
+                    .redacted_fields
+                    .contains(&"env.ANTHROPIC_BASE_URL".to_owned()),
+                *redacted,
+                "case {index}: {preview:?}"
+            );
+            let outcome = commit_provider_change(
                 &instance,
                 &adapter,
                 &removal,
                 &ProviderChangeOptions::default(),
             )
-            .is_err(),
-            "a removal with nothing to take commits"
-        );
+            .unwrap();
+            assert!(outcome.applied.contains(&line), "case {index}");
+            let after: Value =
+                serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            assert!(
+                after["env"].get("ANTHROPIC_BASE_URL").is_none(),
+                "case {index}: {after}"
+            );
+            assert_eq!(after["env"]["MY_HAND_KEY"], "keep-me", "case {index}");
+            let record = record_of(&instance);
+            let still_recorded = record["writes"].as_array().unwrap().iter().any(|write| {
+                write["provider"] == "tier-prov" && write["selector"] == "env.ANTHROPIC_BASE_URL"
+            });
+            assert!(!still_recorded, "case {index}: {record}");
+            drop(std::fs::remove_dir_all(&dir));
+        }
+    }
+
+    /// A hand-written non-string endpoint with no record is not the removed
+    /// provider's to take, whatever its type.
+    #[test]
+    fn a_removal_without_a_record_keeps_a_non_string_endpoint() {
+        let dir = tmp_dir("claude-removal-nonstring-unrecorded");
+        let adapter = crate::adapters::claude_code::ClaudeCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "claude-code", "nonstring-unrecorded");
+        let settings = instance.config_root.as_path().join("settings.json");
+        let seed = r#"{"env": {"ANTHROPIC_BASE_URL": 123, "MY_HAND_KEY": "keep-me"}}"#;
+        std::fs::write(&settings, seed).unwrap();
+        let removal = ProviderChange::RemoveProvider {
+            provider_id: &ProviderId::new("any-prov").unwrap(),
+            reassign_to: None,
+        };
+        let preview = preview_provider_change(&instance, &adapter, &removal);
+        assert!(!preview.supported, "{preview:?}");
+        commit_provider_change(
+            &instance,
+            &adapter,
+            &removal,
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), seed);
         assert_eq!(entries_under(&instance), ["settings.json"]);
         drop(std::fs::remove_dir_all(&dir));
@@ -7529,6 +8488,93 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// A sync unions the declared words with the user's own: a hand-added
+    /// `pdf` or custom word on a declared leaf survives, once.
+    #[test]
+    fn a_model_list_sync_keeps_a_users_modality_words() {
+        let dir = tmp_dir("model-list-modalities-keep");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "modalities-keep");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let seeded = r#"{"provider": {"list-prov": {"models": {"glm-4.5": {
+          "name": "Old",
+          "modalities": {"input": ["text", "pdf", "custom-word", "pdf"]}
+        }}}}}"#;
+        std::fs::write(&config, seeded).unwrap();
+        let mut provider = listed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].input_modalities = vec![Modality::Text, Modality::Image];
+        provider.model_list[0].output_modalities = vec![Modality::Text];
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert!(
+            preview.edits.iter().any(|line| line
+                == "provider.list-prov.models.glm-4.5.modalities.input: [\"text\",\"pdf\",\"custom-word\",\"pdf\"] -> [\"text\",\"image\",\"pdf\",\"custom-word\"]"),
+            "{:?}",
+            preview.edits
+        );
+
+        commit_sync(&instance, &adapter, &provider).unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["provider"]["list-prov"]["models"]["glm-4.5"]["modalities"],
+            serde_json::json!({"input": ["text", "image", "pdf", "custom-word"], "output": ["text"]})
+        );
+
+        let first = std::fs::read_to_string(&config).unwrap();
+        commit_sync(&instance, &adapter, &provider).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), first);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A model that declares `pdf` syncs the word onto the leaf.
+    #[test]
+    fn a_model_list_sync_writes_a_declared_pdf_modality() {
+        let dir = tmp_dir("model-list-modalities-pdf");
+        let adapter = crate::adapters::opencode::OpenCodeAdapter::new().unwrap();
+        let instance = instance_in(&dir, "opencode", "modalities-pdf");
+        let config = instance.config_root.as_path().join("opencode.json");
+        let seeded = r#"{"provider": {"list-prov": {"models": {"glm-4.5": {
+          "name": "Old",
+          "modalities": {"input": ["text"]}
+        }}}}}"#;
+        std::fs::write(&config, seeded).unwrap();
+        let mut provider = listed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].input_modalities = vec![Modality::Text, Modality::Pdf];
+
+        let preview = preview_provider_change(
+            &instance,
+            &adapter,
+            &ProviderChange::SyncModelList {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert!(
+            preview.edits.iter().any(|line| line
+                == "provider.list-prov.models.glm-4.5.modalities.input: [\"text\"] -> [\"text\",\"pdf\"]"),
+            "{:?}",
+            preview.edits
+        );
+        commit_sync(&instance, &adapter, &provider).unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["provider"]["list-prov"]["models"]["glm-4.5"]["modalities"]["input"],
+            serde_json::json!(["text", "pdf"])
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// A modality value on disk goes by the redaction policy: one that is not
     /// a list is shown as it is, and a list holding a word the policy hides
     /// takes the whole line into hiding.
@@ -7576,9 +8622,10 @@ wire_api = "chat"
         commit_sync(&instance, &adapter, &provider).unwrap();
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        // The preview hides the line, but the union keeps the user's word in the file.
         assert_eq!(
             after["provider"]["list-prov"]["models"]["glm-4.5"]["modalities"],
-            serde_json::json!({"input": ["text"], "output": ["text", "image"]})
+            serde_json::json!({"input": ["text"], "output": ["text", "image", "sk-abc"]})
         );
         drop(std::fs::remove_dir_all(&dir));
     }
@@ -7711,8 +8758,8 @@ wire_api = "chat"
     }
 
     /// `OpenCode` and `MiMo Code` document the `models` map and take the
-    /// list. Kilo CLI reads the same entry but documents none, and Codex CLI
-    /// keeps its entries in another shape: both refuse, and nothing moves.
+    /// list in their entry. Codex CLI takes it in its catalog file instead,
+    /// and Kilo CLI, which documents no `models` map, refuses.
     #[test]
     fn a_model_list_goes_only_where_the_harness_documents_a_models_map() {
         let dir = tmp_dir("model-list-harnesses");
@@ -7738,16 +8785,35 @@ wire_api = "chat"
             );
         }
 
-        let refusing: [(Box<dyn Adapter>, &str); 2] = [
-            (
-                Box::new(crate::adapters::kilocode_cli::KilocodeCliAdapter::new().unwrap()),
-                "documents no `models` map",
-            ),
-            (
-                Box::new(crate::adapters::codex_cli::CodexCliAdapter::new().unwrap()),
-                "another provider shape",
-            ),
-        ];
+        let codex = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "listed");
+        let entry = commit_add(&instance, &codex, &provider).path;
+        let before = std::fs::read(&entry).unwrap();
+        let synced = commit_sync(&instance, &codex, &provider).unwrap();
+        assert_eq!(
+            std::fs::read(&entry).unwrap(),
+            before,
+            "a codex sync leaves its entry alone"
+        );
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        assert_eq!(synced.extra_paths, vec![catalog_path.clone()]);
+        let catalog: Value =
+            serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+        let slugs: Vec<&str> = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, ["glm-4.5", "glm-4"]);
+
+        let refusing: [(Box<dyn Adapter>, &str); 1] = [(
+            Box::new(crate::adapters::kilocode_cli::KilocodeCliAdapter::new().unwrap()),
+            "documents no `models` map",
+        )];
         for (adapter, expected) in refusing {
             let instance = instance_in(&dir, adapter.id().as_str(), "listed");
             let entry = commit_add(&instance, adapter.as_ref(), &provider).path;
@@ -8134,6 +9200,26 @@ wire_api = "chat"
         config
     }
 
+    /// The warnings a render of `provider` for Zed carries.
+    fn zed_render_warnings(instance: &Instance, provider: &ProviderDefinition) -> Vec<String> {
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(provider, None, &zed(), instance)
+        else {
+            panic!("zed must render the provider")
+        };
+        render.warnings
+    }
+
+    /// The first `available_models` item a commit wrote for `provider`, if any.
+    fn zed_first_item(instance: &Instance, provider: &ProviderDefinition) -> Option<Value> {
+        let outcome = commit_add(instance, &zed(), provider);
+        let doc = load_surface_value(&outcome.path, DocumentKind::Json).ok()??;
+        doc["language_models"]["openai_compatible"][provider.id.as_str()]["available_models"]
+            .as_array()
+            .and_then(|items| items.first())
+            .cloned()
+    }
+
     /// Zed puts `<id>_API_KEY` in upper snake case (its `api_compatible.rs`),
     /// so a digit beside a letter starts a word; a capital is not traced.
     #[test]
@@ -8172,7 +9258,7 @@ wire_api = "chat"
         "custom_headers": {"X-Trace": "on"},
         "available_models": [
           {"name": "my-model", "display_name": "Mine", "max_tokens": 4096},
-          {"name": "glm-4.5", "display_name": "Old name", "max_tokens": 1000, "reasoning_effort": "low", "capabilities": {"tools": false}}
+          {"name": "glm-4.5", "display_name": "Old name", "max_tokens": 1000, "reasoning_effort": "low", "capabilities": {"interleaved_reasoning": true, "max_tokens_parameter": true, "tools": false}}
         ]
       }
     }
@@ -8188,8 +9274,8 @@ wire_api = "chat"
         "agent.default_model.provider: (absent) -> list-prov",
         "agent.default_model.model: (absent) -> glm-4.5",
         "agent.default_model: keeps (none)",
-        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> name, display_name, max_tokens",
-        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps reasoning_effort, capabilities",
+        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (present) -> name, display_name, max_tokens, max_output_tokens, capabilities",
+        "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps reasoning_effort, capabilities.interleaved_reasoning, capabilities.max_tokens_parameter",
         "language_models.openai_compatible.list-prov.available_models: keeps my-model",
     ];
 
@@ -8221,7 +9307,7 @@ wire_api = "chat"
                 "language_models": {"openai_compatible": {"list-prov": {
                     "api_url": "https://api.example.com/v1",
                     "available_models": [
-                        {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000}
+                        {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000, "max_output_tokens": 4_096, "capabilities": {"tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false, "chat_completions": true}}
                     ]
                 }}},
                 "agent": {"default_model": {"provider": "list-prov", "model": "glm-4.5"}}
@@ -8236,7 +9322,7 @@ wire_api = "chat"
                 "agent.default_model.provider: (absent) -> list-prov",
                 "agent.default_model.model: (absent) -> glm-4.5",
                 "agent.default_model: keeps (none)",
-                "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (absent) -> name, display_name, max_tokens",
+                "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: (absent) -> name, display_name, max_tokens, max_output_tokens, capabilities",
                 "language_models.openai_compatible.list-prov.available_models[name=glm-4.5]: keeps (none)",
                 "language_models.openai_compatible.list-prov.available_models: keeps (none)",
             ]
@@ -8276,6 +9362,152 @@ wire_api = "chat"
                 outcome.warnings
             );
         }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// `max_tokens` is the declared context window; without one, input
+    /// plus output stands in, and output is written on its own either way.
+    #[test]
+    fn zed_window_holds_prompt_and_reply() {
+        let dir = tmp_dir("zed-window-table");
+        let cases: [(
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+        ); 8] = [
+            // (input, context, output, max_tokens, max_output_tokens)
+            (
+                Some(272_000),
+                Some(400_000),
+                Some(128_000),
+                Some(400_000),
+                Some(128_000),
+            ),
+            (
+                None,
+                Some(204_800),
+                Some(131_072),
+                Some(204_800),
+                Some(131_072),
+            ),
+            (None, Some(204_800), None, Some(204_800), None),
+            (
+                Some(500_000),
+                Some(400_000),
+                Some(128_000),
+                Some(400_000),
+                Some(128_000),
+            ),
+            (None, Some(1_000), Some(0), Some(1_000), None),
+            (
+                Some(10_000),
+                Some(0),
+                Some(1_000),
+                Some(11_000),
+                Some(1_000),
+            ),
+            (Some(10_000), None, None, Some(10_000), None),
+            (None, None, Some(1_000), None, None),
+        ];
+        for (index, (input, context, output, max_tokens, max_output)) in cases.iter().enumerate() {
+            let mut provider = zed_provider("list-prov");
+            provider.model_list.truncate(1);
+            provider.model_list[0].limits = crate::provider::ModelLimits {
+                input_tokens: *input,
+                context_tokens: *context,
+                output_tokens: *output,
+            };
+            let instance = instance_in(&dir, "zed-acp", &format!("window-{index}"));
+            let item = zed_first_item(&instance, &provider);
+            if let Some(max) = max_tokens {
+                let item = item.unwrap_or_else(|| panic!("case {index} must list a model"));
+                assert_eq!(item["max_tokens"], *max, "case {index}");
+                match max_output {
+                    Some(out) => assert_eq!(item["max_output_tokens"], *out, "case {index}"),
+                    None => assert!(
+                        item.get("max_output_tokens").is_none(),
+                        "case {index}: {item}"
+                    ),
+                }
+            } else {
+                assert!(item.is_none(), "case {index}: {item:?}");
+                let warnings = zed_render_warnings(&instance, &provider);
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|warning| warning.contains("declares no context window")),
+                    "case {index}: {warnings:?}"
+                );
+            }
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An input plus output fallback past `u64::MAX` lists no model and
+    /// wraps nothing; a declared context is used as it stands.
+    #[test]
+    fn zed_window_overflow_skips_the_model() {
+        let dir = tmp_dir("zed-window-overflow");
+        let mut provider = zed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].limits.context_tokens = None;
+        provider.model_list[0].limits.input_tokens = Some(u64::MAX);
+        provider.model_list[0].limits.output_tokens = Some(1);
+        let instance = instance_in(&dir, "zed-acp", "overflow");
+        let RenderOutcome::Supported(render) =
+            render_provider_into_adapter(&provider, None, &zed(), &instance)
+        else {
+            panic!("an overflowing window must still render the endpoint")
+        };
+        assert!(
+            render
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("overflows")),
+            "{:?}",
+            render.warnings
+        );
+        assert!(zed_first_item(&instance, &provider).is_none());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The written capabilities follow the model data: tools and images
+    /// follow the model, the rest are the constants Zed defaults to.
+    #[test]
+    fn zed_capabilities_follow_the_model_data() {
+        let dir = tmp_dir("zed-capabilities");
+        let mut provider = zed_provider("list-prov");
+        provider.model_list.truncate(1);
+        provider.model_list[0].input_modalities = vec![Modality::Text, Modality::Image];
+        provider.model_list[0].supports_tools = true;
+        let instance = instance_in(&dir, "zed-acp", "capable");
+        let item = zed_first_item(&instance, &provider).expect("the model is listed");
+        assert_eq!(
+            item["capabilities"],
+            serde_json::json!({
+                "tools": true,
+                "images": true,
+                "parallel_tool_calls": false,
+                "prompt_cache_key": false,
+                "chat_completions": true,
+            })
+        );
+
+        let provider = zed_provider("list-prov");
+        let instance = instance_in(&dir, "zed-acp", "plain");
+        let item = zed_first_item(&instance, &provider).expect("the model is listed");
+        assert_eq!(
+            item["capabilities"],
+            serde_json::json!({
+                "tools": false,
+                "images": false,
+                "parallel_tool_calls": false,
+                "prompt_cache_key": false,
+                "chat_completions": true,
+            })
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -8321,7 +9553,7 @@ wire_api = "chat"
                 "custom_headers": {"X-Trace": "on"},
                 "available_models": [
                     {"name": "my-model", "display_name": "Mine", "max_tokens": 4096},
-                    {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000, "reasoning_effort": "low", "capabilities": {"tools": false}}
+                    {"name": "glm-4.5", "display_name": "GLM-4.5", "max_tokens": 128_000, "max_output_tokens": 4_096, "reasoning_effort": "low", "capabilities": {"interleaved_reasoning": true, "max_tokens_parameter": true, "tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false, "chat_completions": true}}
                 ]
             })
         );
@@ -9320,6 +10552,94 @@ wire_api = "chat"
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// A provider-map render writing `options.apiKey` reports that sink, no generic
+    /// missing-sink warning; with no usable env var only its specific warning stays.
+    #[test]
+    fn provider_map_renders_report_their_api_key_sink() {
+        let dir = tmp_dir("provider-map-sink");
+        let adapters: Vec<Box<dyn Adapter>> = vec![
+            Box::new(crate::adapters::opencode::OpenCodeAdapter::new().unwrap()),
+            Box::new(crate::adapters::kilocode_cli::KilocodeCliAdapter::new().unwrap()),
+            Box::new(crate::adapters::mimo::MimoAdapter::new().unwrap()),
+        ];
+        for adapter in &adapters {
+            let harness = adapter.id().to_string();
+            let instance = instance_in(&dir, &harness, &harness);
+            let provider = universal_provider("sink-prov");
+            let RenderOutcome::Supported(render) =
+                render_provider_into_adapter(&provider, None, adapter.as_ref(), &instance)
+            else {
+                panic!("{harness} must render the universal provider")
+            };
+            assert!(
+                !render
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("declares no config/env key sink")),
+                "{harness}: {:?}",
+                render.warnings
+            );
+            let sink = render.auth_sink.as_ref().expect("the rendered sink");
+            assert_eq!(sink.kind, ApiKeySinkKind::ConfigField, "{harness}");
+            assert_eq!(sink.surface_id, render.surface_id, "{harness}");
+            assert_eq!(
+                sink.selector, "provider.sink-prov.options.apiKey",
+                "{harness}"
+            );
+            assert_eq!(
+                sink.description, "env reference at `provider.sink-prov.options.apiKey`",
+                "{harness}"
+            );
+
+            let preview = preview_provider_change(
+                &instance,
+                adapter.as_ref(),
+                &ProviderChange::AddOrUpdate {
+                    provider: &provider,
+                },
+            );
+            assert!(preview.supported, "{harness}: {preview:?}");
+            assert!(
+                preview.edits.iter().any(|line| line
+                    == "provider.sink-prov.options.apiKey: (absent) -> [REDACTED len=23]"),
+                "{harness}: {:?}",
+                preview.edits
+            );
+            assert!(
+                !preview
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("declares no config/env key sink")),
+                "{harness}: {:?}",
+                preview.warnings
+            );
+
+            let mut nameless = universal_provider("sink-prov");
+            nameless.auth.env_var_names.clear();
+            let RenderOutcome::Supported(render) =
+                render_provider_into_adapter(&nameless, None, adapter.as_ref(), &instance)
+            else {
+                panic!("{harness} must render without an env var")
+            };
+            assert!(render.auth_sink.is_none(), "{harness}");
+            assert!(
+                render.warnings.iter().any(|warning| warning
+                    == "provider `sink-prov` declares no usable auth env var name; this render writes no `options.apiKey`, so the harness must already hold the key"),
+                "{harness}: {:?}",
+                render.warnings
+            );
+            assert!(
+                !render
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("declares no config/env key sink")),
+                "{harness}: {:?}",
+                render.warnings
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// The key reaches `openAiApiKey` through the key sink alone: a provider
     /// change leaves what is there, the key commit writes that field and
     /// nothing else, and no preview tells the value.
@@ -9336,7 +10656,7 @@ wire_api = "chat"
         assert_eq!(
             (&sink.kind, sink.surface_id.as_str(), sink.selector.as_str()),
             (
-                &crate::provider::ApiKeySinkKind::ConfigField,
+                &ApiKeySinkKind::ConfigField,
                 "settings/providers.json",
                 "openAiApiKey"
             )
@@ -9371,17 +10691,14 @@ wire_api = "chat"
             assert_eq!(preview.redacted, "[REDACTED]");
             assert_eq!(preview.sink, sink);
         }
-        assert_eq!(PathBuf::from(written.destination), providers);
+        assert_eq!(written.destination, providers.display().to_string());
         let after = read_providers(&instance);
         assert_eq!(after["openAiApiKey"], sentinel);
         assert_eq!(after["openAiBaseUrl"], "https://api.example.com/v1");
         assert_eq!(after["modelId"], "mine");
         assert_eq!(after.as_object().unwrap().len(), 5, "{after}");
         let backups = superai_config::backup::list_backups(&providers).unwrap();
-        assert!(
-            !backups.is_empty(),
-            "the key commit backs up the file it overwrites"
-        );
+        assert!(!backups.is_empty(), "the key commit backs up the file");
         for backup in &backups {
             let bytes = std::fs::read(&backup.backup_path).unwrap();
             assert!(
@@ -9408,7 +10725,8 @@ wire_api = "chat"
             &fresh,
         )
         .unwrap();
-        assert_eq!(PathBuf::from(written.destination), cline_providers(&fresh));
+        let fresh_providers = cline_providers(&fresh);
+        assert_eq!(written.destination, fresh_providers.display().to_string());
         assert_eq!(
             read_providers(&fresh),
             serde_json::json!({"openAiApiKey": fresh_key})
@@ -10057,7 +11375,11 @@ wire_api = "chat"
                 })
                 .to_string(),
             };
-            std::fs::write(instance.config_root.as_path().join(&surface.id), seed).unwrap();
+            std::fs::write(
+                crate::paths::join_surface_path(instance.config_root.as_path(), &surface.id),
+                seed,
+            )
+            .unwrap();
             let expected = CompatVerdict::Incompatible {
                 reason: format!(
                     "harness declares `configure_provider` as `{declared}`, which permits no provider change"
@@ -10840,6 +12162,8 @@ wire_api = "chat"
                 "model_providers.glm-add.base_url: https://api.example.com/v1 -> (removed)",
                 "model_providers.glm-add.env_key: UNIVERSAL_API_KEY -> (removed)",
                 "model_providers.glm-add.wire_api: chat -> (removed)",
+                "model_catalog_json: superai-models.json -> (removed)",
+                "superai-models.json: (removed)",
                 "model_provider: glm-add -> (removed)",
                 "model: model-a -> gpt-4o",
                 "model_providers.glm-add: (removed)",
@@ -11222,6 +12546,652 @@ wire_api = "chat"
             !text.contains(sentinel),
             "the parser's line reached the preview: {text}"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+    /// The catalog builder maps each model field, leaves retired models
+    /// out, and warns once about modalities Codex cannot carry.
+    #[test]
+    fn codex_catalog_builder_maps_the_provider_model_list() {
+        let base = universal_provider("builder-prov").model_list[0].clone();
+        let mut retired = base.clone();
+        retired.id = "model-retired".to_owned();
+        retired.status = crate::provider::ModelStatus::Retired;
+        let mut first = base.clone();
+        first.id = "model-a".to_owned();
+        first.display_name = Some("Model A".to_owned());
+        first.input_modalities = vec![Modality::Text, Modality::Video, Modality::Audio];
+        first.supports_tools = true;
+        first.limits.context_tokens = Some(128_000);
+        let mut second = base.clone();
+        second.id = "model-b".to_owned();
+        second.status = crate::provider::ModelStatus::Preview;
+        let mut third = base.clone();
+        third.id = "model-c".to_owned();
+        third.display_name = Some(String::new());
+        third.status = crate::provider::ModelStatus::Deprecated;
+        third.input_modalities = vec![Modality::Video];
+        third.limits.context_tokens = Some(u64::MAX);
+        let mut fourth = base;
+        fourth.id = "model-d".to_owned();
+        fourth.input_modalities = vec![Modality::Pdf, Modality::Image, Modality::Image];
+        fourth.limits.context_tokens = Some(0);
+        let mut provider = universal_provider("builder-prov");
+        provider.model_list = vec![retired, first, second, third, fourth];
+
+        let mut warnings: Vec<String> = Vec::new();
+        let bytes = codex_model_catalog(&provider, &mut warnings)
+            .unwrap()
+            .expect("models are listed");
+        assert!(bytes.ends_with(b"\n"), "the catalog ends in a newline");
+        let catalog: Value = serde_json::from_slice(&bytes).unwrap();
+        let models = catalog["models"].as_array().unwrap();
+        assert_eq!(models.len(), 4, "{catalog}");
+        let slugs: Vec<&str> = models
+            .iter()
+            .map(|model| model["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, ["model-a", "model-b", "model-c", "model-d"]);
+        let priorities: Vec<u64> = models
+            .iter()
+            .map(|model| model["priority"].as_u64().unwrap())
+            .collect();
+        assert_eq!(priorities, [1, 2, 3, 4]);
+        assert_eq!(models[0]["display_name"], "Model A");
+        assert_eq!(models[0]["description"], "Model A");
+        assert_eq!(models[1]["display_name"], "model-b");
+        assert_eq!(models[1]["description"], Value::Null);
+        assert_eq!(models[2]["display_name"], "model-c");
+        assert_eq!(models[2]["description"], "");
+        for model in models {
+            assert_eq!(model["base_instructions"], CODEX_BASE_INSTRUCTIONS);
+            assert_eq!(model["supported_reasoning_levels"], serde_json::json!([]));
+            assert_eq!(model["shell_type"], "unified_exec");
+            assert_eq!(model["visibility"], "list");
+            assert_eq!(model["supported_in_api"], true);
+            assert_eq!(model["support_verbosity"], false);
+            assert_eq!(model["default_verbosity"], Value::Null);
+            assert_eq!(model["apply_patch_tool_type"], "freeform");
+            assert_eq!(
+                model["truncation_policy"],
+                serde_json::json!({"mode": "tokens", "limit": 10000})
+            );
+            assert_eq!(model["experimental_supported_tools"], serde_json::json!([]));
+            assert_eq!(model["effective_context_window_percent"], 95);
+            assert_eq!(model["supports_reasoning_summaries"], false);
+            assert!(model.get("default_reasoning_level").is_none());
+        }
+        assert_eq!(
+            models[0]["input_modalities"],
+            serde_json::json!(["text", "audio"])
+        );
+        assert_eq!(models[1]["input_modalities"], serde_json::json!(["text"]));
+        assert_eq!(models[2]["input_modalities"], serde_json::json!(["text"]));
+        assert_eq!(models[3]["input_modalities"], serde_json::json!(["image"]));
+        assert_eq!(models[0]["context_window"], 128_000);
+        assert!(models[1].get("context_window").is_none());
+        assert!(models[2].get("context_window").is_none());
+        assert!(models[3].get("context_window").is_none());
+        assert_eq!(models[0]["supports_parallel_tool_calls"], true);
+        assert_eq!(models[1]["supports_parallel_tool_calls"], false);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("video or pdf"), "{warnings:?}");
+
+        let mut duplicate = provider.clone();
+        duplicate.model_list[2].id = "MODEL-A".to_owned();
+        let mut ignored: Vec<String> = Vec::new();
+        let error = codex_model_catalog(&duplicate, &mut ignored).unwrap_err();
+        assert!(error.contains("more than once"), "{error}");
+        let mut blank = provider.clone();
+        blank.model_list[1].id = " \t".to_owned();
+        let error = codex_model_catalog(&blank, &mut ignored).unwrap_err();
+        assert!(
+            error.contains("blank or holds a control character"),
+            "{error}"
+        );
+        let mut empty = provider.clone();
+        empty.model_list = Vec::new();
+        assert!(codex_model_catalog(&empty, &mut ignored).unwrap().is_none());
+    }
+
+    /// With no includable model an add still lands its entry, writes no
+    /// catalog and no pointer, and warns that no catalog was written.
+    #[test]
+    fn a_codex_provider_with_no_live_model_writes_no_catalog() {
+        let dir = tmp_dir("codex-empty-catalog");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        for (name, retire) in [("empty", false), ("retired", true)] {
+            let instance = instance_in(&dir, "codex-cli", name);
+            let mut provider = universal_provider("empty-prov");
+            if retire {
+                provider.model_list[0].status = crate::provider::ModelStatus::Retired;
+            } else {
+                provider.model_list = Vec::new();
+            }
+            let outcome = commit_add(&instance, &cx, &provider);
+            assert!(
+                outcome
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("lists no model; no catalog written")),
+                "{name}: {:?}",
+                outcome.warnings
+            );
+            assert!(outcome.extra_paths.is_empty(), "{name}");
+            let config = instance.config_root.as_path().join("config.toml");
+            let after = load_surface_value(&config, DocumentKind::Toml)
+                .unwrap()
+                .expect("the file still parses");
+            assert!(
+                value_at(&after, "model_providers.empty-prov").is_some(),
+                "{name}: the entry landed"
+            );
+            assert!(
+                value_at(&after, "model_catalog_json").is_none(),
+                "{name}: no pointer without a file"
+            );
+            assert!(
+                !instance
+                    .config_root
+                    .as_path()
+                    .join(CODEX_MODEL_CATALOG_FILE)
+                    .exists(),
+                "{name}: no catalog file"
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A commit overwrites an older catalog under a backup, leaves a
+    /// catalog at another path alone, and keeps foreign config text.
+    #[test]
+    fn a_codex_commit_backs_up_a_catalog_it_overwrites() {
+        let dir = tmp_dir("codex-catalog-backup");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "backup");
+        let config = instance.config_root.as_path().join("config.toml");
+        std::fs::write(
+            &config,
+            "# mine\nforeign = true\nmodel_catalog_json = \"user-catalog.json\"\n",
+        )
+        .unwrap();
+        let user_catalog = instance.config_root.as_path().join("user-catalog.json");
+        std::fs::write(&user_catalog, "sentinel-user-catalog").unwrap();
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        std::fs::write(&catalog_path, "sentinel-old-catalog").unwrap();
+
+        let outcome = commit_add(&instance, &cx, &universal_provider("prov-a"));
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("# mine"), "{text}");
+        assert!(text.contains("foreign = true"), "{text}");
+        assert!(
+            text.contains("model_catalog_json = \"superai-models.json\""),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&user_catalog).unwrap(),
+            "sentinel-user-catalog"
+        );
+        assert_eq!(outcome.extra_paths, vec![catalog_path.clone()]);
+        assert!(
+            outcome
+                .backups
+                .iter()
+                .any(
+                    |backup| backup.source_path.as_path() == catalog_path.as_path()
+                        && backup
+                            .backup_path
+                            .as_ref()
+                            .is_some_and(|path| path.as_path().exists())
+                ),
+            "the old catalog was backed up: {:?}",
+            outcome.backups
+        );
+        let catalog: Value =
+            serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+        assert_eq!(catalog["models"][0]["slug"], "model-a");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A second identical commit leaves the config and the catalog alone.
+    #[test]
+    fn a_second_codex_commit_rewrites_neither_file() {
+        let dir = tmp_dir("codex-catalog-stable");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "stable");
+        let provider = universal_provider("stable-prov");
+        commit_add(&instance, &cx, &provider);
+        let config = instance.config_root.as_path().join("config.toml");
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        let first_config = std::fs::read(&config).unwrap();
+        let first_catalog = std::fs::read(&catalog_path).unwrap();
+        commit_add(&instance, &cx, &provider);
+        assert_eq!(std::fs::read(&config).unwrap(), first_config);
+        assert_eq!(std::fs::read(&catalog_path).unwrap(), first_catalog);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A preview names the pointer and a count-only catalog line, writes
+    /// nothing, and carries no prompt text.
+    #[test]
+    fn a_codex_preview_is_read_only_and_hides_the_prompt() {
+        let dir = tmp_dir("codex-catalog-preview");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "preview");
+        let provider = universal_provider("preview-prov");
+        let preview = preview_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+        );
+        assert!(preview.supported, "{preview:?}");
+        assert!(
+            preview
+                .edits
+                .iter()
+                .any(|line| line == "model_catalog_json: (absent) -> superai-models.json"),
+            "{:?}",
+            preview.edits
+        );
+        assert!(
+            preview.edits.iter().any(|line| line
+                == "superai-models.json: (written) 1 model from provider `preview-prov`"),
+            "{:?}",
+            preview.edits
+        );
+        assert_eq!(
+            preview.extra_files,
+            [instance
+                .config_root
+                .as_path()
+                .join(CODEX_MODEL_CATALOG_FILE)]
+        );
+        let shown = format!("{preview:?}");
+        assert!(
+            !shown.contains("You are a coding agent"),
+            "the preview leaked the prompt"
+        );
+        assert!(
+            entries_under(&instance).is_empty(),
+            "a preview wrote a file"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A catalog path held by a directory fails the whole commit and
+    /// leaves the config bytes as they were.
+    #[test]
+    fn a_catalog_path_held_by_a_directory_rolls_the_commit_back() {
+        let dir = tmp_dir("codex-catalog-directory");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "directory");
+        let config = instance.config_root.as_path().join("config.toml");
+        let original = "model = \"gpt-4o\"\n";
+        std::fs::write(&config, original).unwrap();
+        std::fs::create_dir(
+            instance
+                .config_root
+                .as_path()
+                .join(CODEX_MODEL_CATALOG_FILE),
+        )
+        .unwrap();
+        let provider = universal_provider("dir-prov");
+        let error = commit_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::AddOrUpdate {
+                provider: &provider,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Codex sync needs the entry first, then rewrites only the catalog.
+    #[test]
+    fn a_codex_model_list_sync_rewrites_only_the_catalog() {
+        let dir = tmp_dir("codex-sync");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "sync");
+        let mut provider = universal_provider("sync-prov");
+        let error = commit_sync(&instance, &cx, &provider).unwrap_err();
+        assert!(
+            error.to_string().contains("apply the provider first"),
+            "{error}"
+        );
+        assert!(
+            !instance
+                .config_root
+                .as_path()
+                .join(CODEX_MODEL_CATALOG_FILE)
+                .exists()
+        );
+
+        let entry = commit_add(&instance, &cx, &provider).path;
+        let before = std::fs::read(&entry).unwrap();
+        let mut second = provider.model_list[0].clone();
+        second.id = "model-b".to_owned();
+        provider.model_list.push(second);
+        let outcome = commit_sync(&instance, &cx, &provider).unwrap();
+        assert_eq!(
+            std::fs::read(&entry).unwrap(),
+            before,
+            "the config entry is untouched"
+        );
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        assert_eq!(outcome.extra_paths, vec![catalog_path.clone()]);
+        let catalog: Value =
+            serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+        let slugs: Vec<&str> = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, ["model-a", "model-b"]);
+        assert!(outcome.applied.iter().any(
+            |line| line == "superai-models.json: (written) 2 models from provider `sync-prov`"
+        ));
+
+        let mut empty = provider.clone();
+        empty.model_list = Vec::new();
+        let error = commit_sync(&instance, &cx, &empty).unwrap_err();
+        assert!(error.to_string().contains("lists no model"), "{error}");
+        let mut retired_only = provider.clone();
+        retired_only
+            .model_list
+            .iter_mut()
+            .for_each(|model| model.status = crate::provider::ModelStatus::Retired);
+        let error = commit_sync(&instance, &cx, &retired_only).unwrap_err();
+        assert!(error.to_string().contains("lists no model"), "{error}");
+
+        let trae = crate::adapters::trae_agent::TraeAgentAdapter::new().unwrap();
+        let trae_instance = instance_in(&dir, "trae-agent", "sync");
+        let trae_provider = universal_provider("sync-prov");
+        commit_add(&trae_instance, &trae, &trae_provider);
+        let error = commit_sync(&trae_instance, &trae, &trae_provider).unwrap_err();
+        assert!(
+            error.to_string().contains("another provider shape"),
+            "{error}"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removing a provider that did not write the catalog leaves the
+    /// catalog and its pointer exactly as they were.
+    #[test]
+    fn removing_a_non_selected_codex_provider_leaves_the_catalog() {
+        let dir = tmp_dir("codex-remove-other");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "other");
+        let config = instance.config_root.as_path().join("config.toml");
+        std::fs::write(
+            &config,
+            "model = \"gpt-4o\"\n\n[model_providers.b-prov]\nname = \"B\"\nbase_url = \"https://api.example.com/v1\"\n",
+        )
+        .unwrap();
+        commit_add(&instance, &cx, &universal_provider("a-prov"));
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        let catalog_before = std::fs::read(&catalog_path).unwrap();
+        commit_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("b-prov").unwrap(),
+                reassign_to: None,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&catalog_path).unwrap(), catalog_before);
+        let after = load_surface_value(&config, DocumentKind::Toml)
+            .unwrap()
+            .expect("the file still parses");
+        assert_eq!(
+            value_at(&after, "model_catalog_json"),
+            Some(&Value::String(CODEX_MODEL_CATALOG_FILE.to_owned()))
+        );
+        assert!(value_at(&after, "model_providers.b-prov").is_none());
+        assert!(value_at(&after, "model_providers.a-prov").is_some());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removing the selected provider without a reassignment refuses
+    /// with the config and the catalog both untouched.
+    #[test]
+    fn removing_the_selected_codex_provider_without_reassign_leaves_both_files() {
+        let dir = tmp_dir("codex-remove-dangling");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "dangling");
+        commit_add(&instance, &cx, &universal_provider("a-prov"));
+        let config = instance.config_root.as_path().join("config.toml");
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        let config_before = std::fs::read(&config).unwrap();
+        let catalog_before = std::fs::read(&catalog_path).unwrap();
+        let error = commit_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("a-prov").unwrap(),
+                reassign_to: None,
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("dangling default"), "{error}");
+        assert_eq!(std::fs::read(&config).unwrap(), config_before);
+        assert_eq!(std::fs::read(&catalog_path).unwrap(), catalog_before);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removing the selected provider with a reassignment regenerates
+    /// the catalog for the next provider.
+    #[test]
+    fn removing_the_selected_codex_provider_regenerates_the_catalog() {
+        let dir = tmp_dir("codex-remove-reassign");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "reassign");
+        commit_add(&instance, &cx, &universal_provider("a-prov"));
+        let mut next = universal_provider("b-prov");
+        next.model_list[0].id = "model-b".to_owned();
+        let outcome = commit_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("a-prov").unwrap(),
+                reassign_to: Some(&next),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        assert_eq!(outcome.extra_paths, vec![catalog_path.clone()]);
+        let catalog: Value =
+            serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+        let slugs: Vec<&str> = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, ["model-b"]);
+        let config = instance.config_root.as_path().join("config.toml");
+        let after = load_surface_value(&config, DocumentKind::Toml)
+            .unwrap()
+            .expect("the file still parses");
+        assert_eq!(
+            value_at(&after, "model_provider"),
+            Some(&Value::String("b-prov".to_owned()))
+        );
+        assert_eq!(
+            value_at(&after, "model_catalog_json"),
+            Some(&Value::String(CODEX_MODEL_CATALOG_FILE.to_owned()))
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Removing the selected provider for one with no models drops the
+    /// pointer and deletes the unmodified catalog it owned.
+    #[test]
+    fn removing_the_selected_codex_provider_for_a_model_less_one_drops_the_catalog() {
+        let dir = tmp_dir("codex-remove-model-less");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "model-less");
+        commit_add(&instance, &cx, &universal_provider("a-prov"));
+        let mut next = universal_provider("b-prov");
+        next.model_list = Vec::new();
+        let outcome = commit_provider_change(
+            &instance,
+            &cx,
+            &ProviderChange::RemoveProvider {
+                provider_id: &ProviderId::new("a-prov").unwrap(),
+                reassign_to: Some(&next),
+            },
+            &ProviderChangeOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("lists no model; no catalog written")),
+            "{:?}",
+            outcome.warnings
+        );
+        let config = instance.config_root.as_path().join("config.toml");
+        let after = load_surface_value(&config, DocumentKind::Toml)
+            .unwrap()
+            .expect("the file still parses");
+        assert!(value_at(&after, "model_catalog_json").is_none());
+        assert!(
+            !instance
+                .config_root
+                .as_path()
+                .join(CODEX_MODEL_CATALOG_FILE)
+                .exists(),
+            "the owned, unmodified catalog is gone"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An unwire of a clean Codex add puts the config back, deletes the
+    /// catalog it created, and leaves nothing for a second unwire.
+    #[test]
+    fn unwiring_a_clean_codex_add_takes_the_catalog_with_it() {
+        let dir = tmp_dir("codex-unwire-clean");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "clean");
+        let config = instance.config_root.as_path().join("config.toml");
+        let seed = "# user comment\nmodel = \"gpt-4o\"\n";
+        std::fs::write(&config, seed).unwrap();
+        commit_add(&instance, &cx, &universal_provider("glm-x"));
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        assert!(catalog_path.exists());
+
+        let preview = preview_unwire(&instance, &cx, "glm-x");
+        assert!(preview.supported, "{preview:?}");
+        assert_eq!(preview.extra_files, vec![catalog_path.clone()]);
+        assert!(
+            preview
+                .edits
+                .iter()
+                .any(|line| line == "superai-models.json: (removed)"),
+            "{:?}",
+            preview.edits
+        );
+        let outcome = unwire(&instance, &cx, "glm-x").unwrap();
+        assert_eq!(outcome.extra_paths, vec![catalog_path.clone()]);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        assert!(!catalog_path.exists());
+        let again = preview_unwire(&instance, &cx, "glm-x");
+        assert!(!again.supported, "{again:?}");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A hand-edited catalog survives unwire: the pointer goes back, the
+    /// file stays, and the warning says why.
+    #[test]
+    fn unwiring_leaves_a_hand_edited_codex_catalog_alone() {
+        let dir = tmp_dir("codex-unwire-edited");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "edited");
+        let config = instance.config_root.as_path().join("config.toml");
+        let seed = "model = \"gpt-4o\"\n";
+        std::fs::write(&config, seed).unwrap();
+        commit_add(&instance, &cx, &universal_provider("glm-x"));
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        std::fs::write(&catalog_path, "{\"mine\": true}\n").unwrap();
+
+        let preview = preview_unwire(&instance, &cx, "glm-x");
+        assert!(preview.supported, "{preview:?}");
+        assert!(
+            preview.warnings.iter().any(|warning| warning
+                .contains("`superai-models.json`: changed since superai wrote it; left as it is")),
+            "{:?}",
+            preview.warnings
+        );
+        assert!(preview.extra_files.is_empty(), "{preview:?}");
+        unwire(&instance, &cx, "glm-x").unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
+        assert_eq!(
+            std::fs::read_to_string(&catalog_path).unwrap(),
+            "{\"mine\": true}\n"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// An unwire after overwriting a catalog the user already had puts
+    /// the backed-up bytes back.
+    #[test]
+    fn unwiring_restores_a_codex_catalog_superai_overwrote() {
+        let dir = tmp_dir("codex-unwire-restore");
+        let cx = crate::adapters::codex_cli::CodexCliAdapter::new().unwrap();
+        let instance = instance_in(&dir, "codex-cli", "restore");
+        let config = instance.config_root.as_path().join("config.toml");
+        let seed = "model = \"gpt-4o\"\n";
+        std::fs::write(&config, seed).unwrap();
+        let catalog_path = instance
+            .config_root
+            .as_path()
+            .join(CODEX_MODEL_CATALOG_FILE);
+        std::fs::write(&catalog_path, "{\"sentinel\": true}\n").unwrap();
+        commit_add(&instance, &cx, &universal_provider("glm-x"));
+
+        let outcome = unwire(&instance, &cx, "glm-x").unwrap();
+        assert_eq!(outcome.extra_paths, vec![catalog_path.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&catalog_path).unwrap(),
+            "{\"sentinel\": true}\n"
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), seed);
         drop(std::fs::remove_dir_all(&dir));
     }
 }

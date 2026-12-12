@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn detection_is_absent_with_the_cloud_only_note() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert_eq!(result.present, crate::state::InstallPresence::Absent);
         assert!(
             result

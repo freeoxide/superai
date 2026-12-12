@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn detection_reports_binary_and_config_evidence() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert!(!result.evidence.is_empty());
         assert!(
             result
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn version_resolution_maps_detected_version() {
-        let res = adapter().version_resolution();
+        let res = crate::test_util::with_empty_ambient_path(|| adapter().version_resolution());
         if res.detected_version.is_some() {
             assert_eq!(
                 res.schema_version.as_deref(),

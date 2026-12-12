@@ -956,6 +956,8 @@ mod tests {
         let probe = available_probe();
         let dest = tmp.join("dest");
         fs::create_dir(&dest).unwrap();
+        // macOS temp dirs sit behind a symlink.
+        let dest = fs::canonicalize(&dest).unwrap();
         let request = |dest: &Path| {
             InstallRequest::new(harness.clone(), InstallMethodKind::Mise).with_destination(dest)
         };

@@ -1783,7 +1783,8 @@ pub fn bulk_plan(targets: &[BulkTarget], action: &BulkAction) -> BulkPlan {
             });
             continue;
         };
-        let dest_path = target.config_root.join(&decl.dest_file);
+        let dest_path =
+            crate::paths::join_surface_path(target.config_root.as_path(), &decl.dest_file);
         let mut unsupported_reason = None;
         if let Some(reason) = &decl.read_only {
             unsupported_reason = Some(reason.clone());

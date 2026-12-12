@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn detection_never_claims_presence_without_a_surface() {
-        let result = adapter().detection();
+        let result = crate::test_util::with_empty_ambient_path(|| adapter().detection());
         assert_eq!(
             result.present,
             crate::state::InstallPresence::Absent,

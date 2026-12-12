@@ -1751,6 +1751,8 @@ mod tests {
             "wrapper::tests::write_wrapper_refuses_a_directory_others_can_write_to",
         );
         let dir = crate::test_util::temp_dir_unique("wrapper-world-writable");
+        // macOS temp dirs sit behind a symlink.
+        let dir = std::fs::canonicalize(&dir).unwrap();
         let target = dir.join("work");
         let wrapper_path = WrapperPath::new(&target.to_string_lossy()).unwrap();
         let inst = sample_instance_with_root(&crate::test_util::tmp_abs_str(".claude-open"));
@@ -2059,6 +2061,8 @@ mod tests {
         let open = dir.join("open");
         std::fs::create_dir_all(&open).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        // macOS temp dirs sit behind a symlink.
+        let open = std::fs::canonicalize(&open).unwrap();
         let new_bin = open.join("new_bin");
 
         let check_err = check_wrapper_dir(&new_bin).unwrap_err();
