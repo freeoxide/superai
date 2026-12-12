@@ -348,8 +348,9 @@ fn position_from(bytes: &[u8], from: usize, wanted: impl Fn(u8) -> bool) -> Opti
         .map(|at| from + at)
 }
 
-/// The password of the next URL userinfo, `scheme://user:pass@`, from `from`.
-fn url_password(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+/// The credential of the next URL, `scheme://userinfo@`, from `from`:
+/// the password after `user:`, else the whole token-as-username userinfo.
+fn url_credential(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut at = from;
     while let Some(colon) = position_from(bytes, at, |b| b == b':') {
         at = colon + 1;
@@ -369,15 +370,13 @@ fn url_password(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
             at = end;
             continue;
         };
-        if let Some(sep_rel) = auth
+        let host = authority + host_rel;
+        let start = auth
             .get(..host_rel)
             .and_then(|userinfo| userinfo.iter().position(|&b| b == b':'))
-        {
-            let start = authority + sep_rel + 1;
-            let host = authority + host_rel;
-            if start < host {
-                return Some((start, host));
-            }
+            .map_or(authority, |sep_rel| authority + sep_rel + 1);
+        if start < host {
+            return Some((start, host));
         }
         at = end;
     }
@@ -514,7 +513,7 @@ fn mask_spans(line: &str, find: impl Fn(&[u8], usize) -> Option<(usize, usize)>)
 pub(crate) fn scrub_echoed(text: &str) -> String {
     text.split_inclusive('\n')
         .map(|line| {
-            let line = mask_spans(line, url_password);
+            let line = mask_spans(line, url_credential);
             let line = mask_spans(&line, scheme_token);
             mask_spans(&line, key_value)
         })
@@ -601,14 +600,19 @@ fn child_path_var(opts: &ExecuteOpts) -> Option<OsString> {
         .env_remove
         .iter()
         .any(|key| env_map_key(OsStr::new(key)) == path_key);
-    if !removed
-        && let Some((_, value)) = opts
-            .env
-            .iter()
-            .rev()
-            .find(|(key, _)| env_map_key(OsStr::new(key)) == path_key)
+    if removed {
+        return None;
+    }
+    if let Some((_, value)) = opts
+        .env
+        .iter()
+        .rev()
+        .find(|(key, _)| env_map_key(OsStr::new(key)) == path_key)
     {
         return Some(OsString::from(value));
+    }
+    if opts.clear_env {
+        return None;
     }
     std::env::var_os("PATH")
 }
@@ -662,12 +666,16 @@ fn resolve_executable(executable: &str, path_var: Option<&OsStr>) -> Result<Path
             ),
         });
     }
-    if path.is_absolute() || executable.contains(std::path::MAIN_SEPARATOR) {
+    if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
-    #[cfg(windows)]
-    if executable.contains('/') {
-        return Ok(path.to_path_buf());
+    if executable.contains('/') || executable.contains('\\') {
+        return Err(CoreError::Validation {
+            field: "executable".to_owned(),
+            reason: format!(
+                "executable `{executable}` must not resolve relative to the working directory"
+            ),
+        });
     }
     let path_var = path_var.ok_or_else(|| CoreError::BinaryDetection {
         binary: executable.to_owned(),
@@ -1706,7 +1714,15 @@ mod tests {
             out.stdout, "add=reaches-child\ndup-removed\n",
             "addition must survive clear_env and same-key removal must win"
         );
-        let out = run_command("printenv", &["PATH".to_owned()], &opts).unwrap();
+        // Bare `printenv` would need the ambient PATH this fix refuses to
+        // leak, so resolve it absolutely from the test runner's PATH.
+        let ambient = std::env::var_os("PATH").expect("the test runner provides PATH");
+        let printenv = std::env::split_paths(&ambient)
+            .map(|dir| dir.join("printenv"))
+            .find(|candidate| candidate.is_file())
+            .expect("printenv on the test runner PATH");
+        let printenv = printenv.to_string_lossy().into_owned();
+        let out = run_command(&printenv, &["PATH".to_owned()], &opts).unwrap();
         assert!(
             out.stdout.is_empty(),
             "inherited PATH must stay cleared, got {:?}",
@@ -2083,9 +2099,52 @@ mod tests {
             "basically fine\n",
             "basic_auth_mode=[REDACTED]\n",
             "Looking in indexes: https://pypi.org/simple https://user:[REDACTED]@extra.example.com/simple\n",
-            "mirror https://user@plain.example.com/p https://u:[REDACTED]@priv.example.com/p\n",
+            "mirror https://[REDACTED]@plain.example.com/p https://u:[REDACTED]@priv.example.com/p\n",
         );
         assert_eq!(scrub_echoed(raw), expected);
+    }
+
+    #[test]
+    fn scrub_echoed_masks_a_token_used_as_the_url_username() {
+        assert_eq!(
+            scrub_echoed("clone https://ghp_SECRET123@github.com/org/repo.git failed\n"),
+            "clone https://[REDACTED]@github.com/org/repo.git failed\n"
+        );
+    }
+
+    #[test]
+    fn child_path_var_never_leaks_the_ambient_path_into_a_cleared_env() {
+        let cleared = ExecuteOpts {
+            clear_env: true,
+            ..ExecuteOpts::default()
+        };
+        assert_eq!(child_path_var(&cleared), None);
+        let removed = ExecuteOpts {
+            env: vec![("PATH".to_owned(), "/explicit/bin".to_owned())],
+            env_remove: vec!["PATH".to_owned()],
+            ..ExecuteOpts::default()
+        };
+        assert_eq!(child_path_var(&removed), None);
+        let explicit = ExecuteOpts {
+            clear_env: true,
+            env: vec![("PATH".to_owned(), "/explicit/bin".to_owned())],
+            ..ExecuteOpts::default()
+        };
+        assert_eq!(
+            child_path_var(&explicit),
+            Some(OsString::from("/explicit/bin"))
+        );
+    }
+
+    #[test]
+    fn resolve_executable_rejects_a_relative_path_with_a_separator() {
+        for exe in ["sub/tool", "sub\\tool"] {
+            let err = resolve_executable(exe, None).unwrap_err();
+            assert!(
+                format!("{err}").contains(exe),
+                "{exe} must be rejected by name, got {err}"
+            );
+        }
     }
 
     /// Spaces, a tab or a closing quote between a secret-named key and its

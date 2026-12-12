@@ -207,6 +207,18 @@ pub fn validate_fetch_url(url: &str, context: &str) -> Result<(), TemplateFetchE
             reason: format!("url host `{host}` is private or loopback, rejected: `{url}`"),
         });
     }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+        if rest
+            .get(..end)
+            .is_some_and(|authority| authority.contains('@'))
+        {
+            return Err(TemplateFetchError::InvalidUrl {
+                template: context.to_owned(),
+                reason: "url must not contain userinfo".to_owned(),
+            });
+        }
+    }
     if url.contains("/../") || url.contains("/./") || url.ends_with("/..") {
         return Err(TemplateFetchError::InvalidUrl {
             template: context.to_owned(),
@@ -634,6 +646,19 @@ mod tests {
         .unwrap();
         validate_fetch_url("", "catalog").unwrap_err();
         validate_fetch_url("https://example.com/../evil", "catalog").unwrap_err();
+    }
+
+    #[test]
+    fn validate_fetch_url_rejects_userinfo() {
+        for url in [
+            "https://user:pass@github.com/org/repo",
+            "https://ghp_SECRET123@github.com/org/repo",
+        ] {
+            let err = validate_fetch_url(url, "catalog").unwrap_err();
+            assert!(err.to_string().contains("userinfo"), "{url}: {err}");
+        }
+        // An '@' in the query is not userinfo.
+        validate_fetch_url("https://x.example.com?@127.0.0.1/catalog.json", "catalog").unwrap();
     }
 
     #[test]
