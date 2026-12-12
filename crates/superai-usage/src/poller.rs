@@ -452,12 +452,16 @@ fn dispatch(request: &PollRequest, limits: &PollLimits) -> Result<String, PollEr
             });
         }
     }
-    let config = ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .timeout_global(Some(limits.timeout))
         .max_redirects(0)
         .max_redirects_will_error(false)
-        .user_agent(USER_AGENT)
-        .build();
+        .user_agent(USER_AGENT);
+    // A named proxy would carry loopback auth headers off-machine.
+    if request.url.starts_with("http://") || host_of(&request.url).is_some_and(is_loopback) {
+        builder = builder.proxy(None);
+    }
+    let config = builder.build();
     let agent = ureq::Agent::new_with_config(config);
     let outcome = if let Some(body) = &request.body {
         let mut sent = agent.post(&request.url);
@@ -620,8 +624,10 @@ fn read_session_file_with_hook(
     max_bytes: usize,
     between_stat_and_open: impl FnOnce(),
 ) -> Result<Option<String>, PollError> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return Ok(None);
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(PollError::Transport { class: "io" }),
     };
     // Stat before open, never the reverse: opening a FIFO blocks before any
     // read exists to bound, so non-regular paths (symlinks included) are
@@ -1226,6 +1232,24 @@ const WARP_GRAPHQL_QUERY: &str = "query GetRequestLimitInfo($requestContext: Req
 /// Warp's edge limiter 429s anything without a Warp-shaped User-Agent.
 const WARP_USER_AGENT: &str = "Warp/1.0";
 
+fn add_grants(
+    granted: &mut i64,
+    remaining: &mut i64,
+    grants: Option<&Vec<Value>>,
+) -> Result<(), PollError> {
+    if let Some(grants) = grants {
+        for grant in grants {
+            *granted = granted
+                .checked_add(coerce_int(grant.get("requestCreditsGranted")).unwrap_or(0))
+                .ok_or_else(|| parse_err("bonus grant credits overflow"))?;
+            *remaining = remaining
+                .checked_add(coerce_int(grant.get("requestCreditsRemaining")).unwrap_or(0))
+                .ok_or_else(|| parse_err("bonus grant credits overflow"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Parse the GraphQL response: `data.user.user.requestLimitInfo` fills the
 /// primary lane, and user-level plus workspace bonus grants combine into the
 /// secondary add-on lane.
@@ -1275,27 +1299,29 @@ pub fn parse_warp_graphql(body: &str) -> Result<ProviderUsageSnapshot, PollError
     }
     let mut granted = 0i64;
     let mut remaining = 0i64;
-    let mut grants_total = |grants: Option<&Vec<Value>>| {
-        if let Some(grants) = grants {
-            for grant in grants {
-                granted += coerce_int(grant.get("requestCreditsGranted")).unwrap_or(0);
-                remaining += coerce_int(grant.get("requestCreditsRemaining")).unwrap_or(0);
-            }
-        }
-    };
-    grants_total(user.get("bonusGrants").and_then(Value::as_array));
+    add_grants(
+        &mut granted,
+        &mut remaining,
+        user.get("bonusGrants").and_then(Value::as_array),
+    )?;
     if let Some(workspaces) = user.get("workspaces").and_then(Value::as_array) {
         for workspace in workspaces {
             let grants = workspace
                 .get("bonusGrantsInfo")
                 .and_then(|info| info.get("grants"))
                 .and_then(Value::as_array);
-            grants_total(grants);
+            add_grants(&mut granted, &mut remaining, grants)?;
         }
     }
     if granted > 0 || remaining > 0 {
+        let consumed = granted
+            .checked_sub(remaining)
+            .ok_or_else(|| parse_err("bonus grant credits overflow"))?;
+        if consumed < 0 {
+            return Err(parse_err("bonus grant credits remaining exceeds granted"));
+        }
         let percent = if granted > 0 {
-            used_percent((granted - remaining) as f64, granted as f64)
+            used_percent(consumed as f64, granted as f64)
         } else {
             0.0
         };
@@ -1339,7 +1365,7 @@ pub fn poll_warp(
 }
 
 fn factory_lane(window: Option<&Value>, minutes: Option<u32>) -> Result<LaneReading, PollError> {
-    let Some(window) = window else {
+    let Some(window) = window.filter(|value| !value.is_null()) else {
         return Ok(LaneReading::Unavailable);
     };
     let percent = number_field(window, "usedPercent")

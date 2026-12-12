@@ -328,6 +328,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_errors_do_not_echo_artifact_values() {
+        let dir = temp_dir("parse-echo");
+        let sentinel = "sk-usage-abuse-key-3f9d21-fake";
+        let doc = serde_json::json!({
+            "id": "echo-probe",
+            "label": "Echo Probe",
+            "window_strategy": "cost_only",
+            "pricing": "not_priced",
+            "schema_version": sentinel,
+        })
+        .to_string();
+        fs::write(dir.join("bad.json"), doc)
+            .unwrap_or_else(|e| panic!("write bad registry file: {e}"));
+        let err = UsageRegistry::load_dir(&dir)
+            .err()
+            .unwrap_or_else(|| panic!("sentinel schema_version accepted"));
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(!display.contains(sentinel), "display leaked: {display}");
+        assert!(!debug.contains(sentinel), "debug leaked: {debug}");
+        assert!(
+            display.contains("error at line"),
+            "reason must keep category and position: {display}"
+        );
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
     fn load_dir_ignores_non_json_files_but_reads_arrays() {
         let dir = temp_dir("array");
         fs::write(dir.join("notes.txt"), "not a provider")

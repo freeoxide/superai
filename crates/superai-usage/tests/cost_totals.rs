@@ -257,6 +257,102 @@ mod tests {
     }
 
     #[test]
+    fn zero_tokens_in_an_unpriced_class_price_exactly() {
+        let mut table = RateTable::default();
+        table.insert(
+            "openai",
+            "gpt-no-cache-write",
+            ModelRates {
+                input: Usd::parse_rate_per_mtok("1").unwrap(),
+                output: Usd::parse_rate_per_mtok("2").unwrap(),
+                cache_read: None,
+                cache_write: None,
+                tiers: Vec::new(),
+            },
+        );
+        let mut usage_event = event(
+            ts_utc(2026, 10, 13, 1, 0),
+            "openai",
+            "gpt-no-cache-write",
+            1_000_000,
+            1_000_000,
+        );
+        usage_event.cache_read_tokens = Some(0);
+        usage_event.cache_write_tokens = Some(0);
+        let usage = RecordedUsage {
+            events: vec![usage_event],
+            unscanned_records: 0,
+        };
+        let report = CostEngine::new(table)
+            .total(&all_history(), ts_utc(2026, 10, 13, 12, 0), "UTC", &usage)
+            .unwrap();
+        assert_eq!(
+            report.total.spend,
+            Spend::Exact(Usd::parse("3").unwrap()),
+            "zero-token classes bill nothing even without a rate"
+        );
+        let row = report
+            .models
+            .iter()
+            .find(|row| row.model == "gpt-no-cache-write")
+            .unwrap_or_else(|| panic!("priced row dropped"));
+        assert_eq!(row.cost.map(|c| c.to_string()), Some("3".to_owned()));
+    }
+
+    #[test]
+    fn all_one_hour_cache_writes_price_exactly_without_a_cache_write_rate() {
+        let mut table = RateTable::default();
+        table.insert(
+            "openai",
+            "gpt-one-hour-writes",
+            ModelRates {
+                input: Usd::parse_rate_per_mtok("1").unwrap(),
+                output: Usd::parse_rate_per_mtok("2").unwrap(),
+                cache_read: None,
+                cache_write: None,
+                tiers: Vec::new(),
+            },
+        );
+        let mut usage_event = event(
+            ts_utc(2026, 10, 13, 1, 0),
+            "openai",
+            "gpt-one-hour-writes",
+            1_000_000,
+            0,
+        );
+        usage_event.cache_write_tokens = Some(100);
+        usage_event.cache_write_1h_tokens = Some(100);
+        let usage = RecordedUsage {
+            events: vec![usage_event],
+            unscanned_records: 0,
+        };
+        let report = CostEngine::new(table)
+            .total(&all_history(), ts_utc(2026, 10, 13, 12, 0), "UTC", &usage)
+            .unwrap();
+        assert_eq!(
+            report.total.spend,
+            Spend::Exact(Usd::parse("1.0002").unwrap()),
+            "the 1h remainder bills at double input; the empty 5m class bills nothing"
+        );
+    }
+
+    #[test]
+    fn negative_rates_are_rejected() {
+        assert!(
+            Usd::parse_rate_per_mtok("-5").is_err(),
+            "-5 must be refused"
+        );
+        assert!(
+            Usd::parse_rate_per_mtok("-0.5").is_err(),
+            "-0.5 must be refused"
+        );
+        assert!(
+            Usd::parse_rate_per_mtok("5").is_ok(),
+            "a positive rate still parses"
+        );
+    }
+
+    #[test]
     fn cache_class_tokens_price_exactly_when_rates_exist() {
         let mut usage_event = event(
             ts_utc(2026, 10, 13, 1, 0),

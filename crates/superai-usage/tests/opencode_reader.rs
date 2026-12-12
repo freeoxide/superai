@@ -187,6 +187,36 @@ mod tests {
     }
 
     #[test]
+    fn overlong_provider_or_model_ids_are_refused_whole() {
+        let fixture = Fixture::new("long-identifier");
+        fixture.session("s1", None, BASE_MS);
+        let long_provider = serde_json::json!({
+            "model": { "providerID": "p".repeat(1025), "id": "gpt-5.1" },
+            "tokens": { "input": 10, "output": 5 }
+        })
+        .to_string();
+        let long_model = serde_json::json!({
+            "model": { "providerID": "openai", "id": "m".repeat(1025) },
+            "tokens": { "input": 10, "output": 5 }
+        })
+        .to_string();
+        let at_cap_model = serde_json::json!({
+            "model": { "providerID": "openai", "id": "m".repeat(1024) },
+            "tokens": { "input": 10, "output": 5 }
+        })
+        .to_string();
+        fixture.message("b1", "s1", "assistant", BASE_MS, &long_provider);
+        fixture.message("b2", "s1", "assistant", BASE_MS + 1_000, &long_model);
+        fixture.message("ok1", "s1", "assistant", BASE_MS + 2_000, &at_cap_model);
+        let path = fixture.done();
+
+        let usage = scan_history(&path).unwrap_or_else(|e| panic!("scan: {e}"));
+        assert_eq!(usage.events.len(), 1, "only the at-cap row survives");
+        assert_eq!(usage.events[0].model.len(), 1024);
+        assert_eq!(usage.unscanned_records, 2);
+    }
+
+    #[test]
     fn credential_table_bytes_never_reach_parsed_output() {
         let fixture = Fixture::new("canary");
         fixture.session("s1", None, BASE_MS);

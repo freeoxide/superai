@@ -19,7 +19,8 @@ use superai_usage::poller::{
     parse_clinepass_limits, parse_codex_usage, parse_deepseek_balance, parse_factory_limits,
     parse_gemini_quota, parse_kilo_credits, parse_minimax_remains, parse_mistral_credits,
     parse_openrouter_responses, parse_warp_graphql, parse_zed_billing, poll_clinepass,
-    poll_codex_plan, poll_gemini_plan, poll_warp, poll_zed, validate_minimax_endpoint_override,
+    poll_codex_plan, poll_factory, poll_gemini_plan, poll_warp, poll_zed,
+    validate_minimax_endpoint_override,
 };
 use superai_usage::window::LaneReading;
 
@@ -304,6 +305,55 @@ mod tests {
             Some(instant("2026-11-01T00:00:00Z"))
         );
         assert!(close(used_percent_of(&snapshot.secondary), 40.0));
+    }
+
+    #[test]
+    fn warp_graphql_grant_overflow_and_underflow_are_parse_errors() {
+        let overflow = serde_json::json!({
+            "data": { "user": { "user": {
+                "requestLimitInfo": { "isUnlimited": false, "requestLimit": 500, "requestsUsedSinceLastRefresh": 125 },
+                "bonusGrants": [
+                    { "requestCreditsGranted": i64::MAX, "requestCreditsRemaining": 0 },
+                    { "requestCreditsGranted": i64::MAX, "requestCreditsRemaining": 0 }
+                ]
+            } } }
+        })
+        .to_string();
+        assert!(
+            parse_warp_graphql(&overflow).is_err(),
+            "two maximal grants must error, not wrap"
+        );
+
+        let underflow = serde_json::json!({
+            "data": { "user": { "user": {
+                "requestLimitInfo": { "isUnlimited": false, "requestLimit": 500, "requestsUsedSinceLastRefresh": 125 },
+                "bonusGrants": [
+                    { "requestCreditsGranted": 10, "requestCreditsRemaining": 11 }
+                ]
+            } } }
+        })
+        .to_string();
+        assert!(
+            parse_warp_graphql(&underflow).is_err(),
+            "remaining above granted is a parse error"
+        );
+    }
+
+    #[test]
+    fn factory_limits_treat_a_null_window_as_unavailable() {
+        let body = serde_json::json!({
+            "limits": { "standard": {
+                "fiveHour": { "usedPercent": 10 },
+                "weekly": { "usedPercent": 20 },
+                "monthly": null
+            } }
+        })
+        .to_string();
+        let snapshot = parse_factory_limits(&body)
+            .unwrap_or_else(|e| panic!("null monthly window must not fail the poll: {e}"));
+        assert!(close(used_percent_of(&snapshot.primary), 10.0));
+        assert!(close(used_percent_of(&snapshot.secondary), 20.0));
+        assert_eq!(snapshot.tertiary, LaneReading::Unavailable);
     }
 
     #[test]
@@ -627,6 +677,74 @@ mod tests {
             .unwrap_or_else(|e| panic!("snapshot not serializable: {e}"));
         assert!(rendered.contains("\"provider\":\"cline-pass\""));
         assert!(!rendered.contains(SENTINEL));
+    }
+
+    /// Set in the child [`also_with_a_named_proxy`] spawns, so the child runs
+    /// the test body again under a proxy-named environment.
+    const NAMED_PROXY_CHILD: &str = "SUPERAI_TEST_NAMED_PROXY_CHILD";
+
+    fn also_with_a_named_proxy(test: &'static str, proxy: &str) {
+        if std::env::var_os(NAMED_PROXY_CHILD).is_some() {
+            return;
+        }
+        let mut command = std::process::Command::new(
+            std::env::current_exe().unwrap_or_else(|e| panic!("current exe: {e}")),
+        );
+        command.arg("--exact").arg(test).env(NAMED_PROXY_CHILD, "1");
+        for name in ["NO_PROXY", "no_proxy"] {
+            command.env_remove(name);
+        }
+        for name in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            command.env(name, proxy);
+        }
+        let child = command
+            .output()
+            .unwrap_or_else(|e| panic!("spawn the named-proxy child: {e}"));
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the named-proxy child failed or ran no test: {}{stdout}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    #[test]
+    fn poller_dispatch_to_loopback_bypasses_a_named_proxy() {
+        let proxy = serve_once(ok_json(&fixture("factory-limits.json")));
+        let proxy_base = proxy
+            .endpoint
+            .split('/')
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("/");
+        also_with_a_named_proxy(
+            "tests::poller_dispatch_to_loopback_bypasses_a_named_proxy",
+            &proxy_base,
+        );
+
+        let served = serve_once(ok_json(&fixture("factory-limits.json")));
+        let snapshot = poll_factory(&served.endpoint, &PollSecret::new(SENTINEL), &limits())
+            .unwrap_or_else(|e| panic!("loopback poll failed: {e}"));
+        assert_eq!(snapshot.provider, "factory");
+        let received = served
+            .request
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("loopback target never received the poll: {e}"));
+        assert!(
+            received.contains(&format!("authorization: Bearer {SENTINEL}")),
+            "auth header must reach the loopback target directly"
+        );
+        assert!(
+            proxy.request.try_recv().is_err(),
+            "a loopback poll went to the named proxy"
+        );
     }
 
     #[test]
@@ -986,6 +1104,28 @@ mod tests {
             clinepass_session(&dir.join("missing.json"), 64)
                 .unwrap_or_else(|e| panic!("missing file errored: {e}"))
                 .is_none()
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn clinepass_session_distinguishes_missing_from_other_stat_errors() {
+        let dir = temp_dir("clinepass-stat-error");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").unwrap_or_else(|e| panic!("write blocker: {e}"));
+        // Stat through a regular file fails with ENOTDIR, not NotFound:
+        // it must propagate instead of reading as "no session".
+        let error = clinepass_session(&blocker.join("session.json"), 64)
+            .expect_err("a non-NotFound stat error must propagate");
+        assert!(
+            matches!(error, PollError::Transport { .. }),
+            "got {error:?}"
+        );
+        assert!(
+            clinepass_session(&dir.join("missing.json"), 64)
+                .unwrap_or_else(|e| panic!("missing file errored: {e}"))
+                .is_none(),
+            "a missing session still reads as no session"
         );
         drop(std::fs::remove_dir_all(&dir));
     }

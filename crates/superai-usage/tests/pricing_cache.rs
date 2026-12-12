@@ -137,6 +137,85 @@ mod tests {
     }
 
     #[test]
+    fn store_replaces_the_existing_file_and_leaves_no_temp_files() {
+        let dir = temp_dir("cache-replace");
+        let cache = PricingCache::new(&dir);
+        cache
+            .store(&sample_table(), hours_before(now(), 2))
+            .unwrap_or_else(|e| panic!("first store: {e}"));
+        let second_at = hours_before(now(), 1);
+        cache
+            .store(&sample_table(), second_at)
+            .unwrap_or_else(|e| panic!("replacing store: {e}"));
+        assert_eq!(
+            listing(&dir.join("model-pricing")),
+            vec!["models-dev.json".to_owned()],
+            "no temp files may survive a store"
+        );
+        let loaded = cache
+            .load()
+            .unwrap_or_else(|| panic!("replaced cache must load"));
+        assert_eq!(loaded.fetched_at, second_at);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(cache.path())
+                .unwrap_or_else(|e| panic!("stat cache: {e}"))
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "the cache file must be 0600");
+        }
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_a_fifo_and_a_symlink_without_blocking() {
+        let fifo_dir = temp_dir("cache-fifo");
+        let fifo_cache = PricingCache::new(&fifo_dir);
+        let fifo_parent = fifo_cache
+            .path()
+            .parent()
+            .unwrap_or_else(|| panic!("cache path has no parent"));
+        fs::create_dir_all(fifo_parent)
+            .unwrap_or_else(|e| panic!("mkdir {}: {e}", fifo_parent.display()));
+        let status = std::process::Command::new("mkfifo")
+            .arg(fifo_cache.path())
+            .status()
+            .unwrap_or_else(|e| panic!("spawn mkfifo: {e}"));
+        assert!(status.success(), "mkfifo(1) must exist to run this test");
+        assert!(
+            fifo_cache.load().is_none(),
+            "a FIFO cache path must be refused before open"
+        );
+        drop(fs::remove_dir_all(&fifo_dir));
+
+        let link_dir = temp_dir("cache-symlink");
+        let source_dir = temp_dir("cache-symlink-source");
+        let source = PricingCache::new(&source_dir);
+        source
+            .store(&sample_table(), hours_before(now(), 1))
+            .unwrap_or_else(|e| panic!("store source cache: {e}"));
+        let target = link_dir.join("real-models-dev.json");
+        fs::copy(source.path(), &target).unwrap_or_else(|e| panic!("copy cache: {e}"));
+        let cache = PricingCache::new(&link_dir);
+        let link_parent = cache
+            .path()
+            .parent()
+            .unwrap_or_else(|| panic!("cache path has no parent"));
+        fs::create_dir_all(link_parent)
+            .unwrap_or_else(|e| panic!("mkdir {}: {e}", link_parent.display()));
+        std::os::unix::fs::symlink(&target, cache.path())
+            .unwrap_or_else(|e| panic!("symlink cache: {e}"));
+        assert!(
+            cache.load().is_none(),
+            "a symlinked cache path must be refused even to a valid file"
+        );
+        drop(fs::remove_dir_all(&link_dir));
+        drop(fs::remove_dir_all(&source_dir));
+    }
+
+    #[test]
     fn freshness_transitions_at_the_24_hour_ttl() {
         let dir = temp_dir("cache-ttl");
         let cache = PricingCache::new(&dir);

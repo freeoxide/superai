@@ -680,7 +680,6 @@ fn ledger_report(
     rows: &[RequestRow],
     range: &PeriodRange,
 ) -> Result<(Spend, Vec<ModelRow>), CliError> {
-    #[derive(Default)]
     struct Group {
         input: u64,
         output: u64,
@@ -706,7 +705,14 @@ fn ledger_report(
             missing.insert("ledger/unattributed-row".to_owned());
             continue;
         };
-        let entry = groups.entry((provider.clone(), model.clone())).or_default();
+        let entry = groups
+            .entry((provider.clone(), model.clone()))
+            .or_insert(Group {
+                input: 0,
+                output: 0,
+                events: 0,
+                cost: Some(Usd::ZERO),
+            });
         entry.input = entry
             .input
             .checked_add(row.input_tokens.unwrap_or(0))
@@ -717,8 +723,11 @@ fn ledger_report(
             .ok_or_else(overflow)?;
         entry.events = entry.events.checked_add(1).ok_or_else(overflow)?;
         if let Some(cost) = row.cost_usd {
-            let sum = entry.cost.unwrap_or(Usd::ZERO);
-            entry.cost = Some(sum.checked_add(cost).ok_or_else(overflow)?);
+            // A poisoned group stays poisoned: once any row is unpriced,
+            // later priced rows must not clear the missing cost.
+            if let Some(sum) = entry.cost {
+                entry.cost = Some(sum.checked_add(cost).ok_or_else(overflow)?);
+            }
             total = total.checked_add(cost).ok_or_else(overflow)?;
         } else {
             entry.cost = None;
@@ -1524,6 +1533,78 @@ mod tests {
             .find(|row| row.provider == "openai")
             .unwrap_or_else(|| panic!("openai row: {models:?}"));
         assert_eq!(openai.cost.as_deref(), Some("0.0005"));
+    }
+
+    #[test]
+    fn ledger_report_keeps_a_group_unpriced_after_an_unpriced_row() {
+        let rows = vec![
+            ledger_row(
+                "2026-10-13T11:00:00Z",
+                Some("anthropic"),
+                Some("claude-sonnet-4-5"),
+                100,
+                50,
+                Some("1"),
+            ),
+            ledger_row(
+                "2026-10-13T11:01:00Z",
+                Some("anthropic"),
+                Some("claude-sonnet-4-5"),
+                100,
+                50,
+                None,
+            ),
+            ledger_row(
+                "2026-10-13T11:02:00Z",
+                Some("anthropic"),
+                Some("claude-sonnet-4-5"),
+                100,
+                50,
+                Some("2"),
+            ),
+            ledger_row(
+                "2026-10-13T11:03:00Z",
+                Some("openai"),
+                Some("gpt-5.1"),
+                10,
+                5,
+                Some("1"),
+            ),
+            ledger_row(
+                "2026-10-13T11:04:00Z",
+                Some("openai"),
+                Some("gpt-5.1"),
+                10,
+                5,
+                Some("2"),
+            ),
+        ];
+        let all = PeriodRange {
+            start: None,
+            end: ts("2026-10-13T12:00:00Z"),
+        };
+        let (spend, models) =
+            ledger_report(&rows, &all).unwrap_or_else(|e| panic!("ledger report: {e}"));
+        assert_eq!(
+            spend,
+            Spend::Unavailable {
+                missing_pricing: vec!["anthropic/claude-sonnet-4-5".to_owned()]
+            }
+        );
+        let poisoned = models
+            .iter()
+            .find(|row| row.provider == "anthropic")
+            .unwrap_or_else(|| panic!("poisoned row missing: {models:?}"));
+        assert_eq!(
+            poisoned.cost, None,
+            "an unpriced row poisons the group permanently"
+        );
+        assert_eq!(poisoned.events, 3);
+        let priced = models
+            .iter()
+            .find(|row| row.provider == "openai")
+            .unwrap_or_else(|| panic!("priced row missing: {models:?}"));
+        assert_eq!(priced.cost.as_deref(), Some("3"));
     }
 
     #[test]

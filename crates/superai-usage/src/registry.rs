@@ -343,7 +343,7 @@ fn parse_entries(source: &str, text: &str) -> Result<Vec<UsageProviderEntry>, Re
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|e| RegistryError::Parse {
             path: source.to_owned(),
-            reason: e.to_string(),
+            reason: shape_reason(&e),
         })?;
     let raw = match value {
         serde_json::Value::Array(items) => items,
@@ -354,12 +354,23 @@ fn parse_entries(source: &str, text: &str) -> Result<Vec<UsageProviderEntry>, Re
         let entry: UsageProviderEntry =
             serde_json::from_value(item).map_err(|e| RegistryError::Parse {
                 path: source.to_owned(),
-                reason: e.to_string(),
+                reason: shape_reason(&e),
             })?;
         entry.validate()?;
         entries.push(entry);
     }
     Ok(entries)
+}
+
+/// serde's message quotes artifact values, which must never reach an
+/// error string; only the category and position survive here.
+fn shape_reason(error: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
 }
 
 fn is_iso_date(value: &str) -> bool {

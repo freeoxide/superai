@@ -177,8 +177,10 @@ fn text_cell<'a>(row: &'a Row<'_>, column: &str) -> Option<&'a str> {
 }
 
 fn row_event(row: &Row<'_>) -> Option<UsageEvent> {
-    let provider = text_cell(row, "provider_id")?.to_owned();
-    let model = text_cell(row, "model_id")?.to_owned();
+    let provider = text_cell(row, "provider_id")
+        .and_then(identifier)?
+        .to_owned();
+    let model = text_cell(row, "model_id").and_then(identifier)?.to_owned();
     let session_id = text_cell(row, "session_id")
         .map(str::trim)
         .and_then(identifier)

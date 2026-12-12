@@ -462,14 +462,18 @@ impl LedgerClient {
         // error text.
         let endpoint = format!("{}{path}", self.base_url);
         let mut current = endpoint.clone();
-        for _ in 0..=MAX_REDIRECTS {
+        for hop in 0..=MAX_REDIRECTS {
             let mut request = self
                 .agent
                 .get(&current)
                 .header("Authorization", format!("Bearer {}", self.token.expose()))
                 .header("Accept", "application/json");
-            for (key, value) in query {
-                request = request.query(key, value);
+            // Redirect targets may already carry query params; re-applying
+            // `query` would duplicate them on every later hop.
+            if hop == 0 {
+                request = query
+                    .iter()
+                    .fold(request, |request, (key, value)| request.query(key, value));
             }
             let mut response = request.call().map_err(|e| match e {
                 ureq::Error::StatusCode(code) => LedgerError::Status { code },
@@ -748,8 +752,23 @@ fn is_tunnel_host(host: &str) -> bool {
     }
     // A digits-only or colon-carrying string is an IP spelling, not a name;
     // refusing those keeps public IPv6 literals off plain http.
+    if is_numeric_ip_spelling(host) {
+        return false;
+    }
     host.ends_with(".ts.net")
         || (!host.contains(['.', ':']) && host.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+/// Single-label `inet_aton` number spellings (decimal, octal, or `0x` hex):
+/// `http://0xa9fea9fe` names 169.254.169.254, not a search-domain host.
+fn is_numeric_ip_spelling(host: &str) -> bool {
+    if !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let Some(rest) = host.strip_prefix("0x").or_else(|| host.strip_prefix("0X")) else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Strict dotted-quad parse: no empty or over-long part, no leading zero
@@ -874,6 +893,30 @@ mod tests {
             "http://public.example.com:8080",
         ] {
             assert!(base_url_reason(url).is_some(), "`{url}` passed validation");
+        }
+    }
+
+    #[test]
+    fn hex_and_numeric_ip_spellings_are_not_tunnel_hosts() {
+        // Single-label inet_aton spellings name public or metadata IPs,
+        // not search-domain hosts; the admin token must never ride there.
+        for url in [
+            "http://0x01010101",
+            "http://0x08080808",
+            "http://0xa9fea9fe",
+            "http://0X7f000001",
+            "http://0x01010101:8080",
+            "http://0x7f.0.0.1",
+            "http://2130706433",
+            "http://017700000001",
+        ] {
+            assert!(
+                base_url_reason(url).is_some(),
+                "`{url}` passed endpoint validation"
+            );
+        }
+        for url in ["http://llmproxy", "http://llmproxy:8080"] {
+            assert!(base_url_reason(url).is_none(), "`{url}` was refused");
         }
     }
 

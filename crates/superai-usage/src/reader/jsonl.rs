@@ -250,8 +250,10 @@ pub fn scan_claude_transcripts(roots: &[PathBuf]) -> ScanOutcome {
 pub fn scan_codex_rollouts(roots: &[PathBuf]) -> ScanOutcome {
     let mut outcome = ScanOutcome::default();
     let mut events = Vec::new();
+    let mut seen_prior: BTreeSet<CodexEventKey> = BTreeSet::new();
     for path in jsonl_files(roots, &mut outcome.unreadable_artifacts) {
         let mut file = CodexFile::default();
+        let mut file_events = Vec::new();
         for_each_line(
             &path,
             &mut outcome,
@@ -261,13 +263,50 @@ pub fn scan_codex_rollouts(roots: &[PathBuf]) -> ScanOutcome {
                 LineOutcome::Skipped => counts.skipped += 1,
                 LineOutcome::Row(event) | LineOutcome::RowWithGap(event) => {
                     counts.parsed += 1;
-                    events.push(event);
+                    file_events.push(event);
                 }
             },
         );
+        // A rollout copied between sessions/ and archived_sessions/
+        // re-emits identical deltas; cross-file repeats count once.
+        let mut file_keys = Vec::new();
+        for event in file_events {
+            let key = codex_event_key(&event);
+            if !seen_prior.contains(&key) {
+                events.push(event);
+            }
+            file_keys.push(key);
+        }
+        seen_prior.extend(file_keys);
     }
     outcome.events = events;
     outcome
+}
+
+type CodexEventKey = (
+    Option<String>,
+    Timestamp,
+    String,
+    String,
+    u64,
+    u64,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+);
+
+fn codex_event_key(event: &UsageEvent) -> CodexEventKey {
+    (
+        event.session_id.clone(),
+        event.timestamp,
+        event.provider.clone(),
+        event.model.clone(),
+        event.input_tokens,
+        event.output_tokens,
+        event.cache_read_tokens,
+        event.cache_write_tokens,
+        event.cache_write_1h_tokens,
+    )
 }
 
 /// Scan pi/omp session JSONL under the resolved roots. Costs are rate

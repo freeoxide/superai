@@ -739,6 +739,39 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn redirect_hops_do_not_duplicate_query_params() {
+        let mock = MockLedger::start(vec![
+            Reply::Redirect {
+                location: "/usage/summary?retry=1".to_owned(),
+            },
+            Reply::Respond {
+                status: "200 OK",
+                body: fixture("summary-provider.json"),
+            },
+        ]);
+        let client = make_client(&mock.base_url());
+        let summary = client
+            .summary("24h", SummaryGroupBy::Provider)
+            .unwrap_or_else(|e| panic!("same-origin redirect failed: {e:?}"));
+        assert_eq!(summary.rows.len(), 2);
+        let sent = mock.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0].target.matches("window=").count(),
+            1,
+            "{}",
+            sent[0].target
+        );
+        assert_eq!(
+            sent[0].target.matches("group_by=").count(),
+            1,
+            "{}",
+            sent[0].target
+        );
+        assert_eq!(sent[1].target, "/usage/summary?retry=1");
+    }
+
     /// Set in the child [`also_with_a_named_proxy`] spawns, so the child runs
     /// the test body instead of spawning again.
     const NAMED_PROXY_CHILD: &str = "SUPERAI_TEST_NAMED_PROXY_CHILD";
