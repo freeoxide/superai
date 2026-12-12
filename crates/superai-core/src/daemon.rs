@@ -210,10 +210,14 @@ impl DaemonStartLock {
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
+                // Windows mandatory locking denies other handles read access, so no pid is reported there.
+                #[cfg(not(windows))]
                 let holder_pid =
                     serde_json::from_slice::<StartLockFile>(&read_lock_bytes(&mut file))
                         .ok()
                         .map(|lock| lock.pid);
+                #[cfg(windows)]
+                let holder_pid: Option<u32> = None;
                 return Err(held_err(holder_pid));
             }
             Err(e) => {

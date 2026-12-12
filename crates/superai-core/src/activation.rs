@@ -288,9 +288,13 @@ impl ActivationLock {
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
+                // Windows mandatory locking denies other handles read access, so no pid is reported there.
+                #[cfg(not(windows))]
                 let holder_pid = serde_json::from_slice::<LockFile>(&read_lock_bytes(&mut file))
                     .ok()
                     .map(|lock| lock.pid);
+                #[cfg(windows)]
+                let holder_pid: Option<u32> = None;
                 return Err(CoreError::ActivationLockHeld { path, holder_pid });
             }
             Err(e) => {
@@ -1150,8 +1154,13 @@ mod tests {
         let lock = ActivationLock::acquire(&dir, "zcode").unwrap();
         let err = ActivationLock::acquire(&dir, "zcode").unwrap_err();
         match err {
-            CoreError::ActivationLockHeld { holder_pid, .. } => {
+            CoreError::ActivationLockHeld { path, holder_pid } => {
+                assert!(path.ends_with(LOCK_FILE_NAME));
+                #[cfg(not(windows))]
                 assert_eq!(holder_pid, Some(std::process::id()));
+                // Windows mandatory locking denies other handles read access, so no pid is reported there.
+                #[cfg(windows)]
+                assert_eq!(holder_pid, None);
             }
             other => panic!("expected ActivationLockHeld, got {other:?}"),
         }
