@@ -9,46 +9,6 @@ use serde_json::{Map, Value};
 
 use crate::error::{ConfigError, Result};
 
-#[cfg(test)]
-fn strip_trailing_commas(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
-    let mut run = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut idx = 0usize;
-
-    while let Some(&ch) = bytes.get(idx) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == b'\\' {
-                escaped = true;
-            } else if ch == b'"' {
-                in_string = false;
-            }
-            idx += 1;
-        } else if ch == b'"' {
-            in_string = true;
-            idx += 1;
-        } else if ch == b',' {
-            let mut look = idx + 1;
-            while matches!(bytes.get(look), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                look += 1;
-            }
-            if matches!(bytes.get(look), Some(b'}' | b']')) {
-                output.push_str(input.get(run..idx).unwrap_or_default());
-                run = idx + 1;
-            }
-            idx += 1;
-        } else {
-            idx += 1;
-        }
-    }
-    output.push_str(input.get(run..).unwrap_or_default());
-    output
-}
-
 /// Strip JSONC extensions (comments + trailing commas) to produce strict JSON.
 pub fn strip_jsonc(input: &str) -> String {
     strip_jsonc_cow(input).into_owned()
@@ -97,6 +57,55 @@ fn comment_end_at(bytes: &[u8], slash: usize) -> usize {
     }
 }
 
+/// Comment bytes become spaces (newlines stay), so tokens never fuse
+/// and line numbers survive; an unterminated block stays verbatim to fail.
+fn push_comment_replacement(out: &mut String, text: &str, start: usize, end: usize) {
+    let bytes = text.as_bytes();
+    let unterminated =
+        bytes.get(start + 1) == Some(&b'*') && block_comment_end(bytes, start + 2).is_none();
+    if unterminated {
+        out.push_str(span(text, start, end));
+        return;
+    }
+    for &b in bytes.get(start..end).unwrap_or_default() {
+        out.push(if b == b'\n' { '\n' } else { ' ' });
+    }
+}
+
+fn has_unterminated_block_comment(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            return block_comment_end(bytes, i + 2).is_none();
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = comment_end_at(bytes, i);
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn comment_pair_at(bytes: &[u8], at: usize) -> bool {
     bytes.get(at) == Some(&b'/') && matches!(bytes.get(at + 1), Some(b'/' | b'*'))
 }
@@ -134,6 +143,7 @@ pub(crate) fn strip_jsonc_comments_cow(text: &str) -> Cow<'_, str> {
         if comment_pair_at(bytes, p) {
             flush_span(&mut out, text, run, p);
             let end = comment_end_at(bytes, p);
+            push_comment_replacement(&mut out, text, p, end);
             skip_until = end;
             run = end;
         }
@@ -168,6 +178,7 @@ fn strip_fused_cow(text: &str) -> Cow<'_, str> {
         if comment_pair_at(bytes, p) {
             flush_span(&mut out, text, run, p);
             let end = comment_end_at(bytes, p);
+            push_comment_replacement(&mut out, text, p, end);
             skip_until = end;
             run = end;
             continue;
@@ -229,21 +240,32 @@ fn strip_trailing_commas_cow(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn read_fresh(path: &Path) -> Result<(String, crate::snapshot::Snapshot)> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let snap = crate::snapshot::snapshot_with_bytes(path, text.as_bytes());
+            Ok((text, snap))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok((String::new(), crate::snapshot::snapshot(path)))
+        }
+        Err(e) => Err(ConfigError::io(path, e)),
+    }
+}
+
+fn load_value_with_snapshot(path: &Path) -> Result<(Value, crate::snapshot::Snapshot)> {
+    let (text, snap) = read_fresh(path)?;
+    if text.trim().is_empty() {
+        return Ok((Value::Object(Map::new()), snap));
+    }
+    let value = crate::json::parse_strict(&strip_jsonc_cow(&text), path)?;
+    Ok((value, snap))
+}
+
 /// Read fresh; comments and trailing commas accepted, duplicates rejected.
 /// The root must be an object; use [`load_value`] for arbitrary roots.
 pub fn load(path: &Path) -> Result<Map<String, Value>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
-        Err(e) => return Err(ConfigError::io(path, e)),
-    };
-
-    if text.trim().is_empty() {
-        return Ok(Map::new());
-    }
-
-    let value = crate::json::parse_strict(&strip_jsonc_cow(&text), path)?;
-    match value {
+    match load_value_with_snapshot(path)?.0 {
         Value::Object(map) => Ok(map),
         _ => Err(ConfigError::NotAnObject {
             path: path.to_path_buf(),
@@ -253,21 +275,14 @@ pub fn load(path: &Path) -> Result<Map<String, Value>> {
 
 /// Read JSONC as `Value`, preserving an arbitrary root type (array, scalar, …).
 pub fn load_value(path: &Path) -> Result<Value> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Object(Map::new())),
-        Err(e) => return Err(ConfigError::io(path, e)),
-    };
-
-    if text.trim().is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
-
-    crate::json::parse_strict(&strip_jsonc_cow(&text), path)
+    Ok(load_value_with_snapshot(path)?.0)
 }
 
 fn ensure_lossless_write(path: &Path) -> Result<()> {
     match std::fs::read_to_string(path) {
+        Ok(text) if has_unterminated_block_comment(&text) => {
+            Err(ConfigError::lossy_write(path, "jsonc"))
+        }
         Ok(text) if strip_jsonc_cow(&text).as_ref() != text => {
             Err(ConfigError::lossy_write(path, "jsonc"))
         }
@@ -286,33 +301,55 @@ fn jsonc_text(path: &Path, value: impl serde::Serialize) -> Result<String> {
     Ok(text)
 }
 
-fn commit_jsonc(path: &Path, text: &str) -> Result<crate::transaction::FileCommitReport> {
-    crate::transaction::commit_file(
-        "jsonc-store",
-        path,
-        text.as_bytes(),
-        crate::document::DocumentKind::JsonC,
-    )
-}
-
 /// Back up, then write normalized JSON; refused with `LossyWrite` when the
 /// target carries comments or trailing commas (DOC-05).
 pub fn store(
     path: &Path,
     config: &Map<String, Value>,
 ) -> Result<crate::transaction::FileCommitReport> {
-    ensure_lossless_write(path)?;
-    let text = jsonc_text(path, config)?;
-    commit_jsonc(path, &text)
+    store_expecting(path, config, None)
 }
 
 /// [`store`] for any root, returning the boundary's
 /// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
 /// and warnings); same lossless-write gate.
 pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::FileCommitReport> {
+    store_value_expecting(path, value, None)
+}
+
+pub(crate) fn store_expecting(
+    path: &Path,
+    config: &Map<String, Value>,
+    expected: Option<&crate::snapshot::Snapshot>,
+) -> Result<crate::transaction::FileCommitReport> {
+    ensure_lossless_write(path)?;
+    let text = jsonc_text(path, config)?;
+    commit_jsonc(path, &text, expected)
+}
+
+/// [`store_value`] refusing a foreign edit made since the read.
+pub(crate) fn store_value_expecting(
+    path: &Path,
+    value: &Value,
+    expected: Option<&crate::snapshot::Snapshot>,
+) -> Result<crate::transaction::FileCommitReport> {
     ensure_lossless_write(path)?;
     let text = jsonc_text(path, value)?;
-    commit_jsonc(path, &text)
+    commit_jsonc(path, &text, expected)
+}
+
+fn commit_jsonc(
+    path: &Path,
+    text: &str,
+    expected: Option<&crate::snapshot::Snapshot>,
+) -> Result<crate::transaction::FileCommitReport> {
+    crate::transaction::commit_file_expecting(
+        "jsonc-store",
+        path,
+        text.as_bytes(),
+        crate::document::DocumentKind::JsonC,
+        expected,
+    )
 }
 
 /// Read fresh, apply `edit`, write back only if changed; no-ops stay
@@ -321,13 +358,18 @@ pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCo
 where
     F: FnOnce(&mut Map<String, Value>),
 {
-    let mut config = load(path)?;
+    let (value, expected) = load_value_with_snapshot(path)?;
+    let Value::Object(mut config) = value else {
+        return Err(ConfigError::NotAnObject {
+            path: path.to_path_buf(),
+        });
+    };
     let original = config.clone();
     edit(&mut config);
     if config == original {
         return Ok(None);
     }
-    store(path, &config).map(Some)
+    store_expecting(path, &config, Some(&expected)).map(Some)
 }
 
 /// [`edit`] over [`Value`]; same gate.
@@ -335,13 +377,13 @@ pub fn edit_value<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::
 where
     F: FnOnce(&mut Value),
 {
-    let mut value = load_value(path)?;
+    let (mut value, expected) = load_value_with_snapshot(path)?;
     let original = value.clone();
     edit(&mut value);
     if value == original {
         return Ok(None);
     }
-    store_value(path, &value).map(Some)
+    store_value_expecting(path, &value, Some(&expected)).map(Some)
 }
 
 /// DOC-10 disclosure; files carrying JSONC material never reformat (their
@@ -366,8 +408,117 @@ mod tests {
         (dir, path)
     }
 
+    fn scalar_line_end(bytes: &[u8], slash: usize) -> usize {
+        let mut i = slash;
+        while let Some(&c) = bytes.get(i) {
+            if c == b'\n' {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    fn scalar_block_end(bytes: &[u8], slash: usize) -> Option<usize> {
+        let mut j = slash + 2;
+        while let Some(&c) = bytes.get(j) {
+            if c == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                return Some(j + 2);
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn scalar_lookahead(bytes: &[u8], mut look: usize) -> usize {
+        loop {
+            match bytes.get(look) {
+                Some(b' ' | b'\t' | b'\n' | b'\r') => look += 1,
+                Some(b'/') if bytes.get(look + 1) == Some(&b'/') => {
+                    look = scalar_line_end(bytes, look);
+                }
+                Some(b'/') if bytes.get(look + 1) == Some(&b'*') => {
+                    look = scalar_block_end(bytes, look).unwrap_or(bytes.len());
+                }
+                _ => return look,
+            }
+        }
+    }
+
+    fn scalar_string_step(b: u8, escaped: &mut bool, in_string: &mut bool) {
+        if *escaped {
+            *escaped = false;
+        } else if b == b'\\' {
+            *escaped = true;
+        } else if b == b'"' {
+            *in_string = false;
+        }
+    }
+
+    fn scalar_push_block_spaces(out: &mut Vec<u8>, bytes: &[u8], start: usize, end: usize) {
+        for &c in bytes.get(start..end).unwrap_or_default() {
+            out.push(if c == b'\n' { b'\n' } else { b' ' });
+        }
+    }
+
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "scalar scanner tracks string and comment state inline"
+    )]
+    fn scalar_strip(input: &str, strip_commas: bool) -> String {
+        let bytes = input.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        while let Some(&b) = bytes.get(i) {
+            if in_string {
+                out.push(b);
+                scalar_string_step(b, &mut escaped, &mut in_string);
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                out.push(b);
+                i += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                let end = scalar_line_end(bytes, i);
+                out.resize(out.len() + (end - i), b' ');
+                i = end;
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                if let Some(end) = scalar_block_end(bytes, i) {
+                    scalar_push_block_spaces(&mut out, bytes, i, end);
+                    i = end;
+                } else {
+                    out.extend_from_slice(bytes.get(i..).unwrap_or_default());
+                    break;
+                }
+                continue;
+            }
+            if strip_commas && b == b',' {
+                let look = scalar_lookahead(bytes, i + 1);
+                if matches!(bytes.get(look), Some(b'}' | b']')) {
+                    i += 1;
+                    continue;
+                }
+            }
+            out.push(b);
+            i += 1;
+        }
+        String::from_utf8(out).unwrap_or_default()
+    }
+
     fn scalar_strip_jsonc(text: &str) -> String {
-        strip_trailing_commas(&crate::document::strip_jsonc_comments(text))
+        scalar_strip(text, true)
+    }
+
+    fn scalar_strip_comments(text: &str) -> String {
+        scalar_strip(text, false)
     }
 
     #[test]
@@ -413,7 +564,7 @@ mod tests {
             );
             assert_eq!(
                 strip_jsonc_comments_cow(case).as_ref(),
-                crate::document::strip_jsonc_comments(case),
+                scalar_strip_comments(case),
                 "comments-only cow case {case:?}"
             );
         }
@@ -467,7 +618,7 @@ mod tests {
             );
             assert_eq!(
                 strip_jsonc_comments_cow(&input).as_ref(),
-                crate::document::strip_jsonc_comments(&input),
+                scalar_strip_comments(&input),
                 "comments-only input {input:?}"
             );
         }
@@ -476,7 +627,7 @@ mod tests {
     #[test]
     fn line_comment_swallows_the_cr_of_crlf() {
         let input = "{\"a\":1, // c\r\n\"b\":2}\n";
-        assert_eq!(strip_jsonc(input), "{\"a\":1, \n\"b\":2}\n");
+        assert_eq!(strip_jsonc(input), "{\"a\":1,      \n\"b\":2}\n");
     }
 
     #[test]
@@ -512,7 +663,7 @@ mod tests {
             );
             assert_eq!(
                 strip_jsonc_comments_cow(case).as_ref(),
-                crate::document::strip_jsonc_comments(case),
+                scalar_strip_comments(case),
                 "pathological comments-only input of len {}",
                 case.len()
             );
@@ -773,6 +924,65 @@ mod tests {
 
     /// Each of `store`, `edit` and `edit_value` reports a key written into a
     /// file others can read, stays silent on a private file and on a no-op.
+    #[test]
+    fn unterminated_block_comment_is_a_parse_error() {
+        let (_dir, path) = scratch("unclosed.jsonc");
+        std::fs::write(&path, "{\"a\":1} /* unclosed").unwrap();
+        match load(&path) {
+            Err(ConfigError::Json { .. }) => {}
+            other => panic!("expected Json error for an unterminated block, got {other:?}"),
+        }
+        assert!(
+            strip_jsonc("{\"a\":1} /* unclosed").contains("/* unclosed"),
+            "the unterminated marker must survive stripping to fail the parse"
+        );
+        drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn block_comment_between_digits_does_not_fuse_them() {
+        assert_ne!(strip_jsonc("[1/*c*/2]"), "[12]");
+        assert!(
+            serde_json::from_str::<Value>(&strip_jsonc("[1/*c*/2]")).is_err(),
+            "the comment must separate the digits, not vanish"
+        );
+        let (_dir, path) = scratch("fused.jsonc");
+        std::fs::write(&path, "[1/*c*/2]").unwrap();
+        assert!(
+            matches!(load_value(&path), Err(ConfigError::Json { .. })),
+            "fused digits must be a parse error"
+        );
+        drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn block_comment_replacement_preserves_newlines() {
+        let input = "[1,/*a\nb\nc*/2]";
+        let stripped = strip_jsonc(input);
+        assert_eq!(stripped.matches('\n').count(), input.matches('\n').count());
+        assert!(!stripped.contains("/*"), "{stripped}");
+        let value: Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn edit_refuses_when_the_file_changes_during_the_closure() {
+        let (_dir, path) = scratch("conflict.jsonc");
+        std::fs::write(&path, "{\"a\":1}").unwrap();
+        let foreign = path.clone();
+        let err = edit(&path, move |config| {
+            std::fs::write(&foreign, "{\"a\":2}").unwrap();
+            config.insert("b".into(), Value::Number(2.into()));
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::ConcurrentModification { .. }),
+            "expected conflict, got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        drop(std::fs::remove_file(&path));
+    }
+
     #[cfg(unix)]
     #[test]
     fn store_and_edits_surface_exposure_warning_on_readable_secret_jsonc() {

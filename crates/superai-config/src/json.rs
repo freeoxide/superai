@@ -141,21 +141,35 @@ pub(crate) fn parse_strict(text: &str, path: &Path) -> Result<Value> {
     })
 }
 
+fn read_fresh(path: &Path) -> Result<(String, crate::snapshot::Snapshot)> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let snap = crate::snapshot::snapshot_with_bytes(path, text.as_bytes());
+            Ok((text, snap))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok((String::new(), crate::snapshot::snapshot(path)))
+        }
+        Err(e) => Err(ConfigError::io(path, e)),
+    }
+}
+
+fn value_from_text(text: &str, path: &Path) -> Result<Value> {
+    if text.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    parse_strict(text, path)
+}
+
+fn load_value_with_snapshot(path: &Path) -> Result<(Value, crate::snapshot::Snapshot)> {
+    let (text, snap) = read_fresh(path)?;
+    Ok((value_from_text(&text, path)?, snap))
+}
+
 /// Read fresh; a missing or whitespace-only file reads as an empty object.
 /// The root must be an object; use [`load_value`] for arbitrary roots.
 pub fn load(path: &Path) -> Result<Map<String, Value>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
-        Err(e) => return Err(ConfigError::io(path, e)),
-    };
-
-    if text.trim().is_empty() {
-        return Ok(Map::new());
-    }
-
-    let value = parse_strict(&text, path)?;
-    match value {
+    match load_value_with_snapshot(path)?.0 {
         Value::Object(map) => Ok(map),
         _ => Err(ConfigError::NotAnObject {
             path: path.to_path_buf(),
@@ -166,17 +180,30 @@ pub fn load(path: &Path) -> Result<Map<String, Value>> {
 /// Read fresh preserving any root type, strict as [`load`]; missing reads
 /// as an empty object, so distinguish missing via `path.exists()`.
 pub fn load_value(path: &Path) -> Result<Value> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Object(Map::new())),
-        Err(e) => return Err(ConfigError::io(path, e)),
-    };
+    Ok(load_value_with_snapshot(path)?.0)
+}
 
-    if text.trim().is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
+fn serialize_value(path: &Path, value: &impl serde::Serialize) -> Result<String> {
+    let mut text = serde_json::to_string_pretty(value).map_err(|source| ConfigError::Json {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    text.push('\n');
+    Ok(text)
+}
 
-    parse_strict(&text, path)
+fn store_text(
+    path: &Path,
+    text: &str,
+    expected: Option<&crate::snapshot::Snapshot>,
+) -> Result<crate::transaction::FileCommitReport> {
+    crate::transaction::commit_file_expecting(
+        "json-store",
+        path,
+        text.as_bytes(),
+        crate::document::DocumentKind::StrictJson,
+        expected,
+    )
 }
 
 /// Back up, then write pretty-printed JSON with a trailing newline; key
@@ -185,36 +212,25 @@ pub fn store(
     path: &Path,
     config: &Map<String, Value>,
 ) -> Result<crate::transaction::FileCommitReport> {
-    let mut text = serde_json::to_string_pretty(config).map_err(|source| ConfigError::Json {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    text.push('\n');
-
-    crate::transaction::commit_file(
-        "json-store",
-        path,
-        text.as_bytes(),
-        crate::document::DocumentKind::StrictJson,
-    )
+    let text = serialize_value(path, config)?;
+    store_text(path, &text, None)
 }
 
 /// Back up, then write any root through the mutation boundary, returning its
 /// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
 /// and warnings); unlike [`store`] a non-object root survives for raw-editor use.
 pub fn store_value(path: &Path, value: &Value) -> Result<crate::transaction::FileCommitReport> {
-    let mut text = serde_json::to_string_pretty(value).map_err(|source| ConfigError::Json {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    text.push('\n');
+    store_value_expecting(path, value, None)
+}
 
-    crate::transaction::commit_file(
-        "json-store",
-        path,
-        text.as_bytes(),
-        crate::document::DocumentKind::StrictJson,
-    )
+/// [`store_value`] refusing a foreign edit made since the read.
+pub(crate) fn store_value_expecting(
+    path: &Path,
+    value: &Value,
+    expected: Option<&crate::snapshot::Snapshot>,
+) -> Result<crate::transaction::FileCommitReport> {
+    let text = serialize_value(path, value)?;
+    store_text(path, &text, expected)
 }
 
 /// Read fresh, apply `edit`, write back only if the value changed: no-op
@@ -223,13 +239,18 @@ pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCo
 where
     F: FnOnce(&mut Map<String, Value>),
 {
-    let mut config = load(path)?;
+    let (value, expected) = load_value_with_snapshot(path)?;
+    let Value::Object(mut config) = value else {
+        return Err(ConfigError::NotAnObject {
+            path: path.to_path_buf(),
+        });
+    };
     let original = config.clone();
     edit(&mut config);
     if config == original {
         return Ok(None);
     }
-    store(path, &config).map(Some)
+    store_value_expecting(path, &Value::Object(config), Some(&expected)).map(Some)
 }
 
 /// [`edit`] over [`Value`], preserving any root; no-ops stay byte-identical.
@@ -237,13 +258,13 @@ pub fn edit_value<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::
 where
     F: FnOnce(&mut Value),
 {
-    let mut value = load_value(path)?;
+    let (mut value, expected) = load_value_with_snapshot(path)?;
     let original = value.clone();
     edit(&mut value);
     if value == original {
         return Ok(None);
     }
-    store_value(path, &value).map(Some)
+    store_value_expecting(path, &value, Some(&expected)).map(Some)
 }
 
 /// DOC-10 disclosure when a changing write must reformat surrounding
@@ -593,6 +614,24 @@ mod tests {
         assert!(formatting_change_warning("{\"a\":1}").is_some());
         assert!(formatting_change_warning("{\n  \"a\": 1\n}").is_some());
         assert!(formatting_change_warning("{\n    \"a\": 1\n}\n").is_some());
+    }
+
+    #[test]
+    fn edit_refuses_when_the_file_changes_during_the_closure() {
+        let (_dir, path) = scratch("conflict.json");
+        std::fs::write(&path, "{\"a\":1}\n").unwrap();
+        let foreign = path.clone();
+        let err = edit(&path, move |config| {
+            std::fs::write(&foreign, "{\"a\":2}\n").unwrap();
+            config.insert("b".into(), Value::Number(2.into()));
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::ConcurrentModification { .. }),
+            "expected conflict, got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}\n");
+        drop(std::fs::remove_file(&path));
     }
 
     /// Each of `store`, `edit` and `edit_value` reports a key written into a

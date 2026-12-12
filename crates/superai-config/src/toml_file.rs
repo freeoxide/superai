@@ -4,15 +4,20 @@ use std::path::Path;
 use toml_edit::DocumentMut;
 
 use crate::error::{ConfigError, Result};
-/// Read fresh; `toml_edit` keeps comments, order, whitespace, and layout,
-/// so writes touch only what changed (DOC-04).
-pub fn load(path: &Path) -> Result<DocumentMut> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DocumentMut::new()),
-        Err(e) => return Err(ConfigError::io(path, e)),
-    };
+fn read_fresh(path: &Path) -> Result<(String, crate::snapshot::Snapshot)> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let snap = crate::snapshot::snapshot_with_bytes(path, text.as_bytes());
+            Ok((text, snap))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok((String::new(), crate::snapshot::snapshot(path)))
+        }
+        Err(e) => Err(ConfigError::io(path, e)),
+    }
+}
 
+fn parse_document(text: &str, path: &Path) -> Result<DocumentMut> {
     text.parse::<DocumentMut>()
         .map_err(|source| ConfigError::Toml {
             path: path.to_path_buf(),
@@ -20,17 +25,48 @@ pub fn load(path: &Path) -> Result<DocumentMut> {
         })
 }
 
-/// Back up, then write through the mutation boundary, returning its
-/// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
-/// and warnings); no typed struct is ever serialized over the source document (DOC-04).
-pub fn store(path: &Path, doc: &DocumentMut) -> Result<crate::transaction::FileCommitReport> {
-    let text = doc.to_string();
-    crate::transaction::commit_file(
+pub(crate) fn load_with_snapshot(
+    path: &Path,
+) -> Result<(DocumentMut, String, crate::snapshot::Snapshot)> {
+    let (text, snap) = read_fresh(path)?;
+    let doc = parse_document(&text, path)?;
+    Ok((doc, text, snap))
+}
+
+/// Read fresh; `toml_edit` keeps comments, order, whitespace, and layout,
+/// so writes touch only what changed (DOC-04).
+pub fn load(path: &Path) -> Result<DocumentMut> {
+    Ok(load_with_snapshot(path)?.0)
+}
+
+fn store_text(
+    path: &Path,
+    text: &str,
+    expected: Option<&crate::snapshot::Snapshot>,
+) -> Result<crate::transaction::FileCommitReport> {
+    crate::transaction::commit_file_expecting(
         "toml-store",
         path,
         text.as_bytes(),
         crate::document::DocumentKind::Toml,
+        expected,
     )
+}
+
+/// Back up, then write through the mutation boundary, returning its
+/// [`FileCommitReport`](crate::transaction::FileCommitReport) (backup, digest
+/// and warnings); no typed struct is ever serialized over the source document (DOC-04).
+pub fn store(path: &Path, doc: &DocumentMut) -> Result<crate::transaction::FileCommitReport> {
+    store_expecting(path, doc, None)
+}
+
+/// [`store`] refusing a foreign edit made since the read.
+pub(crate) fn store_expecting(
+    path: &Path,
+    doc: &DocumentMut,
+    expected: Option<&crate::snapshot::Snapshot>,
+) -> Result<crate::transaction::FileCommitReport> {
+    store_text(path, &doc.to_string(), expected)
 }
 
 /// Read fresh, apply `edit`, write back only if changed; no-ops keep the
@@ -39,14 +75,14 @@ pub fn edit<F>(path: &Path, edit: F) -> Result<Option<crate::transaction::FileCo
 where
     F: FnOnce(&mut DocumentMut),
 {
-    let mut doc = load(path)?;
+    let (mut doc, _text, expected) = load_with_snapshot(path)?;
     let before = doc.to_string();
     edit(&mut doc);
     let after = doc.to_string();
     if before == after {
         return Ok(None);
     }
-    store(path, &doc).map(Some)
+    store_expecting(path, &doc, Some(&expected)).map(Some)
 }
 
 /// DOC-10 disclosure: changing writes normalize CRLF to LF and may not
@@ -282,6 +318,24 @@ mod tests {
         assert!(after.contains("# comment inside"));
         assert!(after.contains("key = 42"));
         assert!(after.contains("[other]"));
+    }
+
+    #[test]
+    fn edit_refuses_when_the_file_changes_during_the_closure() {
+        let (_dir, path) = scratch("conflict.toml");
+        std::fs::write(&path, "a = 1\n").unwrap();
+        let foreign = path.clone();
+        let err = edit(&path, move |doc| {
+            std::fs::write(&foreign, "a = 2\n").unwrap();
+            doc["b"] = toml_edit::value(2);
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::ConcurrentModification { .. }),
+            "expected conflict, got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 2\n");
+        drop(std::fs::remove_file(&path));
     }
 
     /// `edit` and `store` each report a key written into a file others can

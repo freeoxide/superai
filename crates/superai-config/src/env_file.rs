@@ -257,7 +257,7 @@ fn parse_line(raw: &str) -> std::result::Result<ParsedLine, String> {
 
     let eq_pos = raw.find('=');
     let Some(eq_idx) = eq_pos else {
-        return Err(format!("invalid env line (no '='): {raw}"));
+        return Err("invalid env line (no '=')".to_owned());
     };
 
     let left = raw.get(0..eq_idx).unwrap_or_default();
@@ -270,13 +270,13 @@ fn parse_line(raw: &str) -> std::result::Result<ParsedLine, String> {
         let after_export = left_trimmed.get(6..).unwrap_or_default();
         // Only "export<whitespace>KEY" carries the prefix; "exportFOO" is a key.
         if after_export.is_empty() {
-            return Err(format!("invalid env line (export without key): {raw}"));
+            return Err("invalid env line (export without key)".to_owned());
         }
         if after_export.chars().next().is_some_and(char::is_whitespace) {
             export = true;
             key = after_export.trim().to_owned();
             if key.is_empty() {
-                return Err(format!("invalid env line (export without key): {raw}"));
+                return Err("invalid env line (export without key)".to_owned());
             }
         } else {
             key = left_trimmed.to_owned();
@@ -286,7 +286,7 @@ fn parse_line(raw: &str) -> std::result::Result<ParsedLine, String> {
     }
 
     if key.is_empty() {
-        return Err(format!("invalid env line (empty key): {raw}"));
+        return Err("invalid env line (empty key)".to_owned());
     }
     if key.contains(' ')
         || key.contains('\t')
@@ -294,7 +294,7 @@ fn parse_line(raw: &str) -> std::result::Result<ParsedLine, String> {
         || key.contains('"')
         || key.contains('\'')
     {
-        return Err(format!("invalid env key `{key}`"));
+        return Err("invalid env key".to_owned());
     }
 
     let right_ws_len = right
@@ -330,7 +330,7 @@ fn parse_line(raw: &str) -> std::result::Result<ParsedLine, String> {
             let ve = value_start + end_offset + closing_quote_len;
             (decoded, Quoting::Double, ve)
         } else {
-            return Err(format!("unterminated double quote in line: {raw}"));
+            return Err("unterminated double quote".to_owned());
         }
     } else if first_char == '\'' {
         let mut end_idx: Option<usize> = None;
@@ -355,7 +355,7 @@ fn parse_line(raw: &str) -> std::result::Result<ParsedLine, String> {
             let ve = value_start + end_offset + '\''.len_utf8();
             (decoded, Quoting::Single, ve)
         } else {
-            return Err(format!("unterminated single quote in line: {raw}"));
+            return Err("unterminated single quote".to_owned());
         }
     } else {
         // Unquoted: value runs until an unescaped '#'.
@@ -435,9 +435,10 @@ fn parse_env_text(
         // A trailing newline ends the last line rather than starting an
         // empty one; interior blank lines stay.
         let body = text.strip_suffix('\n').unwrap_or(text);
-        for segment in body.split('\n') {
+        for (idx, segment) in body.split('\n').enumerate() {
             let raw_line = segment.strip_suffix('\r').unwrap_or(segment);
-            let parsed = parse_line(raw_line)?;
+            let parsed =
+                parse_line(raw_line).map_err(|reason| format!("line {}: {reason}", idx + 1))?;
             if let LineKind::Entry(ref meta) = parsed.kind {
                 map.insert(meta.key.clone(), meta.value.clone());
             }
@@ -469,13 +470,7 @@ pub fn load(path: &Path) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
-/// Back up, then write `vars` as normalized `KEY=value` lines with a trailing
-/// newline; returns the boundary's [`FileCommitReport`](crate::transaction::FileCommitReport)
-/// (backup, verified digest and warnings).
-pub fn store(
-    path: &Path,
-    vars: &BTreeMap<String, String>,
-) -> Result<crate::transaction::FileCommitReport> {
+fn normalized_text(vars: &BTreeMap<String, String>) -> String {
     let mut text = String::new();
     for (k, v) in vars {
         let formatted = format_value_normalized(v);
@@ -484,12 +479,32 @@ pub fn store(
         text.push_str(&formatted);
         text.push('\n');
     }
+    text
+}
 
-    crate::transaction::commit_file(
+/// Back up, then write `vars` as normalized `KEY=value` lines with a trailing
+/// newline; returns the boundary's [`FileCommitReport`](crate::transaction::FileCommitReport)
+/// (backup, verified digest and warnings).
+pub fn store(
+    path: &Path,
+    vars: &BTreeMap<String, String>,
+) -> Result<crate::transaction::FileCommitReport> {
+    store_expecting(path, vars, None)
+}
+
+/// [`store`] refusing a foreign edit made since the read.
+pub(crate) fn store_expecting(
+    path: &Path,
+    vars: &BTreeMap<String, String>,
+    expected: Option<&crate::snapshot::Snapshot>,
+) -> Result<crate::transaction::FileCommitReport> {
+    let text = normalized_text(vars);
+    crate::transaction::commit_file_expecting(
         "env-store",
         path,
         text.as_bytes(),
         crate::document::DocumentKind::Env,
+        expected,
     )
 }
 
@@ -499,6 +514,7 @@ pub(crate) struct FreshEnvFile {
     map: BTreeMap<String, String>,
     newline: &'static str,
     lexical: bool,
+    snapshot: crate::snapshot::Snapshot,
 }
 
 impl FreshEnvFile {
@@ -516,11 +532,13 @@ pub(crate) fn read_fresh(path: &Path) -> Result<FreshEnvFile> {
                 map: BTreeMap::new(),
                 newline: "\n",
                 lexical: false,
+                snapshot: crate::snapshot::snapshot(path),
             });
         }
         Err(e) => return Err(ConfigError::io(path, e)),
     };
     let newline = detect_newline(&bytes);
+    let file_snapshot = crate::snapshot::snapshot_with_bytes(path, &bytes);
     let text = String::from_utf8(bytes).map_err(|e| ConfigError::Env {
         path: path.to_path_buf(),
         message: format!("invalid utf-8: {e}"),
@@ -531,6 +549,7 @@ pub(crate) fn read_fresh(path: &Path) -> Result<FreshEnvFile> {
             map: BTreeMap::new(),
             newline,
             lexical: false,
+            snapshot: file_snapshot,
         });
     }
     let (lines, map) = parse_env_text(&text).map_err(|message| ConfigError::Env {
@@ -542,6 +561,7 @@ pub(crate) fn read_fresh(path: &Path) -> Result<FreshEnvFile> {
         map,
         newline,
         lexical: true,
+        snapshot: file_snapshot,
     })
 }
 
@@ -555,14 +575,15 @@ pub(crate) fn commit_delta(
         map,
         newline,
         lexical,
+        snapshot,
     } = fresh;
     if map == *final_map {
         return Ok(None);
     }
     if !lexical {
-        return store(path, final_map).map(Some);
+        return store_expecting(path, final_map, Some(&snapshot)).map(Some);
     }
-    apply_lexical(path, &mut lines, &map, final_map, newline).map(Some)
+    apply_lexical(path, &mut lines, &map, final_map, newline, &snapshot).map(Some)
 }
 
 fn apply_lexical(
@@ -571,6 +592,7 @@ fn apply_lexical(
     original_map: &BTreeMap<String, String>,
     final_map: &BTreeMap<String, String>,
     newline: &str,
+    expected: &crate::snapshot::Snapshot,
 ) -> Result<crate::transaction::FileCommitReport> {
     let removed_keys: HashSet<&str> = original_map
         .keys()
@@ -638,11 +660,12 @@ fn apply_lexical(
         out.push_str(newline);
     }
 
-    crate::transaction::commit_file(
+    crate::transaction::commit_file_expecting(
         "env-edit",
         path,
         out.as_bytes(),
         crate::document::DocumentKind::Env,
+        Some(expected),
     )
 }
 
@@ -654,12 +677,13 @@ where
 {
     let fresh = read_fresh(path)?;
     if !fresh.lexical {
+        let expected = fresh.snapshot;
         let mut map = BTreeMap::new();
         edit_fn(&mut map);
         if map.is_empty() {
             return Ok(None);
         }
-        return store(path, &map).map(Some);
+        return store_expecting(path, &map, Some(&expected)).map(Some);
     }
     let mut final_map = fresh.map.clone();
     edit_fn(&mut final_map);
@@ -912,6 +936,38 @@ mod tests {
         let (_, map) = parse_env_text("A=hello   # comment\nB=  spaced  \n").unwrap();
         assert_eq!(map["A"], "hello");
         assert_eq!(map["B"], "spaced");
+    }
+
+    #[test]
+    fn malformed_secret_line_does_not_echo_into_the_error() {
+        let (_dir, path) = scratch("bad-secret.env");
+        std::fs::write(&path, "OK=1\nAPI_KEY=\"sk-secret-value\n").unwrap();
+        let err = load(&path).unwrap_err();
+        let rendered = format!("{err} {err:?}");
+        assert!(
+            !rendered.contains("sk-secret-value"),
+            "error leaked the secret: {rendered}"
+        );
+        assert!(rendered.contains("line 2"), "{rendered}");
+        drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn edit_refuses_when_the_file_changes_during_the_closure() {
+        let (_dir, path) = scratch("conflict.env");
+        std::fs::write(&path, "A=1\n").unwrap();
+        let foreign = path.clone();
+        let err = edit(&path, move |map| {
+            std::fs::write(&foreign, "A=2\n").unwrap();
+            map.insert("B".to_owned(), "x".to_owned());
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::ConcurrentModification { .. }),
+            "expected conflict, got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "A=2\n");
+        drop(std::fs::remove_file(&path));
     }
 
     #[cfg(unix)]

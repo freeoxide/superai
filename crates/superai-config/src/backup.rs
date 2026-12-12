@@ -23,24 +23,6 @@ fn get_permissions_u32(_meta: &std::fs::Metadata) -> Option<u32> {
     None
 }
 
-#[cfg(unix)]
-fn set_permissions_u32(path: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let perm = std::fs::Permissions::from_mode(mode);
-    std::fs::set_permissions(path, perm).map_err(|e| ConfigError::io(path, e))
-}
-
-/// Off unix there are no mode bits; `fs::copy` already propagates the
-/// readonly attribute, so backups record `None` there.
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "windows has no POSIX chmod; keeps the unix call sites uniform"
-)]
-fn set_permissions_u32(_path: &Path, _mode: u32) -> Result<()> {
-    Ok(())
-}
-
 /// Flush + sync the backup (MUT-03). Windows must clear readonly to flush;
 /// unix fsyncs through a read-only descriptor.
 fn flush_backup_file(target: &Path) -> Result<()> {
@@ -117,22 +99,29 @@ fn pick_backup_path(
 
 /// `create_new` write: any occupied name, a planted symlink included, fails
 /// `AlreadyExists`, so the write can never go through a link.
+/// The file is created `0o600`, synced, then chmodded on its open fd, so
+/// a wider recorded mode never widens the file mid-write.
 #[cfg(unix)]
 fn write_backup_exclusive(target: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut options = std::fs::OpenOptions::new();
-    // Create with at most the recorded permission bits (umask may narrow
-    // them); the chmod after landing makes them exact.
-    options
-        .write(true)
-        .create_new(true)
-        .mode(mode.unwrap_or(0o600) & 0o777);
+    options.write(true).create_new(true).mode(0o600);
     let mut file = options
         .open(target)
         .map_err(|e| ConfigError::io(target, e))?;
-    file.write_all(bytes)
-        .map_err(|e| ConfigError::io(target, e))
+    let final_mode = mode.unwrap_or(0o600) & 0o777;
+    let outcome = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(final_mode)));
+    if let Err(e) = outcome {
+        if let Err(remove_err) = std::fs::remove_file(target) {
+            crate::atomic::warn_io("partial backup cleanup", target, &remove_err);
+        }
+        return Err(ConfigError::io(target, e));
+    }
+    Ok(())
 }
 
 /// Exclusive-create a fresh name, retrying a bounded number of collisions;
@@ -331,6 +320,13 @@ fn backup_source_meta(path: &Path) -> Result<Option<std::fs::Metadata>> {
                 ),
             ));
         }
+        if !target_meta.is_file() {
+            return Err(ConfigError::io(
+                path,
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+            ));
+        }
+        return Ok(Some(target_meta));
     } else if !meta.is_file() {
         return Err(ConfigError::io(
             path,
@@ -362,11 +358,6 @@ fn backup_from_meta(
         std::fs::copy(path, &picked.0).map_err(|e| ConfigError::io(path, e))?;
         picked
     };
-
-    // Off unix `permissions` is always None, so this is a no-op there.
-    if let Some(mode) = permissions {
-        set_permissions_u32(&target, mode)?;
-    }
 
     {
         inject(ctx.injector, Point::BackupFlush)?;
@@ -404,6 +395,12 @@ fn backup_from_meta(
 pub fn restore(backup_path: &Path, path: &Path) -> Result<()> {
     let backup_meta =
         std::fs::symlink_metadata(backup_path).map_err(|e| ConfigError::io(backup_path, e))?;
+    if backup_meta.file_type().is_symlink() {
+        return Err(ConfigError::io(
+            backup_path,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "backup is a symlink"),
+        ));
+    }
     if backup_meta.is_dir() {
         return Err(ConfigError::io(
             backup_path,
@@ -475,8 +472,8 @@ fn catalog_entry(
     timestamp_millis: u128,
     suffix: String,
 ) -> Option<BackupEntry> {
-    let meta = std::fs::metadata(&backup_path).ok()?;
-    if !meta.is_file() {
+    let meta = std::fs::symlink_metadata(&backup_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
     let bytes = std::fs::read(&backup_path).ok()?;
@@ -539,7 +536,7 @@ fn backup_relation_holds(entry: &BackupEntry, target: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    backup_name.starts_with(file_name) && backup_name.contains(".bak.")
+    backup_name.starts_with(&format!("{file_name}.bak."))
 }
 
 /// Whether the entry belongs to `target`: same original path and a properly
@@ -565,30 +562,6 @@ pub fn find_backup_by_id(original_path: &Path, id: &BackupId) -> Result<Option<B
         }
     }
     Ok(None)
-}
-
-/// Redact any line whose key looks secret-bearing; never raw secret material.
-fn redact_line(line: &str) -> String {
-    let lower = line.to_ascii_lowercase();
-    let needs_redact = lower.contains("apikey")
-        || lower.contains("api_key")
-        || lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("password")
-        || lower.contains("authorization")
-        || lower.contains("bearer");
-    if !needs_redact {
-        return line.to_owned();
-    }
-    if let Some(pos) = line.find(':') {
-        let (key, _) = line.split_at(pos + 1);
-        format!("{key} [REDACTED]")
-    } else if let Some(pos) = line.find('=') {
-        let (key, _) = line.split_at(pos + 1);
-        format!("{key}[REDACTED]")
-    } else {
-        "[REDACTED]".to_owned()
-    }
 }
 
 /// Redacted diff preview; non-UTF-8 content yields a size/digest summary.
@@ -620,20 +593,20 @@ pub fn redacted_diff_preview(current: &[u8], backup: &[u8]) -> String {
             (Some(c), Some(b)) if c == b => {}
             (Some(c), Some(b)) => {
                 out.push_str("- ");
-                out.push_str(&redact_line(b));
+                out.push_str(&crate::raw_editor::redact_line_for_preview(b));
                 out.push('\n');
                 out.push_str("+ ");
-                out.push_str(&redact_line(c));
+                out.push_str(&crate::raw_editor::redact_line_for_preview(c));
                 out.push('\n');
             }
             (Some(c), None) => {
                 out.push_str("+ ");
-                out.push_str(&redact_line(c));
+                out.push_str(&crate::raw_editor::redact_line_for_preview(c));
                 out.push('\n');
             }
             (None, Some(b)) => {
                 out.push_str("- ");
-                out.push_str(&redact_line(b));
+                out.push_str(&crate::raw_editor::redact_line_for_preview(b));
                 out.push('\n');
             }
             (None, None) => {}
@@ -666,6 +639,12 @@ pub struct RestoreReport {
 /// Verify digest and relation, back up the current bytes, replace atomically,
 /// verify the read-back (MUT-07).
 pub fn restore_verified(entry: &BackupEntry) -> Result<RestoreReport> {
+    if std::fs::symlink_metadata(&entry.backup_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(ConfigError::io(
+            &entry.backup_path,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "backup is a symlink"),
+        ));
+    }
     // One read serves the digest gate, the relation gate, and the restore
     // bytes; nothing writes between them.
     let backup_bytes =
@@ -1697,6 +1676,23 @@ mod tests {
             "a backup name must carry the .bak. marker"
         );
 
+        let config_target = dir.join("config");
+        std::fs::write(&config_target, b"plain config").unwrap();
+        let config_entry = backup(&config_target).unwrap().expect("backup of config");
+        let wrong = dir.join("config.json.bak.1.0001");
+        std::fs::copy(&config_entry.backup_path, &wrong).unwrap();
+        let wrong_entry = BackupEntry {
+            backup_path: wrong.clone(),
+            ..config_entry.clone()
+        };
+        assert!(
+            !verify_backup_relation(&wrong_entry, &config_target).unwrap(),
+            "config.json.bak.1.0001 is not a backup of config"
+        );
+        drop(std::fs::remove_file(&wrong));
+        drop(std::fs::remove_file(&config_target));
+        drop(std::fs::remove_file(&config_entry.backup_path));
+
         let bare = BackupEntry {
             original_path: PathBuf::from("cfg.json"),
             backup_path: entry.backup_path.clone(),
@@ -1732,11 +1728,23 @@ mod tests {
     }
 
     #[test]
-    fn redact_line_redacts_each_secret_keyword_in_both_separator_styles() {
-        assert_eq!(redact_line("apikey: sk-123"), "apikey: [REDACTED]");
-        assert_eq!(redact_line("password=x"), "password=[REDACTED]");
-        assert_eq!(redact_line("ordinary line"), "ordinary line");
-        assert_eq!(redact_line("token"), "[REDACTED]");
+    fn unified_redactor_redacts_each_secret_keyword_in_both_separator_styles() {
+        assert_eq!(
+            crate::raw_editor::redact_line_for_preview("apikey: sk-123"),
+            "apikey: [REDACTED]"
+        );
+        assert_eq!(
+            crate::raw_editor::redact_line_for_preview("password=x"),
+            "password=[REDACTED]"
+        );
+        assert_eq!(
+            crate::raw_editor::redact_line_for_preview("ordinary line"),
+            "ordinary line"
+        );
+        assert_eq!(
+            crate::raw_editor::redact_line_for_preview("token: t"),
+            "token: [REDACTED]"
+        );
 
         let keyword_lines = [
             "apikey: sk-123",
@@ -1748,7 +1756,7 @@ mod tests {
             "bearer: y",
         ];
         for line in keyword_lines {
-            let redacted = redact_line(line);
+            let redacted = crate::raw_editor::redact_line_for_preview(line);
             assert!(
                 redacted.contains("[REDACTED]"),
                 "{line:?} must be redacted, got {redacted:?}"
@@ -1778,6 +1786,25 @@ mod tests {
         let small = redacted_diff_preview(b"x\ny\nz", b"a\nb\nc");
         assert_eq!(small, "- a\n+ x\n- b\n+ y\n- c\n+ z\n");
         assert!(!small.contains("truncated"));
+    }
+
+    #[test]
+    fn redacted_diff_preview_redacts_extended_secret_markers() {
+        let current =
+            "x-api-key: new-key-value\ncookie: session=new-cookie\nvalue: sk-new-secret\n";
+        let backup = "x-api-key: old-key-value\ncookie: session=old-cookie\nvalue: sk-old-secret\n";
+        let preview = redacted_diff_preview(current.as_bytes(), backup.as_bytes());
+        for secret in [
+            "new-key-value",
+            "old-key-value",
+            "new-cookie",
+            "old-cookie",
+            "sk-new-secret",
+            "sk-old-secret",
+        ] {
+            assert!(!preview.contains(secret), "leaked {secret}: {preview}");
+        }
+        assert!(preview.contains("[REDACTED]"), "{preview}");
     }
 
     #[test]
@@ -2004,13 +2031,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn backup_of_a_symlink_lands_the_link_mode_not_the_referent_mode() {
+    fn backup_of_a_symlink_lands_the_referent_mode_not_the_link_mode() {
         use std::os::unix::fs::PermissionsExt;
         let dir = crate::test_util::temp_dir_unique("config-backup-link-mode");
         std::fs::create_dir_all(&dir).unwrap();
         let referent = dir.join("referent.json");
         std::fs::write(&referent, b"symlinked content").unwrap();
-        std::fs::set_permissions(&referent, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&referent, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = dir.join("link.json");
         std::os::unix::fs::symlink(&referent, &link).unwrap();
 
@@ -2018,26 +2045,12 @@ mod tests {
             .unwrap()
             .expect("backup of a symlink to a regular file must succeed");
 
-        // The link's own mode is platform-given (Linux 0o777, macOS 0o755):
-        // derive it from a fresh lstat; the premise only needs link != referent.
-        let link_mode = std::fs::symlink_metadata(&link)
-            .unwrap()
-            .permissions()
-            .mode();
         let referent_mode = std::fs::metadata(&referent).unwrap().permissions().mode();
-        if link_mode & 0o777 == referent_mode & 0o777 {
-            // A platform where the link carries the referent's mode: the
-            // distinguishing premise is absent (not hit on Linux or macOS).
-            drop(std::fs::remove_file(&link));
-            drop(std::fs::remove_file(&entry.backup_path));
-            drop(std::fs::remove_file(&referent));
-            drop(std::fs::remove_dir(&dir));
-            return;
-        }
+        assert_eq!(referent_mode & 0o777, 0o600, "premise: referent is private");
         assert_eq!(
             entry.permissions,
-            Some(link_mode),
-            "the entry records the link's own mode from symlink_metadata"
+            Some(referent_mode),
+            "the entry records the referent mode, never the link mode"
         );
         let backup_mode = std::fs::metadata(&entry.backup_path)
             .unwrap()
@@ -2045,12 +2058,81 @@ mod tests {
             .mode();
         assert_eq!(
             backup_mode & 0o777,
-            link_mode & 0o777,
-            "the landed backup must carry the recorded link mode, not the referent's 0o644"
+            0o600,
+            "the landed backup carries the referent 0o600, not the link 0o777"
         );
+        assert_ne!(backup_mode & 0o777, 0o777);
         drop(std::fs::remove_file(&link));
         drop(std::fs::remove_file(&entry.backup_path));
         drop(std::fs::remove_file(&referent));
+        drop(std::fs::remove_dir(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_of_a_symlink_to_a_fifo_fails_fast() {
+        let dir = crate::test_util::temp_dir_unique("config-backup-link-fifo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            drop(std::fs::remove_dir(&dir));
+            return;
+        }
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        match backup(&link) {
+            Err(ConfigError::Io { source, .. }) => assert_eq!(
+                source.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "a fifo referent must be rejected before any read"
+            ),
+            other => panic!("expected InvalidInput for a fifo symlink, got {other:?}"),
+        }
+        assert!(
+            backup_files_next_to(&link).is_empty(),
+            "no backup may be written for a fifo"
+        );
+        drop(std::fs::remove_file(&link));
+        drop(std::fs::remove_file(&fifo));
+        drop(std::fs::remove_dir(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_a_symlink_backup_path_and_catalog_skips_it() {
+        let dir = crate::test_util::temp_dir_unique("config-backup-symlink-restore");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("cfg.json");
+        std::fs::write(&target, b"current").unwrap();
+        let entry = backup(&target).unwrap().expect("backup");
+        let link_backup = dir.join("cfg.json.bak.0.dead");
+        std::os::unix::fs::symlink(&entry.backup_path, &link_backup).unwrap();
+
+        match restore(&link_backup, &target) {
+            Err(ConfigError::Io { source, .. }) => assert_eq!(
+                source.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "a symlink backup must be refused"
+            ),
+            other => panic!("expected InvalidInput for a symlink backup, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"current");
+
+        let listed = list_backups(&target).unwrap();
+        assert_eq!(
+            listed.len(),
+            1,
+            "only the real backup is catalogued: {listed:?}"
+        );
+        assert_eq!(listed[0].backup_path, entry.backup_path);
+
+        drop(std::fs::remove_file(&link_backup));
+        drop(std::fs::remove_file(&target));
+        drop(std::fs::remove_file(&entry.backup_path));
         drop(std::fs::remove_dir(&dir));
     }
 

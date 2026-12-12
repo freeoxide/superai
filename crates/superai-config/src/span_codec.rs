@@ -42,6 +42,10 @@ pub struct SpanRange {
     pub begin: usize,
     /// Byte offset past the end-sentinel line (newline included).
     pub end: usize,
+    /// Byte offset just past the begin-sentinel line terminator.
+    pub body_start: usize,
+    /// Byte offset where the end-sentinel line begins.
+    pub body_end: usize,
 }
 
 /// Sentinel style: begin `{prefix} superai:begin:{name}`, end
@@ -92,7 +96,7 @@ impl SpanCodec {
     /// Parse and validate all spans, failing closed on duplicate, partial,
     /// mis-ordered, or overlapping sentinels; ranges come back in order.
     pub fn validate(&self, text: &str) -> std::result::Result<Vec<SpanRange>, SpanError> {
-        let mut begins: Vec<(&str, usize, usize)> = Vec::new(); // (name, line, offset)
+        let mut begins: Vec<(&str, usize, usize, usize)> = Vec::new();
         let mut ends: Vec<(&str, usize, usize, usize)> = Vec::new(); // (name, line, offset, line_end)
 
         let mut offset = 0usize;
@@ -101,7 +105,7 @@ impl SpanCodec {
             if let Some(rest) = strip_sentinel(line, &self.comment_prefix, "superai:begin:") {
                 let name = rest.trim_end();
                 Self::validate_name(name).map_err(|e| SpanError::new(line_no, e.reason))?;
-                begins.push((name, line_no, offset));
+                begins.push((name, line_no, offset, offset.saturating_add(line.len())));
             } else if let Some(rest) = strip_sentinel(line, &self.comment_prefix, "superai:end:") {
                 let name = rest.trim_end();
                 Self::validate_name(name).map_err(|e| SpanError::new(line_no, e.reason))?;
@@ -113,12 +117,13 @@ impl SpanCodec {
         let (begin_pairs, end_counts) = pair_sentinels(&begins, &ends);
 
         let mut ranges = Vec::new();
-        for (idx, (name, line_no, begin_offset)) in begins.iter().enumerate() {
+        for (idx, (name, line_no, begin_offset, body_start)) in begins.iter().enumerate() {
             let (end_count, single) = begin_pairs.get(idx).copied().unwrap_or((0, None));
             ranges.push(pair_single_span(
                 name,
                 *line_no,
                 *begin_offset,
+                *body_start,
                 end_count,
                 single,
             )?);
@@ -179,15 +184,8 @@ impl SpanCodec {
         match self.find_span(text, name)? {
             None => Ok(None),
             Some(range) => {
-                let body_start = range
-                    .begin
-                    .saturating_add(self.begin_sentinel(name).len())
-                    .saturating_add(1); // newline after begin sentinel
-                // Back up over the end sentinel and its line terminator
-                // (LF, or the LF of a CRLF pair; a stray CR is trimmed).
-                let body_end = range.end.saturating_sub(self.end_sentinel(name).len() + 1);
                 let body = text
-                    .get(body_start..body_end)
+                    .get(range.body_start..range.body_end)
                     .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
                     .unwrap_or_default();
                 Ok(Some(body))
@@ -362,13 +360,13 @@ fn gaps_equal(mut ga: Gaps<'_>, mut gb: Gaps<'_>) -> bool {
 const LINEAR_PAIRING_SENTINEL_LIMIT: usize = 64;
 
 fn pair_sentinels(
-    begins: &[(&str, usize, usize)],
+    begins: &[(&str, usize, usize, usize)],
     ends: &[(&str, usize, usize, usize)],
 ) -> (Vec<(usize, Option<(usize, usize, usize)>)>, Vec<usize>) {
     if begins.len().saturating_add(ends.len()) <= LINEAR_PAIRING_SENTINEL_LIMIT {
         let begin_pairs = begins
             .iter()
-            .map(|(name, _, _)| scan_end_match(ends, name))
+            .map(|(name, _, _, _)| scan_end_match(ends, name))
             .collect();
         let end_counts = ends
             .iter()
@@ -384,11 +382,11 @@ fn pair_sentinels(
             .push((*line_no, *offset, *line_end));
     }
     let mut begin_counts: HashMap<&str, usize> = HashMap::new();
-    for (name, _, _) in begins {
+    for (name, _, _, _) in begins {
         *begin_counts.entry(name).or_default() += 1;
     }
     let mut begin_pairs = Vec::with_capacity(begins.len());
-    for (name, _, _) in begins {
+    for (name, _, _, _) in begins {
         let matching = ends_by_name.get(*name).map_or(&[][..], Vec::as_slice);
         match matching.len() {
             0 => begin_pairs.push((0, None)),
@@ -427,10 +425,10 @@ fn scan_end_match(
     (count, single)
 }
 
-fn scan_begin_count(begins: &[(&str, usize, usize)], name: &str) -> usize {
+fn scan_begin_count(begins: &[(&str, usize, usize, usize)], name: &str) -> usize {
     begins
         .iter()
-        .filter(|(begin_name, _, _)| *begin_name == name)
+        .filter(|(begin_name, _, _, _)| *begin_name == name)
         .count()
 }
 
@@ -438,6 +436,7 @@ fn pair_single_span(
     name: &str,
     line_no: usize,
     begin_offset: usize,
+    body_start: usize,
     end_count: usize,
     single: Option<(usize, usize, usize)>,
 ) -> std::result::Result<SpanRange, SpanError> {
@@ -466,6 +465,8 @@ fn pair_single_span(
         name: name.to_owned(),
         begin: begin_offset,
         end: one.2,
+        body_start,
+        body_end: one.1,
     })
 }
 
@@ -766,7 +767,25 @@ mod tests {
         let lf = codec.insert_span("", "x", "body").unwrap();
         let crlf = lf.replace('\n', "\r\n");
         assert_eq!(crlf, "# superai:begin:x\r\nbody\r\n# superai:end:x\r\n");
-        assert_eq!(codec.span_body(&crlf, "x").unwrap().unwrap(), "\nbody\r\n#");
+        assert_eq!(codec.span_body(&crlf, "x").unwrap().unwrap(), "body");
+        let range = codec.find_span(&crlf, "x").unwrap().unwrap();
+        assert_eq!(range.body_start, "# superai:begin:x\r\n".len());
+        assert_eq!(
+            range.body_end,
+            range.body_start + "body\r\n".len(),
+            "body ends where the end-sentinel line begins"
+        );
+    }
+
+    #[test]
+    fn span_body_at_eof_without_trailing_newline() {
+        let codec = SpanCodec::default();
+        let ascii = "# superai:begin:x\nbodyXYZ\n# superai:end:x";
+        assert_eq!(codec.span_body(ascii, "x").unwrap().unwrap(), "bodyXYZ");
+        let utf8 = "# superai:begin:x\ncaf\u{e9}\n# superai:end:x";
+        assert_eq!(codec.span_body(utf8, "x").unwrap().unwrap(), "caf\u{e9}");
+        let crlf_eof = "# superai:begin:x\r\nbody\r\n# superai:end:x";
+        assert_eq!(codec.span_body(crlf_eof, "x").unwrap().unwrap(), "body");
     }
 
     #[test]
