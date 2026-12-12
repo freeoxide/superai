@@ -144,11 +144,39 @@ pub fn check_dir_not_world_writable(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// A trailing `/` or `/.` makes lstat follow the link, hiding a dangling
+// one; strip those lexically (never `..`) before any lstat.
+#[cfg(unix)]
+fn strip_trailing_slash_dot(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let raw = path.as_os_str().as_bytes();
+    let mut end = raw.len();
+    loop {
+        if end > 1 && raw.get(end - 1) == Some(&b'/') {
+            end -= 1;
+        } else if end >= 2 && raw.get(end - 1) == Some(&b'.') && raw.get(end - 2) == Some(&b'/') {
+            end -= 2;
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return if raw.first() == Some(&b'/') {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(".")
+        };
+    }
+    let kept = raw.get(..end).unwrap_or(raw);
+    PathBuf::from(std::ffi::OsString::from_vec(kept.to_vec()))
+}
+
 /// Where a link at `path` points, a relative target joined to the link's
 /// parent; `None` when nothing stands there or it is not a link.
 #[cfg(unix)]
 fn dangling_link_target(path: &Path) -> Result<Option<PathBuf>> {
-    let meta = match std::fs::symlink_metadata(path) {
+    let normalized = strip_trailing_slash_dot(path);
+    let meta = match std::fs::symlink_metadata(&normalized) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ConfigError::io(path, e)),
@@ -156,11 +184,11 @@ fn dangling_link_target(path: &Path) -> Result<Option<PathBuf>> {
     if !meta.file_type().is_symlink() {
         return Ok(None);
     }
-    let target = std::fs::read_link(path).map_err(|e| ConfigError::io(path, e))?;
+    let target = std::fs::read_link(&normalized).map_err(|e| ConfigError::io(path, e))?;
     Ok(Some(if target.is_absolute() {
         target
     } else {
-        path.parent().unwrap_or(Path::new("")).join(target)
+        normalized.parent().unwrap_or(Path::new("")).join(target)
     }))
 }
 
@@ -175,13 +203,16 @@ enum FirstExisting {
 /// The first ancestor of `dir` that stands on disk; `None` when none does.
 #[cfg(unix)]
 fn first_existing_ancestor(dir: &Path) -> Result<Option<FirstExisting>> {
-    for path in dir.ancestors().map(|ancestor| {
+    let normalized_dir = strip_trailing_slash_dot(dir);
+    for path in normalized_dir.ancestors().map(|ancestor| {
         if ancestor.as_os_str().is_empty() {
             Path::new(".")
         } else {
             ancestor
         }
     }) {
+        let path_owned = strip_trailing_slash_dot(path);
+        let path: &Path = &path_owned;
         match std::fs::metadata(path) {
             Ok(_) => return Ok(Some(FirstExisting::Dir(path.to_path_buf()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -693,6 +724,82 @@ mod tests {
             check_dir_or_ancestors_not_world_writable(&leaf).unwrap();
             check_dir_or_ancestors_not_world_writable(&above.join("nested")).unwrap();
             check_dir_or_ancestors_not_world_writable(&dotted.join("nested")).unwrap();
+        }
+
+        /// A trailing slash or dot must not hide a dangling link behind a
+        /// safe parent: lstat with either suffix follows the link.
+        #[test]
+        fn dangling_link_with_trailing_slash_or_dot_into_world_writable_is_refused() {
+            let dir = crate::test_util::temp_dir_unique("config-permissions-trailing");
+            let safe = dir.join("safe");
+            std::fs::create_dir(&safe).unwrap();
+            let open = dir.join("open");
+            std::fs::create_dir(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let open = std::fs::canonicalize(&open).unwrap();
+
+            let leaf = safe.join("bin");
+            std::os::unix::fs::symlink(open.join("missing"), &leaf).unwrap();
+            for spelled in [
+                format!("{}/", leaf.display()),
+                format!("{}/.", leaf.display()),
+                format!("{}/./", leaf.display()),
+            ] {
+                let err =
+                    check_dir_or_ancestors_not_world_writable(Path::new(&spelled)).unwrap_err();
+                assert!(
+                    matches!(
+                        &err,
+                        ConfigError::WorldWritableDir {
+                            path,
+                            mode: 0o777
+                        } if *path == open
+                    ),
+                    "{spelled} must follow the dangling link: {err:?}"
+                );
+            }
+
+            // A chain whose hop target ends in `/` is followed the same way.
+            let chained = safe.join("chain");
+            std::os::unix::fs::symlink(format!("{}/", leaf.display()), &chained).unwrap();
+            for spelled in [
+                chained.clone(),
+                PathBuf::from(format!("{}/", chained.display())),
+                PathBuf::from(format!("{}/.", chained.display())),
+            ] {
+                let err = check_dir_or_ancestors_not_world_writable(&spelled).unwrap_err();
+                assert!(
+                    matches!(
+                        &err,
+                        ConfigError::WorldWritableDir {
+                            path,
+                            mode: 0o777
+                        } if *path == open
+                    ),
+                    "chained {spelled:?} must be refused: {err:?}"
+                );
+            }
+
+            // A link whose own target ends in `/` into the open tree.
+            let slashed = safe.join("slashed");
+            std::os::unix::fs::symlink(format!("{}/", open.join("missing").display()), &slashed)
+                .unwrap();
+            let err = check_dir_or_ancestors_not_world_writable(&slashed).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::WorldWritableDir {
+                        path,
+                        mode: 0o777
+                    } if *path == open
+                ),
+                "a target ending in / must be followed: {err:?}"
+            );
+
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            check_dir_or_ancestors_not_world_writable(Path::new(&format!("{}/", leaf.display())))
+                .unwrap();
+            check_dir_or_ancestors_not_world_writable(&chained).unwrap();
         }
 
         /// A link planted where other users can write is refused before its

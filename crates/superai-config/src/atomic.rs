@@ -62,6 +62,35 @@ pub(crate) fn remove_temp(temp_path: &Path) {
     }
 }
 
+/// Removes its temp on drop unless disarmed (a successful rename disarms it:
+/// the path is then the target, never a leftover to delete).
+pub(crate) struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_temp(&self.path);
+        }
+    }
+}
+
 /// Permission bits for the replacement: explicit `mode` wins, else the
 /// target's own, else `0o600` for a new file.
 #[cfg(unix)]
@@ -227,10 +256,6 @@ impl WriteExpectation<'_> {
 
 /// The atomic write body (MUT-04): `mode` `None` derives bits from the
 /// target, `Some` lands recorded bits verbatim (backup restore).
-#[expect(
-    clippy::too_many_lines,
-    reason = "atomic write steps are sequential and clearer together"
-)]
 pub(crate) fn atomic_write_expecting(
     path: &Path,
     bytes: &[u8],
@@ -256,18 +281,22 @@ pub(crate) fn atomic_write_expecting(
 
     inject(injector, Point::TempCreate)?;
     // O_EXCL temp with the handle held open until durable: a pre-planted
-    // symlink cannot redirect this write onto a foreign file.
-    let mut temp_path = PathBuf::new();
+    // symlink cannot redirect this write onto a foreign file. Owner-only
+    // from the open itself, so no umask window exposes the empty temp.
+    let mut temp_guard: Option<TempGuard> = None;
     let mut file: Option<std::fs::File> = None;
     for _ in 0..5 {
         let candidate = generate_temp_path(path);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
             Ok(f) => {
-                temp_path = candidate;
+                temp_guard = Some(TempGuard::new(candidate));
                 file = Some(f);
                 break;
             }
@@ -275,7 +304,7 @@ pub(crate) fn atomic_write_expecting(
             Err(e) => return Err(ConfigError::io(&candidate, e)),
         }
     }
-    let Some(mut file) = file else {
+    let (Some(mut file), Some(mut temp_guard)) = (file, temp_guard) else {
         return Err(ConfigError::io(
             path,
             std::io::Error::new(
@@ -284,13 +313,11 @@ pub(crate) fn atomic_write_expecting(
             ),
         ));
     };
+    let temp_path = temp_guard.path().to_path_buf();
 
-    // Owner-only while empty (umask cannot widen it); the fd-based chmod
-    // still lands on our inode even if the temp name is swapped.
-    if let Err(e) = apply_mode(&file, &temp_path, 0o600) {
-        remove_temp(&temp_path);
-        return Err(e);
-    }
+    // Owner-only while empty even under a permissive umask; the fd-based
+    // chmod still lands on our inode even if the temp name is swapped.
+    apply_mode(&file, &temp_path, 0o600)?;
 
     inject(injector, Point::TempWrite)?;
     {
@@ -305,26 +332,20 @@ pub(crate) fn atomic_write_expecting(
 
     // Final mode after the bytes are durable but before the rename: the
     // replacement never appears with the interim owner-only mode.
-    if let Err(e) = apply_mode(&file, &temp_path, resolve_final_mode(path, mode)) {
-        remove_temp(&temp_path);
-        return Err(e);
-    }
+    apply_mode(&file, &temp_path, resolve_final_mode(path, mode))?;
     drop(file);
 
     // §4.2 / MUT-01: recheck immediately before the rename. A target that
-    // changed anywhere inside the preparation window aborts untouched.
+    // changed anywhere inside the preparation window aborts untouched;
+    // the guard removes the temp on every such exit.
     inject(injector, Point::ConflictRecheck)?;
     let current_digest = read_digest_if_exists(path)?;
     if original_digest != current_digest {
-        remove_temp(&temp_path);
         let expected = original_digest.unwrap_or_default();
         let actual = current_digest.unwrap_or_default();
         return Err(ConfigError::concurrent_modification(path, expected, actual));
     }
-    if let Err(e) = expectation.check(path, current_digest.as_deref()) {
-        remove_temp(&temp_path);
-        return Err(e);
-    }
+    expectation.check(path, current_digest.as_deref())?;
 
     inject(injector, Point::AtomicReplace)?;
     #[cfg(windows)]
@@ -341,12 +362,10 @@ pub(crate) fn atomic_write_expecting(
                 rename_attempts += 1;
                 std::thread::sleep(rename_retry_delay(rename_attempts));
             }
-            Err(e) => {
-                remove_temp(&temp_path);
-                return Err(ConfigError::io(path, e));
-            }
+            Err(e) => return Err(ConfigError::io(path, e)),
         }
     }
+    temp_guard.disarm();
 
     inject(injector, Point::ParentSync)?;
     sync_parent(path)?;
@@ -418,6 +437,36 @@ mod tests {
         fn inject(&self, point: Point) -> Result<()> {
             if let Ok(mut points) = self.0.lock() {
                 points.push(point);
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct ModeProbe {
+        dir: PathBuf,
+        seen: std::sync::Mutex<Vec<u32>>,
+    }
+
+    #[cfg(unix)]
+    impl Injector for ModeProbe {
+        fn inject(&self, point: Point) -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            if point != Point::TempWrite {
+                return Ok(());
+            }
+            let Ok(entries) = std::fs::read_dir(&self.dir) else {
+                return Ok(());
+            };
+            let modes: Vec<u32> = entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+                .filter_map(|e| std::fs::metadata(e.path()).ok())
+                .map(|m| m.permissions().mode() & 0o777)
+                .collect();
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.extend(modes);
             }
             Ok(())
         }
@@ -880,8 +929,23 @@ mod tests {
                 temps.push(name);
             }
         }
-        assert_eq!(temps.len(), 1, "exactly one temp should linger: {temps:?}");
-        let name = temps.first().cloned().unwrap_or_default();
+        assert_eq!(
+            temps.len(),
+            0,
+            "a failed temp write must clean up after itself: {temps:?}"
+        );
+        // The name a temp would carry is checked against the generator
+        // directly, since no temp survives the failure any more.
+        let generated = generate_temp_path(&path);
+        let name = generated
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            name.starts_with(prefix.as_str()),
+            "generated temp {name} must carry the target prefix"
+        );
         let mut segments = name.rsplit('.');
         let millis = segments.next().unwrap_or_default().to_owned();
         let suffix = segments.next().unwrap_or_default().to_owned();
@@ -902,6 +966,84 @@ mod tests {
             "temp suffix must be lowercase hex, got {name}"
         );
         drop(std::fs::remove_dir_all(&parent));
+    }
+
+    fn count_temps(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+            .count()
+    }
+
+    #[test]
+    fn atomic_write_failure_at_any_temp_point_leaves_no_temp_behind() {
+        for point in [Point::TempWrite, Point::TempFlush, Point::ConflictRecheck] {
+            let (_dir, path) = unique_scratch("atomic-no-leak");
+            std::fs::write(&path, b"original").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let parent = path.parent().unwrap().to_path_buf();
+            let sabotage = Sabotage {
+                at: point,
+                action: SabotageAction::Fail,
+            };
+            let res = atomic_write_expecting(
+                &path,
+                b"payload secret bytes",
+                WriteExpectation::Any,
+                None,
+                Some(&sabotage),
+            );
+            assert!(res.is_err(), "injected failure at {point} must surface");
+            assert_eq!(
+                count_temps(&parent),
+                0,
+                "failure at {point} leaked a secret-bearing temp"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"original",
+                "the target must be untouched on failure at {point}"
+            );
+            drop(std::fs::remove_file(&path));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_temp_is_owner_only_at_open_before_any_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+        let (_dir, path) = unique_scratch("atomic-open-mode");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let parent = path.parent().unwrap().to_path_buf();
+        let probe = ModeProbe {
+            dir: parent,
+            seen: Mutex::new(Vec::new()),
+        };
+        atomic_write_expecting(
+            &path,
+            b"new bytes",
+            WriteExpectation::Any,
+            None,
+            Some(&probe),
+        )
+        .unwrap();
+        let seen = probe.seen.lock().unwrap();
+        assert_eq!(
+            *seen,
+            vec![0o600],
+            "the temp must be owner-only before bytes land, even when the target is 0o644"
+        );
+        drop(seen);
+        let final_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(final_mode, 0o644, "the landed file keeps the target mode");
+        drop(std::fs::remove_file(&path));
     }
 
     #[cfg(unix)]
