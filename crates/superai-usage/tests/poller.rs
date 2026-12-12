@@ -1111,16 +1111,27 @@ mod tests {
     #[test]
     fn clinepass_session_distinguishes_missing_from_other_stat_errors() {
         let dir = temp_dir("clinepass-stat-error");
-        let blocker = dir.join("blocker");
-        std::fs::write(&blocker, "x").unwrap_or_else(|e| panic!("write blocker: {e}"));
-        // Stat through a regular file fails with ENOTDIR, not NotFound:
+        // Embedded NUL fails stat with InvalidInput on every platform:
         // it must propagate instead of reading as "no session".
-        let error = clinepass_session(&blocker.join("session.json"), 64)
+        let error = clinepass_session(&dir.join("bad\0session.json"), 64)
             .expect_err("a non-NotFound stat error must propagate");
         assert!(
             matches!(error, PollError::Transport { .. }),
             "got {error:?}"
         );
+        #[cfg(unix)]
+        {
+            let blocker = dir.join("blocker");
+            std::fs::write(&blocker, "x").unwrap_or_else(|e| panic!("write blocker: {e}"));
+            // Windows maps stat through a file to NotFound, so ENOTDIR
+            // is only available as a check on Unix.
+            let error = clinepass_session(&blocker.join("session.json"), 64)
+                .expect_err("a non-NotFound stat error must propagate");
+            assert!(
+                matches!(error, PollError::Transport { .. }),
+                "got {error:?}"
+            );
+        }
         assert!(
             clinepass_session(&dir.join("missing.json"), 64)
                 .unwrap_or_else(|e| panic!("missing file errored: {e}"))
