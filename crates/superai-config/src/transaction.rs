@@ -2497,7 +2497,7 @@ impl Transaction {
                         }
                     }
                 }
-                std::fs::remove_file(link).map_err(|e| ConfigError::io(link, e))?;
+                Self::remove_link_at(link).map_err(|e| ConfigError::io(link, e))?;
                 self.step_mutated = true;
             } else {
                 return Err(ConfigError::io(
@@ -2568,7 +2568,7 @@ impl Transaction {
         if !path.exists() && std::fs::symlink_metadata(path).is_err() {
             return Ok(());
         }
-        std::fs::remove_file(path).map_err(|e| ConfigError::io(path, e))?;
+        Self::remove_link_at(path).map_err(|e| ConfigError::io(path, e))?;
         self.step_mutated = true;
         self.inject(Point::ParentSync)?;
         sync_parent(path)?;
@@ -2666,6 +2666,18 @@ impl Transaction {
         Ok(self.rollback_with_filter(&committed))
     }
 
+    /// Remove the link itself; Windows wants `remove_dir` on a dir link.
+    fn remove_link_at(path: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink_dir()) {
+                return std::fs::remove_dir(path);
+            }
+        }
+        std::fs::remove_file(path)
+    }
+
     /// Remove a path this transaction created; `true` when it is gone.
     fn remove_created_path(path: &Path) -> bool {
         match std::fs::symlink_metadata(path) {
@@ -2675,17 +2687,17 @@ impl Transaction {
                 if meta.is_dir() && !meta.file_type().is_symlink() {
                     std::fs::remove_dir(path).is_ok()
                 } else {
-                    std::fs::remove_file(path).is_ok()
+                    Self::remove_link_at(path).is_ok()
                 }
             }
         }
     }
 
     /// Recreate a replaced symlink at its prior target, link itself removed
-    /// first; `true` only when the link now carries that exact target.
+    /// first; `true` only when the link now carries that target.
     fn recreate_symlink(link: &Path, target: &Path) -> bool {
         if let Ok(meta) = std::fs::symlink_metadata(link)
-            && (!meta.file_type().is_symlink() || std::fs::remove_file(link).is_err())
+            && (!meta.file_type().is_symlink() || Self::remove_link_at(link).is_err())
         {
             return false;
         }
@@ -2714,7 +2726,13 @@ impl Transaction {
                 return false;
             }
         }
-        std::fs::read_link(link).is_ok_and(|current| current == target)
+        // Windows creation stored the resolved absolute form; accept it too.
+        std::fs::read_link(link).is_ok_and(|current| {
+            current == target
+                || link
+                    .parent()
+                    .is_some_and(|parent| parent.join(target) == current)
+        })
     }
 
     /// Move a quarantined entry back to its original path from the

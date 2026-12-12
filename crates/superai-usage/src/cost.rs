@@ -1377,6 +1377,7 @@ fn atomic_replace(target: &Path, bytes: &[u8]) -> CostResult<()> {
         }
         match std::fs::rename(&temp, target) {
             Ok(()) => {
+                #[cfg(unix)]
                 sync_parent(parent)?;
                 return Ok(());
             }
@@ -1416,11 +1417,6 @@ fn sync_parent(parent: &Path) -> CostResult<()> {
     dir.sync_all().map_err(|e| CostError::CacheIo {
         reason: format!("sync parent {}: {e}", parent.display()),
     })
-}
-
-#[cfg(not(unix))]
-fn sync_parent(_parent: &Path) -> CostResult<()> {
-    Ok(())
 }
 
 /// Open only a regular file: `symlink_metadata` never follows, so links,
